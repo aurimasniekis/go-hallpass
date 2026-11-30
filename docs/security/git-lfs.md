@@ -1,6 +1,6 @@
 # Git LFS through the git gateway (R-18)
 
-> **Status: proposed, not accepted, not implemented.** Security-relevant: HallPass would move repository content
+> **Status: accepted (2026-11-30, operator review), not yet implemented.** T1 starts now, T0 after. Security-relevant: HallPass would move repository content
 > outside git packs and make HTTPS requests to URLs the git host chooses.
 > Decision record: [DECISIONS.md ADR-0065](../DECISIONS.md#adr-0065--git-lfs-through-the-git-gateway-security-relevant-change)
 > (review item R-18). Background: ADR-0047 (git remotes), ADR-0060 (API targets), ADR-0062 (profile in the SSH user).
@@ -110,8 +110,8 @@ for the same result; (c) mixes git authorization into the API proxy and needs a 
    rules, `SplitPath` unchanged).
 2. Profile choice, request, approval and the wait are exactly those of git (ADR-0047, ADR-0062), with the capability
    `git-read` for `download` and `git-write` for `upload`, **and** the profile's opt-in `git.lfs.enabled` (default off;
-   §5). A profile that may not do it answers like an unknown repository (exit 82). Alternative, left to the operator: a
-   specific "LFS not enabled for this profile" message (open question in ADR-0065).
+   §5). A profile that may not do it answers like an unknown repository (exit 82). Decided by the operator on 2026-11-30
+   (ADR-0065): exit 82 is kept; the specific "LFS not enabled for this profile" message was not chosen.
 3. `git-lfs-authenticate` is answered with a clear refusal (`Git LFS uses the SSH protocol through this gateway:
    upgrade git-lfs to 3.0 or newer`, exit 81), never with an endpoint or token: the agent must not get a credential.
    git-lfs ≥ 3.0 does not get this far, because `git-lfs-transfer` succeeds first.

@@ -1264,8 +1264,8 @@
 
 ### ADR-0065 — Git LFS through the git gateway (security-relevant change)
 
-- **Status:** **proposed** (2026-11-30), not accepted, not implemented. **Security-relevant change, flagged for operator
-  review:** HallPass would carry Git LFS objects outside git packs (recorded as metadata only, like ADR-0047), hold
+- **Status:** **accepted** (2026-11-30, operator review), not yet implemented; T1 starts now, T0 after. **Security-relevant
+  change, flagged for operator review:** HallPass would carry Git LFS objects outside git packs (recorded as metadata only, like ADR-0047), hold
   short-lived LFS tokens the git host issues, and make HTTPS requests to URLs the host chooses. Design, threat
   analysis and task split: [security/git-lfs.md](security/git-lfs.md) (review item R-18).
 - **Amends ADR-0047:** besides the three git services (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`), the
@@ -1279,7 +1279,7 @@
   succeed. The API proxy is no workaround: the LFS endpoint host is not on API targets, the batch API is `POST` for
   both operations, and the proxy would replace the storage URLs' own authorization with the profile's long-lived
   token (the `*.blob.core.windows.net` problem).
-- **Decision (proposed):**
+- **Decision (accepted 2026-11-30):**
   - The gateway terminates the git-lfs **pure SSH protocol** (`git-lfs-transfer`) and acts as an LFS client towards
     the host. Profile choice, requests, approvals and grants are git's (ADR-0047, ADR-0062); `download` needs
     `git-read`, `upload` needs `git-write`, and the profile must opt in (`git.lfs.enabled`, **default off**).
@@ -1297,11 +1297,10 @@
   - Recording: metadata (`git.lfs.batch`, `git.lfs.object` with operation, OID, size, bytes, result), not content.
   - Until it is implemented, the gateway answers both commands with a clear "Git LFS is not supported through this
     gateway yet" (exit 81, task T1).
-- **Open question for the operator:** when a profile has not opted in, keep today's behaviour (exit 82, like an unknown
-  repository, which reveals nothing) or answer with a specific "LFS not enabled for this profile" message (clearer for
-  agents, but tells them the repository exists and LFS is a possible capability)? Proposed: keep exit 82, which the
-  design uses until the operator decides.
-- **Open question for T0/T2:** which `transfer` value git-lfs 3.x sends over the SSH protocol (none, or `basic`) and
+- **Resolved (operator, 2026-11-30):** when a profile has not opted in, keep today's behaviour: exit 82, like an unknown
+  repository, which reveals nothing. The specific "LFS not enabled for this profile" message (clearer for agents, but it
+  tells them the repository exists and LFS is a possible capability) was not chosen.
+- **Open question for T0/T2 (still open):** which `transfer` value git-lfs 3.x sends over the SSH protocol (none, or `basic`) and
   which hash-algorithm field, if any. The batch check accepts a missing or `basic` value until T0/T2 confirm (git-lfs.md
   §3.1.6).
 - **Alternatives:** (a) `git-lfs-authenticate` answered with an HTTPS endpoint on HallPass and a short-lived token:
@@ -1334,4 +1333,4 @@
 | R-14 | **Trivy unfixed-findings waiver** (ADR-0033 item 3, security-relevant). | Add `.trivyignore` with per-finding justification and expiry before 1.0; until then manual review. | RG-2 |
 | R-15 | **Versioning policy commitments** in docs/VERSIONING.md (ADR-0033 item 9). | **Resolved 2026-10-25 (operator decision):** accepted as written. | Resolved |
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
-| R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | Today LFS objects cannot be uploaded or downloaded through the gateway (`git-lfs-transfer` and `git-lfs-authenticate` fail with exit 81 and a misleading `exec` hint); `GIT_LFS_SKIP_SMUDGE=1` clones and pushes without new LFS objects work. **Proposed in ADR-0065 (not accepted, not implemented; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)):** the gateway terminates git-lfs's pure SSH protocol and acts as the LFS client towards the host with the profile's SSH credential, `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. Open question for the operator: exit 82 (kept) or a specific "LFS not enabled for this profile" message (ADR-0065). First step (T1): a clear refusal message. Needs operator approval before implementation. | — |
+| R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | Today LFS objects cannot be uploaded or downloaded through the gateway (`git-lfs-transfer` and `git-lfs-authenticate` fail with exit 81 and a misleading `exec` hint); `GIT_LFS_SKIP_SMUDGE=1` clones and pushes without new LFS objects work. **Accepted in ADR-0065 (2026-11-30, operator review; not yet implemented; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md); T1 starts now, T0 after):** the gateway terminates git-lfs's pure SSH protocol and acts as the LFS client towards the host with the profile's SSH credential, `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. Decided 2026-11-30: exit 82 is kept for profiles that have not opted in (ADR-0065). First step (T1): a clear refusal message. Operator approval given; implementation pending T0/T1. | — |
