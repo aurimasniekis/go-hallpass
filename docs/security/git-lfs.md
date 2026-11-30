@@ -274,3 +274,39 @@ advertised in the first version.
   the git remote. **No API target changes** are needed: do not add `github.com` or storage hosts to API targets for
   LFS. If the gateway's own network egress is filtered, allow HTTPS to the host's LFS and storage host names found in
   T0. Policy rules, roles and approvals are unchanged; agents need git-lfs ≥ 3.0.
+
+
+## T0 findings (partial, 2026-11-30)
+
+T0 was run without the gateway's credentials and without a disposable GitHub repository. Below, **observed** means seen locally with git-lfs 3.8.0
+against a scripted fake SSH server; **documented/unverified** means public docs or prior knowledge, not checked against a live host. Nothing here
+was exercised against GitHub.
+
+### Observed: what git-lfs 3.x sends over the pure SSH protocol
+
+- Connection order: git-lfs first tries `git-lfs-transfer <path> <operation>` (operation `upload` or `download`) over SSH, with
+  `-oControlMaster=yes -oControlPath=…/lfs.sock` options. If the pure SSH negotiation fails (EOF, non-zero exit), it falls back to
+  `git-lfs-authenticate <path> <operation>` and the HTTPS batch API, retrying that command several times (observed: 6 tries).
+- Server speaks first: pkt-lines `version=1`, optional capabilities (e.g. `locking`), flush. The client answers `version 1` + flush, and the
+  server must reply `status 200` + flush before the client continues.
+- The batch request is: `batch`, then arguments `transfer=ssh`, `hash-algo=sha256`, `refname=<ref>`, flush, then one `<oid> <size>` line per
+  object, flush. So the SSH adapter sees **`transfer=ssh`** (the value the proposal in §2 worried about) and **`hash-algo=sha256`** explicitly;
+  the strict check can require both, and should reject any other value. Observed `refname=refs/heads/` (a bare prefix) when the repository had no
+  resolvable HEAD; with a normal checkout it is expected to be the full ref. T2 must not depend on its value (confirm with a real checkout).
+- The capture was an upload; the download batch (same argument names expected) was not captured. T2 tests should cover both.
+- Not captured: put/get/verify/lock exchanges (the fake server answered the batch with an empty `status 200`).
+
+### Not observable without a disposable GitHub repository (open)
+
+| Question | State |
+|---|---|
+| `git-lfs-authenticate` answer (href, header, expiry) | Documented/unverified: the git-lfs SSH spec says JSON with `href`, `header` map and optional `expires_in`/`expires_at`. GitHub's actual values and token lifetime not seen. |
+| Batch answers for download/upload, storage host names | Not observed. GitHub is expected to return hrefs on a different storage host than the API host; the names must be recorded from a live run. |
+| Deploy key vs user key may use LFS | Not observed. Needs a repository with each key type (read-only and write deploy key). |
+| Server-side OID verification | Not observed. Needs an upload of a body that does not match its OID (to a disposable repository). |
+| Pure SSH (`git-lfs-transfer`) support on GitHub | Not observed live; expected unsupported, so the fallback above would apply. Confirm. |
+
+**Needed from control/Infra/operator to finish T0:** a disposable private GitHub repository with LFS enabled, (a) one write deploy key and one
+read-only deploy key whose SSH credentials stay in the gateway, (b) a gateway role letting the agent run `git-lfs-authenticate <repo> upload|download`
+over `exec`, and (c) a person's approval to upload a few small test objects (including one whose bytes do not match the OID). Results then go in
+`docs/evidence/` per the T0 row above.
