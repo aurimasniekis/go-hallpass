@@ -258,7 +258,8 @@ func (s *session) run(ctx context.Context, command string) int {
 	}
 	if _, ok := gitproto.ParseLFS(command); ok {
 		// Refused before any lookup: no policy, no grant request, no contact with the git host (ADR-0065). The error
-		// is the usual structured usage error: git-lfs prints the ssh command's stderr as is.
+		// is a plain line, not JSON, so git-lfs prints it as is.
+		s.plain = true
 		return s.fail(grammar.Usage(msgLFSUnsupported))
 	}
 	if legacySCP(command) {

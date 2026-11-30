@@ -149,7 +149,8 @@ func TestGatewayGitLFSRefused(t *testing.T) {
 	} {
 		out, errOut, code := g.runAs("agent", cmd)
 		if code != 81 || !strings.Contains(errOut, "Git LFS is not supported through this gateway yet") ||
-			!strings.Contains(errOut, "GIT_LFS_SKIP_SMUDGE=1") || strings.Contains(errOut, "exec git-lfs") || !strings.Contains(errOut, `"code":"usage"`) || out != "" {
+			!strings.Contains(errOut, "hallpass: Git LFS is not supported through this gateway yet") ||
+			!strings.Contains(errOut, "GIT_LFS_SKIP_SMUDGE=1") || strings.Contains(errOut, "exec git-lfs") || strings.Contains(errOut, `"code"`) || strings.Contains(errOut, "{") || out != "" {
 			t.Fatalf("%s: %d %q %q", cmd, code, out, errOut)
 		}
 	}

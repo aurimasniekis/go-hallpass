@@ -42,7 +42,7 @@ sftp web1+deploy@center                       # "+<role>" picks the role
 ```
 
 Neither git nor scp can send a reason: when one is required, `request … --reason … --wait` first, then retry.
-Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`).
+Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`). `git lfs locks` shows only "exit status 81", which is git-lfs behaviour.
 
 ## Quoting
 

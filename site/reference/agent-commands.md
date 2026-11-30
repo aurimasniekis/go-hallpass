@@ -43,7 +43,7 @@ These use the standard tools instead of a gateway command, and wait for approval
 | sftp | `sftp <server>[+<role>]@center` | Same roles as scp. See [File transfer](/agents/#file-transfer). |
 
 Neither git nor scp can send a reason. When a role requires one, run `request … --reason … --wait` first, then retry.
-Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`).
+Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`). `git lfs locks` shows only "exit status 81", which is git-lfs behaviour.
 
 ## Quoting
 
