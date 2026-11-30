@@ -94,6 +94,7 @@ git push origin agent/my-change
   picks from your session's grants: an active grant first, then auto-approved, then requestable, ties going to the
   profile name. When you push as two identities (a bot and a person, say), pin every remote to its profile so a grant
   for one never serves the other.
+- Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`).
 - Git cannot send a reason. When access needs one, request first, then retry git:
   `ssh center 'request github --role <profile> --reason "<why>" --wait'`.
 - Push only to branches the profile allows (often `agent/*`), never to protected branches. Do not rewrite pushed

@@ -87,6 +87,8 @@ Neither git nor scp can send a reason: when one is required, `request … --reas
 Without `+<profile>`, git uses a profile from your session's grants (an active grant first, then auto-approved, then
 requestable, ties by name); pin the profile in the remote URL to keep two identities apart.
 
+Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`).
+
 ## APIs
 
 API targets (marked `(api)` in `list`) are HTTPS APIs called with their usual tools through the API proxy, which adds

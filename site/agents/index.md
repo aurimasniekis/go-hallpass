@@ -171,6 +171,7 @@ git push origin agent/fix-cart-timeout
 - `repository not found or not permitted` means no profile you can use covers that repository and operation (or the
   profile you named does not).
 - `exec` and `connect` are refused on git remotes.
+- Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`).
 
 ## APIs
 

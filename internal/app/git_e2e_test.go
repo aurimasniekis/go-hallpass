@@ -131,3 +131,29 @@ func TestGatewayGitProfileFromSSHUser(t *testing.T) {
 		}
 	}
 }
+
+// ADR-0065 (T1): git-lfs-transfer and git-lfs-authenticate get a clear refusal (exit 81) instead of the server-alias
+// grammar's misleading hint, and nothing reaches the git host.
+func TestGatewayGitLFSRefused(t *testing.T) {
+	g := startGateway(t)
+	host := g.gitRemote(map[string]inventory.RoleInput{
+		"alice": {Capabilities: ptr([]string{inventory.CapGitRead, inventory.CapGitWrite}),
+			Git: &inventory.GitRules{Repos: []string{"acme/**"}, Push: gitproto.RefRules{Branches: []string{"**"}}}},
+	})
+	mark := len(host.Logins()) // the probe at enrollment logged in already
+	for _, cmd := range []string{
+		"git-lfs-transfer 'github/acme/api.git' download",
+		"git-lfs-transfer github/acme/api.git upload",
+		"git-lfs-authenticate 'github/acme/api.git' download",
+		"git-lfs-authenticate '/github/acme/api.git' upload",
+	} {
+		out, errOut, code := g.runAs("agent", cmd)
+		if code != 81 || !strings.Contains(errOut, "Git LFS is not supported through this gateway yet") ||
+			!strings.Contains(errOut, "GIT_LFS_SKIP_SMUDGE=1") || strings.Contains(errOut, "exec git-lfs") || !strings.Contains(errOut, `"code":"usage"`) || out != "" {
+			t.Fatalf("%s: %d %q %q", cmd, code, out, errOut)
+		}
+	}
+	if n := len(host.Logins()) - mark; n != 0 {
+		t.Fatalf("LFS refusal reached the git host: %d logins", n)
+	}
+}
