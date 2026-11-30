@@ -110,25 +110,29 @@ for the same result; (c) mixes git authorization into the API proxy and needs a 
    rules, `SplitPath` unchanged).
 2. Profile choice, request, approval and the wait are exactly those of git (ADR-0047, ADR-0062), with the capability
    `git-read` for `download` and `git-write` for `upload`, **and** the profile's opt-in `git.lfs.enabled`
-   (default off; §5). A profile that may not do it answers like an unknown repository (exit 82).
+   (default off; §5). A profile that may not do it answers like an unknown repository (exit 82). Alternative, left to the operator: a specific "LFS not enabled for this profile" message (open question in ADR-0065).
 3. `git-lfs-authenticate` is answered with a clear refusal (`Git LFS uses the SSH protocol through this gateway:
    upgrade git-lfs to 3.0 or newer`, exit 81), never with an endpoint or token: the agent must not get a credential.
    git-lfs ≥ 3.0 does not get this far, because `git-lfs-transfer` succeeds first.
 4. HallPass registers a git channel (concurrency, enforcer, recording as for any git channel) and speaks the
    [git-lfs SSH protocol](https://github.com/git-lfs/git-lfs/blob/main/docs/proposals/ssh_adapter.md) version 1 to the
-   agent: capability/version negotiation, `batch`, `get-object`, `put-object`, `verify-object`, `quit`. Locking
-   commands (`lock`, `list-lock`, `unlock`) answer "not supported" in the first version (git-lfs then warns as it
-   does today); a later task may map `list-lock` to `git-read` and `lock`/`unlock` to `git-write`.
+   agent: capability/version negotiation, `batch`, `get-object`, `put-object`, `verify-object`, `quit`. The
+   `locking` capability is **not advertised** in the first version, so git-lfs does not send `lock`, `list-lock` or
+   `unlock` (a stray lock command is answered with an error status and counted); a later task may advertise it and map
+   `list-lock` to `git-read` and `lock`/`unlock` to `git-write`.
 5. Upstream, on the first command that needs it, HallPass connects to the git host with the profile's credential
    (same `destssh.Target`, host-key verifier and egress guard as git) and runs
    `git-lfs-authenticate '<forward path>' <operation>` there. The JSON answer (`href`, `header`,
    `expires_in`/`expires_at`) stays in memory for this channel only, is never sent to the agent, logged or recorded,
    and is renewed when it expires. The operation sent upstream is the channel's operation, never the agent's text.
-6. `batch`: HallPass checks the request (operation equals the channel's, `basic` transfer only, object count and
+6. `batch`: HallPass checks the request (operation equals the channel's, transfer is `basic` **or absent** (lenient; any other value is refused), object count and
    declared sizes within limits, OIDs are 64 hex characters, hash algorithm `sha256`), calls the host's batch API at
    `href + /objects/batch` with the host's header, and answers the agent with each object's action (`download`,
    `upload`, `noop`) or error, **without** hrefs, headers or URLs. The storage actions stay in HallPass, keyed by
    OID, until they expire.
+   **Open question for T0/T2:** the SSH adapter proposal may not send a `transfer` value in the SSH protocol at all. T0/T2
+   confirm what git-lfs 3.x sends (and which hash algorithm field, if any) and fix the check to match; the lenient
+   check above stays until then.
 7. `get-object <oid>`: HallPass requests the stored `download` action (only for an OID the batch answered in this
    channel) and streams the body to the agent, hashing it on the way. A size or SHA-256 mismatch ends the transfer
    with an error status (the agent's git-lfs also verifies).
@@ -150,6 +154,14 @@ compromised, AD-4). HallPass:
   special ranges denied unless `git.lfs.allow_special_cidrs`), verifies certificates with the system roots, uses no
   environment proxy and follows no redirects except a bounded number (3) of same-scheme redirects that pass the same
   checks;
+- **Redirects.** Every redirect target is checked like the original URL: https/443, host name, `lfs.hosts` (when set)
+  and the egress guard. The host-issued per-URL headers are attached only to the host they were issued for and are
+  **dropped on any change of host** (Go's `http.Client` drops only `Authorization` and `Cookie`, so the client sets this
+  itself in `CheckRedirect`/by rebuilding the request; custom headers such as `x-ms-*` would otherwise follow);
+- **DNS rebinding.** The egress check runs on the **resolved IP at dial time** (a `net.Dialer` `Control` hook or a
+  `DialContext` that resolves, checks, then dials the checked address, as in the API proxy guard), not on the name
+  before resolving, so a name that resolves to a public address when checked and to an internal one when dialed is
+  refused;
 - optionally restricts hosts per git remote (`lfs.hosts`, exact names or `*.domain`; empty means "any public
   host"). Because HallPass attaches only the headers the host issued for that URL, never a stored credential, a
   wildcard here does not leak a long-lived secret, unlike API targets;
@@ -162,10 +174,10 @@ Gateway-wide defaults, validated at load, overridable per profile downwards only
 ```yaml
 git:
   lfs:
-    enabled: true                 # global switch: profiles may opt in
+    enabled: true                 # global switch, default true: profiles may opt in (each profile's own enabled defaults to false, so nothing changes on upgrade)
     max_object_bytes: 2147483648  # 2 GiB per object (1 MiB..64 GiB)
     max_batch_objects: 100        # objects per batch command (git-lfs sends ≤ 100)
-    max_bytes_per_channel: 0      # 0 = unlimited; total object bytes per channel
+    max_bytes_per_channel: 10737418240  # 10 GiB default (5 × max_object_bytes); total object bytes per channel; 0 = unlimited is allowed only explicitly
     request_timeout: 60s          # batch and verify calls; transfers time out on idle (60s), not on total time
     allow_cidrs: [0.0.0.0/0, ::/0]
     allow_special_cidrs: []
@@ -180,6 +192,11 @@ git:
     enabled: true                 # default false
     max_object_bytes: 524288000   # optional, ≤ the global limit
 ```
+
+`max_bytes_per_channel` has a finite default because an unlimited default would leave threat #8 (storage quota abuse by
+an agent with `git-write`) bounded only by the grant duration and the host's quota. 10 GiB is five maximum-size objects:
+enough for a normal push of a few large assets, small enough that one channel cannot fill a host's quota; operators
+raise it per profile when needed.
 
 Objects are streamed, never written to the gateway's disk. Bytes count against the channel like git traffic.
 
@@ -200,11 +217,11 @@ write, gateway availability, the host's storage quota.
 
 | # | Threat | Mitigation |
 |---|---|---|
-| 1 | **Credential exposure.** The agent gets the host's LFS token or a storage URL signature and uses it outside HallPass (or after the grant ends). | `git-lfs-authenticate` is never relayed; hrefs, headers and action URLs are never sent, logged or recorded; tokens live in memory per channel and die with it. |
+| 1 | **Credential exposure.** The agent gets the host's LFS token or a storage URL signature and uses it outside HallPass (or after the grant ends). | `git-lfs-authenticate` is never relayed; hrefs, headers and action URLs are never sent, logged or recorded; tokens live in memory per channel and die with it. Host-issued per-URL headers are sent only to the host they were issued for and dropped on any redirect to another host (§3.2). |
 | 2 | **Write through a read profile.** An agent with `git-read` uploads. | The operation is fixed by the command and checked against the capability before the channel exists; `put-object` is refused in a `download` channel; the upstream `git-lfs-authenticate` uses the channel's operation, so the host's token is read-only too where the host scopes it. |
 | 3 | **Other repositories.** An agent asks for objects of a repository outside the profile's patterns, or a path that climbs out. | Same `SplitPath` and pattern checks as git; the upstream path is the validated forward path, quoted with `gitproto.Quote`. `get-object` only for OIDs the batch answered in the same channel. The host decides what the credential may read; LFS objects are per repository on common hosts. |
-| 4 | **SSRF via the host.** A compromised host returns hrefs to internal services. | https only, host names only, public-only egress guard, bounded redirects with the same checks, optional per-remote host list (§3.2). |
-| 5 | **Leaking a long-lived credential to storage.** The `*.blob.core.windows.net` problem of API targets. | HallPass never adds its own credential to LFS requests; it sends only the host's per-URL headers. |
+| 4 | **SSRF via the host.** A compromised host returns hrefs to internal services. | https only, host names only, egress guard on the resolved IP at dial time (DNS rebinding), bounded redirects whose every target passes the same checks including `lfs.hosts`, optional per-remote host list (§3.2). |
+| 5 | **Leaking a long-lived credential to storage.** The `*.blob.core.windows.net` problem of API targets. | HallPass never adds its own credential to LFS requests; it sends only the host's per-URL headers, to the host they were issued for, and drops them on a redirect to a different host (§3.2). |
 | 6 | **Content integrity.** A malicious host or storage serves wrong bytes; an agent uploads bytes under someone else's OID. | Size and SHA-256 checked while streaming in both directions; a mismatch ends the transfer before completion, `verify` is not called. Upstream servers are expected to check OIDs too (T0). |
 | 7 | **Resource exhaustion.** Huge or endless objects, slow-loris transfers, many batches. | Per-object and per-channel limits, idle timeouts, the channel counts against concurrency limits and grant duration; the enforcer ends it on expiry, revocation or lockdown (HP-GRT-008). |
 | 8 | **Storage quota abuse.** An agent with `git-write` uploads objects without pushing a ref (ref rules do not apply to LFS objects). | Opt-in per profile; per-object and per-channel byte limits; every object recorded with its size. The host's quota is the backstop. |
@@ -213,7 +230,7 @@ write, gateway availability, the host's storage quota.
 
 **Residual risks.** HallPass handles LFS content in memory (it could read it; it already could read git packs).
 Host-issued tokens are held by HallPass for their lifetime. A host that scopes its LFS token per repository but not
-per operation still relies on HallPass's operation check. Locks are not supported in the first version.
+per operation still relies on HallPass's operation check. Locks are not supported (the capability is not advertised) in the first version.
 
 ## 5. Policy and compatibility
 
@@ -230,10 +247,10 @@ per operation still relies on HallPass's operation check. Locks are not supporte
 
 | Task | Content | Depends on | Ships in |
 |---|---|---|---|
-| T0 | Spike: against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Record in `docs/evidence/`. | — | — |
+| T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Record in `docs/evidence/`. | — | — |
 | T1 | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
-| T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation, batch, get/put/verify, quit, lock refusal), bounded parsers, fuzz targets. No network. | — | minor release |
-| T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server. | T0 | minor release |
+| T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; confirm with T0 what `transfer` value git-lfs 3.x sends over SSH. No network. | — | minor release |
+| T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
 | T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (T0's repository). | T4 | minor release |
 | T6 | Docs and records: THREAT_MODEL entry, security-guarantees, TEST_STRATEGY rows, operator and agent docs, CHANGELOG, `ParseCommand` package comment; ADR-0065 status to implemented once T5 passes. | T5 | minor release |
