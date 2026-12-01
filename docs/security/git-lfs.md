@@ -140,8 +140,8 @@ for the same result; (c) mixes git authorization into the API proxy and needs a 
    value or none is refused), object count and declared sizes within limits, OIDs are 64 hex characters, `hash-algo=sha256` is required), calls the host's batch API at `href + /objects/batch` with the host's header, and answers the agent with
    each object's action (`download`, `upload`, `noop`) or error, **without** hrefs, headers or URLs. The storage actions
    stay in HallPass, keyed by OID, until they expire. They are short: on GitHub an upload action lives 900 s, a download action 3600 s,
-   and the token that the verify action carries is the `git-lfs-authenticate` one. A `get-object`/`put-object` that arrives after
-   its action expired makes HallPass repeat the batch for that one OID itself (same channel, same checks); the agent sees nothing.
+   and the token that the verify action carries is the `git-lfs-authenticate` one. HallPass repeats the batch for one OID itself (same channel, same checks; the agent sees nothing) when a `get-object`/`put-object`
+   arrives and its storage action expires within 30 s (the same margin as tokens), and once more when a storage request returns 403 (clock skew). *T3 detail.*
    **Resolved by T0 (observed, git-lfs 3.8.0):** over the pure SSH protocol the client sends `transfer=ssh` and `hash-algo=sha256` as
    batch arguments (see T0 findings), so the strict check above matches real clients. Towards the host (HTTPS) HallPass
    itself sends `transfers: ["basic"]` and `hash_algo: "sha256"`. T2 confirms with other git-lfs 3.x versions.
@@ -274,12 +274,12 @@ advertised in the first version.
 
 | Task | Content | Depends on | Ships in |
 |---|---|---|---|
-| T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Record in `docs/evidence/`. | — | **done** for GitHub (2026-12-01, T0 findings); other hosts when they are added |
+| T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Recorded in git-lfs.md 'T0 findings'; the raw output stays outside the repository (it contains repository identifiers). | — | **done** for GitHub (2026-12-01, T0 findings); other hosts when they are added |
 | T1 | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
 | T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. | — | minor release |
 | T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
-| T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (T0's repository). | T4 | minor release |
+| T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (a fresh disposable repository with write and read-only deploy keys (as in T0)), including that the read-only key downloads objects the write key uploaded. | T4 | minor release |
 | T6 | Docs and records: THREAT_MODEL entry, security-guarantees, TEST_STRATEGY rows, operator and agent docs, CHANGELOG, `ParseCommand` package comment; ADR-0065 status to implemented once T5 passes. | T5 | minor release |
 | T7 (later) | Locks (`list-lock` with `git-read`, `lock`/`unlock` with `git-write`), relaying to hosts that serve `git-lfs-transfer`. | T6 | later |
 
@@ -298,7 +298,7 @@ advertised in the first version.
 
 ## T0 findings (2026-12-01)
 
-T0 ran in two steps: a local run of git-lfs 3.8.0 against a scripted fake SSH server (the protocol facts below), then a probe run by a person against
+T0 ran in two steps: a local run of git-lfs 3.8.0 against a scripted fake SSH server (the protocol facts below), then a probe run outside the gateway at the operator's request against
 a disposable private GitHub repository with one write deploy key and one read-only deploy key (git-lfs 3.8.0 client; github.com over SSH,
 host key pinned). **Observed** means seen in one of these runs; the probe used tiny objects (37 bytes) and one run per key. The raw output
 is not in this repository (it carries repository identifiers); the facts below are what the design relies on. Re-run the probe when a
@@ -322,7 +322,7 @@ host's behaviour is in doubt; GitHub's values are not a contract.
 
 | Question | Answer |
 |---|---|
-| Pure SSH (`git-lfs-transfer`) on the host | **Not supported**: `Invalid command`, exit 1, for both operations and both keys. git-lfs falls back to `git-lfs-authenticate`. |
+| Pure SSH (`git-lfs-transfer`) on the host | **Not supported**: `Invalid command`, exit 1, for both operations and both keys. git-lfs falls back to `git-lfs-authenticate` (fallback observed in the local run). |
 | `git-lfs-authenticate` answer | JSON with `href` (`https://lfs.github.com/<owner>/<repo>`), `header` (`Authorization: RemoteAuth …`, `Github-Deploy-Key`), `expires_at`, `expires_in`. Lifetime: **599 s** for `download`, **21599 s** for `upload`. |
 | Deploy keys | Both a write and a read-only deploy key get a download token. The write key gets an upload token. The **read-only key's `upload` authenticate fails** (exit 1, stderr `{"auth_status":"bad_permissions",…}`, "marked as read only"). An upload batch sent with a download token gets **403** "Bad credentials". So GitHub enforces read-only keys, at the token and at the batch API. User keys were not tested. |
 | Batch, upload | Per object: an `upload` action on `github-cloud.s3.amazonaws.com` (an S3 PUT; `expires_in` 900; headers `Authorization`, `x-amz-content-sha256`, `x-amz-date`) and a `verify` action on `lfs.github.com` (carries the `RemoteAuth` token). |
