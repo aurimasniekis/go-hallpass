@@ -127,14 +127,13 @@ for the same result; (c) mixes git authorization into the API proxy and needs a 
    `git-lfs-authenticate '<forward path>' <operation>` there. The JSON answer (`href`, `header`,
    `expires_in`/`expires_at`) stays in memory for this channel only, is never sent to the agent, logged or recorded,
    and is renewed when it expires. The operation sent upstream is the channel's operation, never the agent's text.
-6. `batch`: HallPass checks the request (operation equals the channel's, transfer is absent or `basic` (lenient: any
-   other value is refused), object count and declared sizes within limits, OIDs are 64 hex characters, hash algorithm
-   `sha256`), calls the host's batch API at `href + /objects/batch` with the host's header, and answers the agent with
+6. `batch`: HallPass checks the request (operation equals the channel's, `transfer=ssh` is required (any other
+   value or none is refused), object count and declared sizes within limits, OIDs are 64 hex characters, `hash-algo=sha256` is required), calls the host's batch API at `href + /objects/batch` with the host's header, and answers the agent with
    each object's action (`download`, `upload`, `noop`) or error, **without** hrefs, headers or URLs. The storage actions
    stay in HallPass, keyed by OID, until they expire.
-   **Open question for T0/T2:** the SSH adapter proposal may not send a `transfer` value in the SSH protocol at all.
-   T0/T2 confirm what git-lfs 3.x sends (and which hash algorithm field, if any) and fix the check to match; the lenient
-   check above (missing or `basic`) stays until then.
+   **Resolved by T0 (observed, git-lfs 3.8.0):** over the pure SSH protocol the client sends `transfer=ssh` and `hash-algo=sha256` as
+   batch arguments (see T0 findings), so the strict check above matches real clients. Towards the host (HTTPS) HallPass
+   itself sends `transfers: ["basic"]` and `hash_algo: "sha256"`. T2 confirms with other git-lfs 3.x versions.
 7. `get-object <oid>`: HallPass requests the stored `download` action (only for an OID the batch answered in this
    channel) and streams the body to the agent, hashing it on the way. A size or SHA-256 mismatch ends the transfer
    with an error status (the agent's git-lfs also verifies).
@@ -256,7 +255,7 @@ advertised in the first version.
 |---|---|---|---|
 | T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Record in `docs/evidence/`. | — | — |
 | T1 | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
-| T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; confirm with T0 what `transfer` value git-lfs 3.x sends over SSH. No network. | — | minor release |
+| T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. | — | minor release |
 | T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
 | T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (T0's repository). | T4 | minor release |
@@ -291,7 +290,7 @@ was exercised against GitHub.
   server must reply `status 200` + flush before the client continues.
 - The batch request is: `batch`, then arguments `transfer=ssh`, `hash-algo=sha256`, `refname=<ref>`, flush, then one `<oid> <size>` line per
   object, flush. So the SSH adapter sees **`transfer=ssh`** (the value the proposal in §2 worried about) and **`hash-algo=sha256`** explicitly;
-  the strict check can require both, and should reject any other value. Observed `refname=refs/heads/` (a bare prefix) when the repository had no
+  the strict check (§3.1 step 6) requires both and rejects any other value or none. This answers the open question on the SSH `transfer` value. Observed `refname=refs/heads/` (a bare prefix) when the repository had no
   resolvable HEAD; with a normal checkout it is expected to be the full ref. T2 must not depend on its value (confirm with a real checkout).
 - The capture was an upload; the download batch (same argument names expected) was not captured. T2 tests should cover both.
 - Not captured: put/get/verify/lock exchanges (the fake server answered the batch with an empty `status 200`).
@@ -306,7 +305,7 @@ was exercised against GitHub.
 | Server-side OID verification | Not observed. Needs an upload of a body that does not match its OID (to a disposable repository). |
 | Pure SSH (`git-lfs-transfer`) support on GitHub | Not observed live; expected unsupported, so the fallback above would apply. Confirm. |
 
-**Needed from control/Infra/operator to finish T0:** a disposable private GitHub repository with LFS enabled, (a) one write deploy key and one
+**Still pending (host side; Infra/operator):** the rows above stay open until a probe script has been run by a person against the disposable repository, once per key type. **Needed to finish T0:** a disposable private GitHub repository with LFS enabled, (a) one write deploy key and one
 read-only deploy key whose SSH credentials stay in the gateway, (b) a gateway role letting the agent run `git-lfs-authenticate <repo> upload|download`
 over `exec`, and (c) a person's approval to upload a few small test objects (including one whose bytes do not match the OID). Results then go in
 `docs/evidence/` per the T0 row above.

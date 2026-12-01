@@ -1300,9 +1300,10 @@
 - **Resolved (operator, 2026-11-30):** when a profile has not opted in, keep today's behaviour: exit 82, like an unknown
   repository, which reveals nothing. The specific "LFS not enabled for this profile" message (clearer for agents, but it
   tells them the repository exists and LFS is a possible capability) was not chosen.
-- **Open question for T0/T2 (still open):** which `transfer` value git-lfs 3.x sends over the SSH protocol (none, or `basic`) and
-  which hash-algorithm field, if any. The batch check accepts a missing or `basic` value until T0/T2 confirm (git-lfs.md
-  §3.1.6).
+- **Open question for T0/T2 (answered, 2026-12-01):** over the SSH protocol git-lfs 3.8.0 sends `transfer=ssh` and
+  `hash-algo=sha256` (observed with a scripted SSH server). The batch check now requires both and refuses anything else
+  (git-lfs.md §3.1.6, T0 findings). The host-side questions (authenticate answer, storage hosts, deploy-key use, OID
+  checks, pure SSH support on the host) remain pending a live probe; this does not relax any requirement.
 - **Alternatives:** (a) `git-lfs-authenticate` answered with an HTTPS endpoint on HallPass and a short-lived token:
   a new agent-facing listener and a bearer secret the agent holds (rejected for the API proxy in ADR-0060);
   (c) LFS through API targets: needs a batch-body classifier for read/write, a credential-less pass-through for
