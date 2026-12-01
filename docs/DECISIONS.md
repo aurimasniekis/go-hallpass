@@ -1264,7 +1264,7 @@
 
 ### ADR-0065 — Git LFS through the git gateway (security-relevant change)
 
-- **Status:** **accepted** (2026-11-30, operator review), not yet implemented; T1 starts now, T0 after. **Security-relevant
+- **Status:** **accepted** (2026-11-30, operator review), not yet implemented; T1 starts now (T0 done for GitHub, 2026-12-01). **Security-relevant
   change, flagged for operator review:** HallPass would carry Git LFS objects outside git packs (recorded as metadata only, like ADR-0047), hold
   short-lived LFS tokens the git host issues, and make HTTPS requests to URLs the host chooses. Design, threat
   analysis and task split: [security/git-lfs.md](security/git-lfs.md) (review item R-18).
@@ -1300,10 +1300,15 @@
 - **Resolved (operator, 2026-11-30):** when a profile has not opted in, keep today's behaviour: exit 82, like an unknown
   repository, which reveals nothing. The specific "LFS not enabled for this profile" message (clearer for agents, but it
   tells them the repository exists and LFS is a possible capability) was not chosen.
-- **Open question for T0/T2 (answered, 2026-12-01):** over the SSH protocol git-lfs 3.8.0 sends `transfer=ssh` and
-  `hash-algo=sha256` (observed with a scripted SSH server). The batch check now requires both and refuses anything else
-  (git-lfs.md §3.1.6, T0 findings). The host-side questions (authenticate answer, storage hosts, deploy-key use, OID
-  checks, pure SSH support on the host) remain pending a live probe; this does not relax any requirement.
+- **T0 questions (answered, 2026-12-01; git-lfs.md "T0 findings"):** over the SSH protocol git-lfs 3.8.0 sends `transfer=ssh` and
+  `hash-algo=sha256` (scripted SSH server); the batch check requires both. Against GitHub (disposable repository, write and
+  read-only deploy keys): `git-lfs-transfer` is **not supported**, so the upstream path is `git-lfs-authenticate` + HTTPS, as
+  decided; `git-lfs-authenticate` answers an `lfs.github.com` `href` with `RemoteAuth` and `Github-Deploy-Key` headers, valid
+  599 s (download) / 21599 s (upload); storage is `github-cloud.s3.amazonaws.com` (upload, 900 s) and
+  `github-cloud.githubusercontent.com` (download, 3600 s); deploy keys work and a read-only key is refused for `upload` by the host;
+  the host checks OIDs (S3 rejects a mismatched body); no redirects on downloads. Design effects: token renewal and per-OID
+  re-batching are on the normal path, `lfs.hosts` examples, and relaying to `git-lfs-transfer` hosts stays a later optimisation.
+  HallPass's own size/SHA-256 check is kept. No requirement was relaxed.
 - **Alternatives:** (a) `git-lfs-authenticate` answered with an HTTPS endpoint on HallPass and a short-lived token:
   a new agent-facing listener and a bearer secret the agent holds (rejected for the API proxy in ADR-0060);
   (c) LFS through API targets: needs a batch-body classifier for read/write, a credential-less pass-through for
@@ -1334,4 +1339,4 @@
 | R-14 | **Trivy unfixed-findings waiver** (ADR-0033 item 3, security-relevant). | Add `.trivyignore` with per-finding justification and expiry before 1.0; until then manual review. | RG-2 |
 | R-15 | **Versioning policy commitments** in docs/VERSIONING.md (ADR-0033 item 9). | **Resolved 2026-10-25 (operator decision):** accepted as written. | Resolved |
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
-| R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | Today LFS objects cannot be uploaded or downloaded through the gateway (`git-lfs-transfer` and `git-lfs-authenticate` fail with exit 81 and a misleading `exec` hint); `GIT_LFS_SKIP_SMUDGE=1` clones and pushes without new LFS objects work. **Accepted in ADR-0065 (2026-11-30, operator review; not yet implemented; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md); T1 starts now, T0 after):** the gateway terminates git-lfs's pure SSH protocol and acts as the LFS client towards the host with the profile's SSH credential, `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. Decided 2026-11-30: exit 82 is kept for profiles that have not opted in (ADR-0065). First step (T1): a clear refusal message. Operator approval given; implementation pending T0/T1. | — |
+| R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | Today LFS objects cannot be uploaded or downloaded through the gateway (`git-lfs-transfer` and `git-lfs-authenticate` fail with exit 81 and a misleading `exec` hint); `GIT_LFS_SKIP_SMUDGE=1` clones and pushes without new LFS objects work. **Accepted in ADR-0065 (2026-11-30, operator review; not yet implemented; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md); T1 starts now, T0 after):** the gateway terminates git-lfs's pure SSH protocol and acts as the LFS client towards the host with the profile's SSH credential, `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. Decided 2026-11-30: exit 82 is kept for profiles that have not opted in (ADR-0065). First step (T1): a clear refusal message. Operator approval given; implementation pending T1. **T0 done for GitHub (2026-12-01):** no `git-lfs-transfer` on the host (upstream is `git-lfs-authenticate` + HTTPS), deploy keys work, read-only keys are refused for upload by the host, the host checks OIDs, short token and action lifetimes (see ADR-0065 and the findings). | — |
