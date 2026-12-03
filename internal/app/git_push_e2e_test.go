@@ -25,6 +25,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto"
 	"github.com/aurimasniekis/go-hallpass/internal/inventory"
 	"github.com/aurimasniekis/go-hallpass/internal/policy"
+	"github.com/aurimasniekis/go-hallpass/internal/sshproxy"
 	"github.com/aurimasniekis/go-hallpass/internal/testutil/sshtest"
 )
 
@@ -430,6 +431,27 @@ func TestGatewayGitPushThinPackHostUnsupported(t *testing.T) {
 		out, code := e.push("origin", "HEAD:main")
 		e.refusedThin(out, code, "unsupported")
 	})
+}
+
+// The fetch resolves the bases (the graph proves a fast-forward) but the deadline passes before the checksum is
+// written: the late proof is not used (result "timeout"), and the push is refused even though every update is a
+// fast-forward in the resolved graph. This is the only thing that keeps a non-proven result after resolution from
+// letting the push through (the guard in gitPushGate that reports the pre-fetch ancestry).
+func TestGatewayGitPushThinPackLateProofRefused(t *testing.T) {
+	e := setupThinPush(t, thinPushOpts{optIn: true, tweaks: []func(*config.Config){func(c *config.Config) {
+		c.Git.ThinPushBases.Timeout = config.Duration(2 * time.Second)
+	}}})
+	hook := func() { time.Sleep(2200 * time.Millisecond) }
+	sshproxy.AfterBaseFetchTestHook.Store(&hook)
+	t.Cleanup(func() { sshproxy.AfterBaseFetchTestHook.Store(nil) })
+	out, code := e.push("origin", "HEAD:main")
+	bf := e.refusedThin(out, code, "timeout")
+	if bf["resolved"].(float64) < 1 {
+		t.Fatalf("base_fetch = %v, want the bases resolved before the deadline", bf)
+	}
+	if n := e.uploadPacks(); n != 1 {
+		t.Fatalf("host ran git-upload-pack %d times, want 1", n)
+	}
 }
 
 // pktLine encodes one pkt-line.
