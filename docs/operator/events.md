@@ -11,6 +11,8 @@ is off by default.
 | `evt.hallpass.<action>` | Every audit event, for example `evt.hallpass.request.created`, `evt.hallpass.request.approved`, `evt.hallpass.grant.revoked`, `evt.hallpass.operator.login`, `evt.hallpass.server.updated`, `evt.hallpass.policy.rule.created`. The action is the one shown on the console's audit page. | The audit record |
 | `evt.hallpass.session.<event>` | Agent and web-terminal sessions: `connection.opened`, `connection.closed`, `channel.opened`, `channel.exited`, `channel.failed`, `exec.requested`, `git.requested`, `git.push`, `git.push_refused`, `git.transferred`, `file.summary`, `recording.failed`, and `closed` when the session ends. | The session event |
 
+`git.push` and `git.push_refused` carry a `base_fetch` object when a thin push needed the base fetch (see [configuration.md](configuration.md#thin-push-base-fetch-r-17)): `result`, `requested` (the number of bases wanted), `received`, `resolved`, `bytes`, `duration_ms`, `fallback_dial`, and `bases` (the requested object IDs, at most 256, never content). `more_candidates` is true when a limit stopped the fetch. `git.transferred` carries `bytes_fetched` when a fetch read anything.
+
 Subscribe to `evt.hallpass.>` for everything. Each event carries CloudEvents headers:
 
 - `Nats-Msg-Id`: the event ID, which is also the payload's `id`. A retry publishes the same ID, so JetStream drops the

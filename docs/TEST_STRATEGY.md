@@ -402,6 +402,25 @@ Layer codes per §2. "Location" names the primary package or suite where those t
 | HP-DOC-006 | Changelog and versioning | D (documentation review) | WP24 |
 
 
+#### R-17 — Thin-push base fetch (ADR-0064; `internal/gitproto`, `internal/sshproxy`, `internal/access`, `internal/app`, `test/openssh`)
+
+R-17 is a review item, not a GOAL.md requirement, so these rows have no HP-ID. The design and the full test plan are in [security/thin-push-bases.md](security/thin-push-bases.md) §6.2 and §6.3. Layer codes as in §2.
+
+| Area | Tests | Layers |
+|---|---|---|
+| Commit retention, in-pack and candidate resolution, proof | `TestScanPackThinPushAfterBitmapRepack`, `TestScanPackParentOnlyWhereGitReadsIt`, `TestResolveWith`, `TestFetchedBases`, `TestResolveWithThinPushFromGit` | U, I (real git) |
+| Commit header parsing equals git's (T-pre precondition) | `TestResolveWithHeadersMatchGit` (SHA-1 and SHA-256, against git's own answers) | U, differential |
+| Fetch client: request bytes, budgets, host output | `TestFetchRequestBytes`, `TestFetchCommits`, `TestFetchCommitsMaxWants`, `TestFetchCommitsBadInput`, `TestFetchCommitsContext`, `TestFetchCommitsGitUploadPack` (real `git-upload-pack`) | U, I |
+| Fetch slots and result classes | `TestFetchSlots`, `TestFetchResult` | U |
+| Revalidation before the fetch (grant, current role, repository rules, `git-read`) | `TestRevalidateGit` | U, I |
+| Gateway, positive cases | `TestGatewayGitPushThinPackAfterBitmapRepack`, `…NotOptedIn`, `…MultiUpdateReport`, `…GloballyDisabled`, `…FallbackDial`, `…HostUnsupported`, `…LateProofRefused`, `…Revalidation`, `…RoleChangedWhileWaitingForSlot`, `…HostFailures` (`internal/app/git_push_e2e_test.go`) | I |
+| Gateway, negative cases (T5) | `TestGatewayGitPushThinPackAccessEndsDuringFetch`, `…SlotReleasedAfterFailedFetch`, `…FetchTooLarge`, `…NonFastForward` (`internal/app/git_push_thin_negative_e2e_test.go`) | I |
+| OpenSSH interop: second session on one connection, fallback dial | `TestOpenSSHGitThinPush` (`make test-openssh`) | O |
+| Fuzzing | `FuzzScanPack`, `FuzzResolveWith`, `FuzzApplyDelta`, `FuzzFetchResponse` | Z |
+| Configuration and profile rules | `TestThinPushBasesDefaults`, `TestThinPushBasesYAML`, `TestThinPushBasesBounds`, `TestThinPushBasesValidatedWhileDisabled`, `TestThinPushBasesEnvOverrides`, `TestGitRulesThinPushBasesJSON`, the `thin_push_bases` cases in `internal/inventory` | U |
+| Metrics | `hallpass_git_base_fetch_*` in `internal/obs/metrics` tests | U |
+| External verification against a hosted git service | none recorded in `docs/evidence/` | — |
+
 ### 3.1 Brief §23 coverage map
 
 | Brief test topic | Requirements |

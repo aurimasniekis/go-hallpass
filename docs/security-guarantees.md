@@ -56,6 +56,7 @@ These hold only when HallPass is deployed per the operator guide (`docs/operator
   metadata (repository, ref updates and bytes; file paths, operations, sizes and SHA-256 of sequential transfers), not
   as byte streams, so G-8 applies to shell and exec channels only. HallPass does not restrict which paths a
   file-transfer role reaches: the destination account's permissions do.
+- **Host reads for thin pushes.** A profile that opts into `thin_push_bases` lets a thin push that cannot otherwise be proven cause one fetch of missing commit objects from the git host, under that profile's credential, which the agent did not request (ADR-0064). The host decides what it serves by ID to that credential. The fetch is off by default and recorded as metadata. It cannot make an unprovable push land: missing, mismatched or hostile objects leave the push refused.
 - **Secret redaction.** Recordings capture what the session showed. Input recording, when enabled, may capture typed
   secrets. Authorized auditors can see both.
 - **Zero-delay revocation or zero loss of recording.** Up to 5 seconds of activity may continue after revocation. With `recording.durability: group` (the default), up to `flush_interval` (250 ms) of output can be

@@ -89,6 +89,8 @@ requestable, ties by name); pin the profile in the remote URL to keep two identi
 
 Git LFS is not supported yet: `git-lfs-transfer` and `git-lfs-authenticate` are refused (exit 81) before any access is requested. For work that does not touch LFS content, run git with `GIT_LFS_SKIP_SMUDGE=1` (and `git config lfs.locksverify false`). `git lfs locks` shows only "exit status 81", which is git-lfs behaviour.
 
+A push that HallPass refuses changes nothing on the host, and the reason is printed as `hallpass: push refused: …`. When the reason ends with `push again with git push --no-thin`, run the same push with `git push --no-thin …`. Where the operator allows it, the gateway may first fetch missing commits from the host, which can take up to the operator's timeout (20 s by default), before it proves the push or refuses it.
+
 ## APIs
 
 API targets (marked `(api)` in `list`) are HTTPS APIs called with their usual tools through the API proxy, which adds

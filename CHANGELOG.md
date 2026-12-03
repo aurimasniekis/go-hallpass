@@ -7,6 +7,25 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Added
+
+- Thin-push base fetch, **off by default and opt-in per access profile** (ADR-0064, R-17). After a repack with bitmaps
+  (`git gc`, `git maintenance`), git can send new commits as a thin pack, and a push of a branch update that
+  HallPass cannot prove from the pushed commits used to be refused. With the profile's `thin_push_bases` opt-in (it
+  needs `git-read` and `git-write`), HallPass now fetches the missing commit delta bases from the git host over a
+  second session on the same connection (protocol v2, `filter tree:0`, `deepen 1`), proves the fast-forward and lets the
+  push through. Any other outcome is refused as before, with the `--no-thin` hint. The outcome is recorded on the push
+  event as `base_fetch` and in `hallpass_git_base_fetch_total`.
+  - Configuration: the `git.thin_push_bases` section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`,
+    `max_concurrent`, `max_concurrent_per_agent`), validated at load, and the per-profile `thin_push_bases` field in the
+    REST API and the web console. See docs/operator/configuration.md and docs/operator/observability.md.
+
+### Security
+
+- Pack scanning memory budget: a delta that waits for its base is charged to the 64 MiB commit-data budget by the result
+  size it declares before it is applied, and a delta that fails to apply is charged too, so candidate deltas cannot
+  allocate past the budget. The change was made within the thin-push work and no release contains the code without it.
+
 ## [0.8.1] - 2026-12-03
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

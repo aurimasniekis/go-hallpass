@@ -84,13 +84,32 @@ collectors and `promhttp_metric_handler_*`.
 
 ### Git thin-push base fetches
 
-Declared for R-17 (ADR-0064). They are recorded only once the thin-push base fetch is wired up, so they stay at zero until then.
+Recorded once for each thin push that needs a fast-forward proof (ADR-0064), whatever the outcome. `disabled` counts thin
+pushes that were refused without any fetch because the global switch is off or the profile did not opt in.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `hallpass_git_base_fetch_total` | counter | `result` = `proven`, `not_proven`, `no_read`, `revalidation_failed`, `disabled`, `no_candidates`, `limit`, `timeout`, `busy`, `unsupported`, `host_refused`, `session_refused`, `error`, `other` | Thin-push base fetches by result. |
 | `hallpass_git_base_fetch_duration_seconds` | histogram | – | Time from the decision to fetch until the fetch ends. Buckets 50 ms–120 s. |
 | `hallpass_git_base_fetch_bytes` | histogram | – | Bytes received per fetch (whole upload-pack response). |
+
+The `result` values, and the same values in the `base_fetch.result` field of the push event:
+
+| Result | Meaning |
+|---|---|
+| `proven` | Every needed base was fetched, verified and resolved, and the push is a fast-forward. The push goes through. |
+| `not_proven` | The bases were fetched and resolved, but an update is still not a fast-forward. The push is refused. |
+| `no_read` | The grant or the current role lacks `git-read`. Nothing is fetched. |
+| `revalidation_failed` | Access no longer holds at the fetch: lockdown, storage below its reserve, an expired or revoked grant, the agent key, the login credential, policy, or a closed access session. Nothing is fetched. |
+| `disabled` | The global switch is off, the profile did not opt in, or it opted out after the push started. Nothing is fetched. |
+| `no_candidates` | No retained candidate delta needs a base that the pack lacks. Nothing is fetched. |
+| `limit` | More than `max_bases` bases are needed (none are requested), or the response is larger than `max_fetch_bytes`. |
+| `timeout` | `timeout` ended before the trailer decision, or the proof arrived after it. |
+| `busy` | No per-agent or gateway fetch slot became free within `timeout`. |
+| `unsupported` | The host answered with protocol v0, lacks `filter` or `shallow`, or uses another object format. |
+| `host_refused` | The host refused the fetch (for example, the object is not advertised to this credential) or sent an error. The host's text is not recorded. |
+| `session_refused` | The host refused a second session, and the fallback connection could not be opened. |
+| `error` | Any other failure, including a channel that ended while the bases were being resolved. |
 
 ### Access lifecycle and enforcement
 
