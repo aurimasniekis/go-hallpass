@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -888,6 +889,101 @@ func FuzzResolveWith(f *testing.F) {
 			if want := strings.Fields(out); !slices.Equal(g.parents[id], want) {
 				t.Fatalf("%q: parents %v, git reads %v", data, g.parents[id], want)
 			}
+		}
+	})
+}
+
+// bigCommit is a valid commit of about maxCommitBytes.
+func bigCommit(h int) []byte {
+	c := commitObj(h, "big")
+	return append(c[:len(c)-1], bytes.Repeat([]byte("x"), maxCommitBytes-len(c))...)
+}
+
+// copyAll is a delta that rebuilds base unchanged: a few bytes that make the scanner allocate len(base).
+func copyAll(base []byte) []byte {
+	d := appendDeltaSize(appendDeltaSize(nil, len(base)), len(base))
+	for off := 0; off < len(base); off += 0xffff {
+		d = appendCopy(d, off, min(len(base)-off, 0xffff))
+	}
+	return d
+}
+
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// TestDeltaBudget: many candidates on one large base must not allocate more than the commit-data budget (a delta's
+// declared result is charged before it is applied), in the fetched-base path and in the scan path.
+func TestDeltaBudget(t *testing.T) {
+	const h = 20
+	const n = 512
+	const slack = 64 << 20
+	base := bigCommit(h)
+	baseID := objectID(h, base)
+	delta := copyAll(base)
+
+	t.Run("ResolveWith", func(t *testing.T) {
+		objs := make([]pobj, n)
+		for i := range objs {
+			objs[i] = refDelta(baseID, delta)
+		}
+		pack := buildPack(h, objs...)
+		g := scan(t, pack)
+		var resolved int
+		var err error
+		alloc := allocated(func() {
+			resolved, err = g.ResolveWith(map[string]Object{baseID: {Type: "commit", Data: base}})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resolved > maxTotalCommitData/len(base) || resolved == 0 {
+			t.Errorf("resolved %d commits, budget allows %d", resolved, maxTotalCommitData/len(base))
+		}
+		if alloc > maxTotalCommitData+slack {
+			t.Errorf("allocated %d MiB for %d candidates", alloc>>20, n)
+		}
+		if g.complete {
+			t.Error("graph complete although candidates were left unresolved")
+		}
+	})
+	t.Run("ScanPack known base", func(t *testing.T) {
+		objs := []pobj{plain(objCommit, base)}
+		for range n {
+			objs = append(objs, refDelta(baseID, delta))
+		}
+		pack := buildPack(h, objs...)
+		var g *CommitGraph
+		alloc := allocated(func() { g = scan(t, pack) })
+		if alloc > 2*maxTotalCommitData+slack {
+			t.Errorf("allocated %d MiB for %d deltas", alloc>>20, n)
+		}
+		if g.res != nil && g.res.total > maxTotalCommitData {
+			t.Errorf("commit data %d beyond the budget", g.res.total)
+		}
+		if g.complete {
+			t.Error("graph complete although the budget was exhausted")
+		}
+	})
+	t.Run("ScanPack waiting on later base", func(t *testing.T) {
+		objs := make([]pobj, 0, n+1)
+		for range n {
+			objs = append(objs, refDelta(baseID, delta))
+		}
+		objs = append(objs, plain(objCommit, base))
+		pack := buildPack(h, objs...)
+		var g *CommitGraph
+		alloc := allocated(func() { g = scan(t, pack) })
+		if alloc > 2*maxTotalCommitData+slack {
+			t.Errorf("allocated %d MiB for %d candidates", alloc>>20, n)
+		}
+		if g.complete {
+			t.Error("graph complete although the budget was exhausted")
 		}
 	})
 }

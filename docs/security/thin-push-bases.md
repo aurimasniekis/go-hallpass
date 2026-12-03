@@ -44,7 +44,7 @@ by HallPass from its content.
 **Precondition.** The proof (with or without fetched bases) is sound only if HallPass reads a commit's `tree` and
 `parent` headers exactly as git does, so that the parents HallPass follows are the parents the host stores. Commit
 header parsing must therefore be equivalent to git's for every input git accepts, and reject what it cannot read the
-same way. This is task T-pre (open; T1 depends on it) and is checked differentially against git in T1 and `FuzzResolveWith`
+same way. This is task T-pre (merged; T1 depends on it) and is checked differentially against git in T1 and `FuzzResolveWith`
 (§6.2, §6.3).
 
 ## 3. Threat analysis

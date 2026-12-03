@@ -295,8 +295,11 @@ func scanObjects(t *byteTee, hashLen int, lim scanLimits, onCommit func(string, 
 			if !baseKnown {
 				continue // an offset delta whose base is not a commit of the pack
 			}
-			if data, err = applyDelta(base, data); err != nil {
+			var ok bool
+			if data, ok, err = g.applyBudgeted(base, data); err != nil {
 				return nil, err
+			} else if !ok {
+				continue // the commit-data budget is spent: nothing is applied any more
 			}
 		} else if typ != objCommit {
 			continue
@@ -348,17 +351,54 @@ func (res *resolver) retain(g *CommitGraph, t *byteTee, start int64, size uint64
 // ErrPack when a waiting delta does not apply to its base: the pack is malformed and the host refuses it too. The other
 // deltas are still resolved.
 func (g *CommitGraph) addCommit(off int64, data []byte) (int, error) {
-	res := g.res
-	type job struct {
-		off  int64
-		data []byte // a commit to add
+	return g.run([]job{{off: off, data: data}})
+}
+
+// job is a unit of work for run: a commit to add, or a delta (already counted in the budget) to apply to base first.
+type job struct {
+	off   int64
+	data  []byte // a commit to add, when delta is nil
+	base  []byte
+	delta []byte
+}
+
+// applyBudgeted applies delta to base unless the result, as the delta declares it, no longer fits the commit-data
+// budget; ok is false then and the graph is incomplete. The check comes before any allocation, so the memory and CPU
+// spent on deltas stay within maxTotalCommitData however many candidates wait for one base. The caller charges the
+// result when it adds the commit.
+func (g *CommitGraph) applyBudgeted(base, delta []byte) (out []byte, ok bool, err error) {
+	_, dst, valid := deltaHeader(delta)
+	if !valid || dst > maxCommitBytes {
+		return nil, false, fmt.Errorf("%w: delta size", ErrPack)
 	}
-	queue := []job{{off, data}}
+	if g.res.total+int(dst) > maxTotalCommitData { // dst <= maxCommitBytes
+		g.complete = false
+		return nil, false, nil
+	}
+	out, err = applyDeltaCap(base, delta, dst)
+	return out, err == nil, err
+}
+
+// run adds the commits of jobs and, in turn, those rebuilt from them. Waiting candidates are queued, not their results:
+// a delta is applied only when its turn comes and its declared result still fits the budget.
+func (g *CommitGraph) run(queue []job) (int, error) {
+	res := g.res
 	added := 0
 	var firstErr error
 	for len(queue) > 0 {
 		j := queue[0]
+		queue[0] = job{}
 		queue = queue[1:]
+		if j.delta != nil {
+			out, ok, err := g.applyBudgeted(j.base, j.delta)
+			if err != nil {
+				firstErr = cmp.Or(firstErr, err)
+			}
+			if !ok {
+				continue
+			}
+			j.data = out
+		}
 		if res.total+len(j.data) > maxTotalCommitData {
 			g.complete = false
 			continue
@@ -381,12 +421,7 @@ func (g *CommitGraph) addCommit(off int64, data []byte) (int, error) {
 		for _, key := range []string{"o" + strconv.FormatInt(j.off, 10), "r" + id} {
 			for _, c := range res.waiting[key] {
 				res.pending--
-				out, err := applyDelta(j.data, c.delta)
-				if err != nil {
-					firstErr = cmp.Or(firstErr, err)
-					continue
-				}
-				queue = append(queue, job{c.off, out})
+				queue = append(queue, job{off: c.off, base: j.data, delta: c.delta})
 			}
 			delete(res.waiting, key)
 		}
@@ -470,12 +505,7 @@ func (g *CommitGraph) ResolveWith(bases map[string]Object) (int, error) {
 		delete(res.waiting, "r"+id)
 		for _, c := range waiting {
 			res.pending--
-			out, err := applyDelta(obj.Data, c.delta)
-			if err != nil {
-				firstErr = cmp.Or(firstErr, err)
-				continue
-			}
-			n, err := g.addCommit(c.off, out)
+			n, err := g.run([]job{{off: c.off, base: obj.Data, delta: c.delta}})
 			resolved += n
 			if err != nil {
 				firstErr = cmp.Or(firstErr, err)
@@ -607,7 +637,11 @@ func endOfStream(zr io.Reader) error {
 }
 
 // applyDelta applies a git delta to base.
-func applyDelta(base, delta []byte) ([]byte, error) {
+func applyDelta(base, delta []byte) ([]byte, error) { return applyDeltaCap(base, delta, 64<<10) }
+
+// applyDeltaCap is applyDelta with the initial capacity of the result, at most the size the delta declares. A caller that
+// has charged the declared size to a budget passes it, so the result is allocated once.
+func applyDeltaCap(base, delta []byte, capHint uint64) ([]byte, error) {
 	r := bytes.NewReader(delta)
 	srcSize, err := deltaSize(r)
 	if err != nil || srcSize != uint64(len(base)) {
@@ -618,7 +652,7 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: delta size", ErrPack)
 	}
 	// Grow with the output rather than trusting the declared size: a delta of a few bytes may declare 1 MiB.
-	out := make([]byte, 0, min(dstSize, 64<<10))
+	out := make([]byte, 0, min(dstSize, capHint))
 	for r.Len() > 0 {
 		cmd, _ := r.ReadByte()
 		if cmd&0x80 != 0 {
