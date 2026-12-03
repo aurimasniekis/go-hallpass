@@ -378,8 +378,9 @@ func TestGatewayGitLFSSSRFHrefs(t *testing.T) {
 			if f.requestsTo(lfstest.StorageHost) != 0 {
 				t.Fatal("the storage host was contacted")
 			}
-			// Only the URL policy refuses before a dial; the transport itself would also fail (a plain-http request
-			// sent to the reference server's TLS port never reaches a handler), so check that nothing was resolved.
+			// Nothing is resolved before the refusal: for a redirect the URL policy refuses it, and for a batch href
+			// Client.dial's port check does (the href's host is normalised without its port). A plain-http request sent to
+			// the reference server's TLS port would also fail, but never reaches a handler, so check that nothing was resolved.
 			if tc.noLookup {
 				if n := rr.except(lfstest.BatchHost); n != 0 {
 					t.Fatalf("the href's host was resolved (%d lookups): the URL policy did not refuse it", n)
@@ -651,7 +652,7 @@ func TestGatewayGitLFSReadOnlyPushRealClient(t *testing.T) {
 	must(t, os.WriteFile(keyFile, pem.EncodeToMemory(blk), 0o600))
 	gwHost, gwPort, _ := net.SplitHostPort(f.addr)
 	must(t, os.WriteFile(knownHosts, fmt.Appendf(nil, "[%s]:%s %s\n", gwHost, gwPort, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(f.hostPK)))), 0o600))
-	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_TRACE=1",
 		"GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@example.test", "GIT_COMMITTER_NAME=agent",
 		"GIT_COMMITTER_EMAIL=agent@example.test", "HOME="+dir, "GIT_CONFIG_COUNT=2",
 		"GIT_CONFIG_KEY_0=lfs.ssh.automultiplex", "GIT_CONFIG_VALUE_0=false",
@@ -699,12 +700,18 @@ func TestGatewayGitLFSReadOnlyPushRealClient(t *testing.T) {
 	}
 	// Not "git push": git itself is refused at the receive-pack connection before the pre-push hook would run git-lfs.
 	// "git lfs push" is what the hook runs: the LFS client uploads the objects over its own SSH channel.
+	// GIT_TRACE shows git-lfs's own attempt: it opens git-lfs-transfer upload, the gateway refuses the channel for the
+	// profile's capability (the unknown-repository answer, exit 82), and git-lfs then falls back to git-lfs-authenticate.
+	// The refusal must follow that attempt: a failure elsewhere (a tripped storage reserve, an internal error) does not
+	// produce this text.
 	out, code := git(repo, "lfs", "push", "origin", "main")
 	if code == 0 {
 		t.Fatalf("a read-only profile pushed LFS objects: %s", out)
 	}
-	if !strings.Contains(out, "access") && !strings.Contains(out, "not found") && !strings.Contains(out, "git-lfs-transfer") && !strings.Contains(out, "git-lfs") {
-		t.Fatalf("unexpected failure output: %s", out)
+	attempt := strings.Index(out, "git-lfs-transfer github/acme/api.git upload")
+	refusal := strings.Index(out, "hallpass: repository not found or not permitted")
+	if attempt < 0 || refusal < attempt {
+		t.Fatalf("the upload channel was not refused for the profile's capability (the failure is elsewhere): %s", out)
 	}
 	if _, ok := f.ref.Object(lfstest.OID(content)); ok {
 		t.Fatal("the object reached the LFS host")
