@@ -7,10 +7,25 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-03
+## [0.8.1] - 2026-12-03
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
 > [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+0.8.0 was tagged but never published: the release image scan stopped it on the golang.org/x/net vulnerability below. Its
+changes ship in this release; see the 0.8.0 section.
+
+### Security
+
+- Dependency `golang.org/x/net` is bumped from v0.61.0 to v0.62.0, fixing CVE-2026-78661 (HIGH): a denial of service
+  through crafted HTML in `golang.org/x/net/html`.
+- Dependency `github.com/klauspost/compress` is bumped from v1.20.1 to v1.20.2, fixing GO-2026-6865 /
+  GHSA-fpmh-frq8-7rj8 (a zstd panic on two-block frames). It is linked in through the NATS client; HallPass does not
+  call the affected code.
+
+## [0.8.0] - 2026-12-03
+
+> **Not published.** The release image scan found CVE-2026-78661 in golang.org/x/net; these changes ship in 0.8.1.
 
 ### Added
 
@@ -379,7 +394,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.2...v0.7.3
