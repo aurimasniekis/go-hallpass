@@ -2650,7 +2650,11 @@ components:
         to new channels; channels that are already open continue until their grant ends.
       properties:
         enabled: {type: boolean, description: "Opt this profile into Git LFS. Absent means false."}
-        max_object_bytes: {type: integer, format: int64, description: "Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it."}
+        max_object_bytes:
+          description: "Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it."
+          oneOf:
+            - {const: 0}
+            - {type: integer, format: int64, minimum: 1048576, maximum: 68719476736}
         max_batches: {type: integer, minimum: 0, maximum: 10000, description: "Lowers the gateway's limit of batch commands per channel (git.lfs.max_batches_per_channel) for this profile. 0 or absent uses the gateway's limit; a profile can never raise it."}
     GitRemote:
       type: object

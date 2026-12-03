@@ -2631,11 +2631,8 @@ export interface components {
         GitLFSRules: {
             /** @description Opt this profile into Git LFS. Absent means false. */
             enabled?: boolean;
-            /**
-             * Format: int64
-             * @description Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it.
-             */
-            max_object_bytes?: number;
+            /** @description Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it. */
+            max_object_bytes?: 0 | number;
             /** @description Lowers the gateway's limit of batch commands per channel (git.lfs.max_batches_per_channel) for this profile. 0 or absent uses the gateway's limit; a profile can never raise it. */
             max_batches?: number;
         };
