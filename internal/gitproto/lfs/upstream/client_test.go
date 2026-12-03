@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs"
@@ -122,27 +123,34 @@ func TestUploadMismatch(t *testing.T) {
 	oid := oidOf(data)
 	f.mustBatch(lfs.Object{OID: oid, Size: int64(len(data))})
 	ctx := context.Background()
-	// Same size, other bytes: storage (like S3) refuses, and Verify is refused afterwards.
-	err := f.c.Put(ctx, oid, int64(len(data)), strings.NewReader("other  content!!"))
-	if err == nil {
-		t.Fatal("mismatching upload succeeded")
+	for name, body := range map[string]io.Reader{
+		"same size, other bytes":       strings.NewReader("other  content!!"),
+		"same size, other bytes, slow": iotest.OneByteReader(strings.NewReader("other  content!!")),
+		"too long":                     strings.NewReader(string(data) + "x"),
+		"too long, slow":               iotest.OneByteReader(strings.NewReader(string(data) + "x")),
+		"too short":                    strings.NewReader(string(data[:5])),
+		"fails before the last byte":   io.MultiReader(bytes.NewReader(data[:len(data)-1]), errReader{lfs.ErrMismatch}),
+		"fails before last byte, slow": iotest.OneByteReader(io.MultiReader(bytes.NewReader(data[:len(data)-1]), errReader{lfs.ErrMismatch})),
+	} {
+		err := f.c.Put(ctx, oid, int64(len(data)), body)
+		if !errors.Is(err, lfs.ErrMismatch) {
+			t.Errorf("%s: %v", name, err)
+		}
+		checkSafe(t, err)
 	}
-	checkSafe(t, err)
+	// HallPass's own check: no mismatching body ever completed upstream (storage's OID check never had to act).
+	if len(f.ref.uploaded) != 0 || len(f.ref.complete) != 0 {
+		t.Fatalf("storage got a whole mismatching body: %v", f.ref.complete)
+	}
 	if err := f.c.Verify(ctx, oid, int64(len(data))); statusOfErr(err) != 409 {
 		t.Fatalf("verify after a failed put: %v", err)
 	}
-	// A body that fails before its last byte (what the lfs server does on a mismatch) never completes upstream.
-	err = f.c.Put(ctx, oid, int64(len(data)), io.MultiReader(bytes.NewReader(data[:len(data)-1]), errReader{lfs.ErrMismatch}))
-	if !errors.Is(err, lfs.ErrMismatch) {
-		t.Fatalf("put with a failing body: %v", err)
+	// The real body, slowly, still works.
+	if err := f.c.Put(ctx, oid, int64(len(data)), iotest.OneByteReader(bytes.NewReader(data))); err != nil {
+		t.Fatalf("slow put: %v", err)
 	}
-	if len(f.ref.uploaded) != 0 || len(f.ref.complete) != 1 { // only the same-size, other-bytes body completed
-		t.Fatalf("storage stored a failed upload or got its whole body: %v", f.ref.complete)
-	}
-	// A body longer than the size fails too.
-	err = f.c.Put(ctx, oid, int64(len(data)), strings.NewReader(string(data)+"x"))
-	if err == nil || len(f.ref.uploaded) != 0 {
-		t.Fatalf("too long body: %v", err)
+	if err := f.c.Verify(ctx, oid, int64(len(data))); err != nil {
+		t.Fatalf("verify: %v", err)
 	}
 }
 

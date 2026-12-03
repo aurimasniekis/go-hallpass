@@ -409,8 +409,9 @@ How the design was read where it leaves room (no requirement relaxed):
 - **Host-issued headers.** Validated (count, size, syntax); framing, hop-by-hop and proxy headers (`Host`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `Expect`, `Referer`, …) are dropped. HallPass adds only its own `Accept`/`Content-Type`,
   `User-Agent` and, on uploads, `Expect`.
-- **Integrity.** Downloads are checked again in the client (length, Content-Length, no content encoding, SHA-256 at EOF). Uploads count
-  and hash what is sent; T2's reader withholds the last byte on a mismatch so the storage request never completes. `Verify` is only
+- **Integrity.** Downloads are checked again in the client (length, Content-Length, no content encoding, SHA-256 at EOF). Uploads are
+  checked by the client as well: like T2's reader it withholds the last byte until the agent's data has ended with the declared size and
+  SHA-256, so a body that is too long, too short or different never completes a storage request, independent of T2. `Verify` is only
   called after a matching `Put` of the same client; an upload batch that answers "already there" on re-batch counts as uploaded.
 - **Timeouts.** `RequestTimeout` (60 s) bounds `git-lfs-authenticate`, batch and verify calls and response headers; `IdleTimeout`
   (60 s) ends a transfer only while the storage side makes no progress. Time spent waiting for the agent is T4's idle timeout.

@@ -529,49 +529,100 @@ func (g *getBody) Close() error {
 // errDetached is returned to a transport that reads an upload body after Put has returned.
 var errDetached = errors.New("upload body detached")
 
-// putBody passes the agent's data to the upload request, hashing it. Once Put returns it is detached, so the
+// putBody passes the agent's data to the upload request, checking its size and SHA-256. Like the lfs server's
+// reader it holds back the last byte until the source has ended and matched, so a body that is too long, too short or
+// has another digest fails before the storage request can complete. Once Put returns it is detached, so the
 // transport (which may still hold it in another goroutine) never reads the session's stream again.
 type putBody struct {
 	mu       sync.Mutex
 	r        io.Reader
 	wd       *watchdog
+	oid      string
 	size     int64
 	n        int64
 	h        hash.Hash
+	buf      []byte
+	pending  []byte
+	held     bool
+	heldB    byte
+	eof      bool
 	err      error
 	detached bool
+}
+
+func newPutBody(r io.Reader, wd *watchdog, oid string, size int64) *putBody {
+	return &putBody{r: r, wd: wd, oid: oid, size: size, h: sha256.New(), buf: make([]byte, 32<<10)}
 }
 
 func (b *putBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.detached {
+	switch {
+	case b.detached:
 		return 0, errDetached
+	case len(b.pending) > 0:
+		n := copy(p, b.pending)
+		b.pending = b.pending[n:]
+		return n, nil
+	case b.err != nil:
+		return 0, b.err
+	case b.eof:
+		return 0, io.EOF
+	case len(p) == 0:
+		return 0, nil
 	}
 	// Time spent waiting for the agent is not storage idle time.
 	b.wd.stop()
-	n, err := b.r.Read(p)
-	if int64(n) > b.size-b.n {
-		b.err = lfs.ErrMismatch
-		return 0, b.err
+	defer b.wd.start()
+	for {
+		off := 0
+		if b.held {
+			b.buf[0], off = b.heldB, 1
+		}
+		n, err := b.r.Read(b.buf[off:])
+		if int64(n) > b.size-b.n {
+			b.err = lfs.ErrMismatch
+			return 0, b.err
+		}
+		b.h.Write(b.buf[off : off+n])
+		b.n += int64(n)
+		k := off + n
+		if errors.Is(err, io.EOF) {
+			if b.n != b.size || hex.EncodeToString(b.h.Sum(nil)) != b.oid {
+				b.err = lfs.ErrMismatch
+				return 0, b.err
+			}
+			b.eof, b.held = true, false
+			if k == 0 {
+				return 0, io.EOF
+			}
+			b.pending = b.buf[:k]
+			break
+		}
+		if err != nil {
+			b.err = err
+			return 0, err
+		}
+		if k <= 1 {
+			b.held, b.heldB = k == 1, b.buf[0]
+			continue
+		}
+		b.pending, b.heldB, b.held = b.buf[:k-1], b.buf[k-1], true
+		break
 	}
-	b.h.Write(p[:n])
-	b.n += int64(n)
-	if err != nil && !errors.Is(err, io.EOF) {
-		b.err = err
-		return n, err
-	}
-	b.wd.start()
-	return n, err
+	n := copy(p, b.pending)
+	b.pending = b.pending[n:]
+	return n, nil
 }
 
-// detach stops further reads and returns what was read.
-func (b *putBody) detach() (n int64, sum string, err error) {
+// detach stops further reads and returns how much was read, whether the whole body was read and matched, and the
+// body's error.
+func (b *putBody) detach() (n int64, complete bool, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.detached = true
 	b.wd.stop()
-	return b.n, hex.EncodeToString(b.h.Sum(nil)), b.err
+	return b.n, b.eof && b.err == nil, b.err
 }
 
 // Put implements lfs.Backend: it streams body to the stored upload action with a Content-Length, hashing it. A body
@@ -627,7 +678,7 @@ func (c *Client) putOnce(ctx context.Context, a *target, oid string, size int64,
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	wd := newWatchdog(c.o.IdleTimeout, cancel)
-	pb := &putBody{r: body, wd: wd, size: size, h: sha256.New()}
+	pb := newPutBody(body, wd, oid, size)
 	var rb io.Reader = pb
 	if size == 0 {
 		rb = http.NoBody
@@ -645,13 +696,13 @@ func (c *Client) putOnce(ctx context.Context, a *target, oid string, size int64,
 		discard(resp)
 	}
 	cancel()
-	n, sum, berr := pb.detach()
+	n, complete, berr := pb.detach()
 	switch {
 	case berr != nil:
 		return 0, n, fail(502, berr, "reading the object failed")
 	case err != nil:
 		return 0, n, wd.failure(err)
-	case resp.StatusCode >= 200 && resp.StatusCode <= 299 && (n != size || sum != oid):
+	case resp.StatusCode >= 200 && resp.StatusCode <= 299 && size > 0 && !complete:
 		return 0, n, fail(502, lfs.ErrMismatch, "the uploaded data does not match the object's size or oid")
 	}
 	return resp.StatusCode, n, nil
