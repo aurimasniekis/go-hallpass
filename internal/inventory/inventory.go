@@ -81,6 +81,8 @@ type Server struct {
 	ActiveHostID int               `json:"active_host_identities"`
 	// API holds the host names of an API target; nil for other kinds.
 	API *APITarget `json:"api,omitempty"`
+	// Git holds the settings of a git remote (kind git); nil when none are set.
+	Git *GitRemote `json:"git,omitempty"`
 	// DeletedAt is set for a deleted server, which is kept only so history can name it (Alias is its former name).
 	DeletedAt *time.Time `json:"deleted_at,omitempty"`
 }
@@ -224,6 +226,8 @@ type ServerInput struct {
 	Labels      *map[string]string `json:"labels,omitempty"`
 	// API sets the host names of an API target (kind api); its address and port follow from them.
 	API *APITarget `json:"api,omitempty"`
+	// Git sets the settings of a git remote (kind git).
+	Git *GitRemote `json:"git,omitempty"`
 }
 
 func deref[T any](p *T, def T) T {
@@ -254,10 +258,15 @@ func (svc *Service) validateServer(v *apperr.Validation, s *Server) {
 		validateAPITarget(v, s)
 	} else if s.API != nil {
 		v.Add("api", "host names are only for API targets")
+	} else if s.Git != nil && s.Kind != KindGit {
+		v.Add("git", "git settings are only for git remotes")
 	} else if svc.opts.Guard == nil {
 		v.Add("address", "egress policy not configured")
 	} else if err := svc.opts.Guard.ValidateDestination(s.Address, s.Port); err != nil {
 		v.Add("address", "%s", err.Error())
+	}
+	if s.Kind == KindGit {
+		validateGitRemote(v, s.Git)
 	}
 	if len(s.Metadata) > 32 {
 		v.Add("metadata", "at most 32 entries")
@@ -281,6 +290,7 @@ func (svc *Service) CreateServer(ctx context.Context, actor audit.Actor, in Serv
 	if srv.API = normalizeAPITarget(in.API); srv.Kind == KindAPI {
 		srv.Address, srv.Port = srv.API.PrimaryHost(), APIPort
 	}
+	srv.Git = normalizeGitRemote(in.Git)
 	v := &apperr.Validation{}
 	svc.validateServer(v, srv)
 	if err := v.Err(); err != nil {
@@ -305,6 +315,9 @@ func (svc *Service) CreateServer(ctx context.Context, actor audit.Actor, in Serv
 		if err := tx.Q.SetServerAPIHosts(ctx, db.SetServerAPIHostsParams{ApiHostsJson: apiJSON(srv.API), ID: id}); err != nil {
 			return err
 		}
+		if err := tx.Q.SetServerGitRemote(ctx, db.SetServerGitRemoteParams{GitRemoteJson: gitRemoteJSON(srv.Git), ID: id}); err != nil {
+			return err
+		}
 		if err := svc.setServerGroupsLabels(ctx, tx, id, srv.Groups, srv.Labels); err != nil {
 			return err
 		}
@@ -312,7 +325,7 @@ func (svc *Service) CreateServer(ctx context.Context, actor audit.Actor, in Serv
 			return err
 		}
 		_, err := svc.audit.Append(ctx, tx, audit.Event{Actor: actor, Action: "server.created", Target: audit.Target{Type: "server", ID: id},
-			Details: map[string]any{"kind": srv.Kind, "alias": srv.Alias, "address": srv.Address, "port": srv.Port, "enabled": srv.Enabled, "api": srv.API}})
+			Details: map[string]any{"kind": srv.Kind, "alias": srv.Alias, "address": srv.Address, "port": srv.Port, "enabled": srv.Enabled, "api": srv.API, "git": srv.Git}})
 		svc.publish(tx, eventbus.TopicInventoryChanged, id)
 		return err
 	})
@@ -362,6 +375,9 @@ func (svc *Service) UpdateServer(ctx context.Context, actor audit.Actor, id stri
 	if in.API != nil {
 		next.API = normalizeAPITarget(in.API)
 	}
+	if in.Git != nil {
+		next.Git = normalizeGitRemote(in.Git)
+	}
 	if next.Kind == KindAPI {
 		next.Address, next.Port = next.API.PrimaryHost(), APIPort
 	}
@@ -394,6 +410,9 @@ func (svc *Service) UpdateServer(ctx context.Context, actor audit.Actor, id stri
 		if err := tx.Q.SetServerAPIHosts(ctx, db.SetServerAPIHostsParams{ApiHostsJson: apiJSON(next.API), ID: id}); err != nil {
 			return err
 		}
+		if err := tx.Q.SetServerGitRemote(ctx, db.SetServerGitRemoteParams{GitRemoteJson: gitRemoteJSON(next.Git), ID: id}); err != nil {
+			return err
+		}
 		var grps []string
 		var labels map[string]string
 		if in.Groups != nil {
@@ -414,6 +433,9 @@ func (svc *Service) UpdateServer(ctx context.Context, actor audit.Actor, id stri
 		}
 		if next.API != nil && !slices.Equal(next.API.Hosts, cur.API.Hosts) {
 			details["api"], details["previous_api"] = next.API, cur.API
+		}
+		if !slices.Equal(next.Git.LFSHosts(), cur.Git.LFSHosts()) {
+			details["git"], details["previous_git"] = next.Git, cur.Git
 		}
 		_, err = svc.audit.Append(ctx, tx, audit.Event{Actor: actor, Action: "server.updated", Target: audit.Target{Type: "server", ID: id}, Details: details})
 		svc.publish(tx, eventbus.TopicInventoryChanged, id)
@@ -620,6 +642,12 @@ func serverFromRow(r db.Server) *Server {
 		var a APITarget
 		if json.Unmarshal([]byte(r.ApiHostsJson.String), &a) == nil {
 			s.API = &a
+		}
+	}
+	if r.GitRemoteJson.Valid {
+		var g GitRemote
+		if json.Unmarshal([]byte(r.GitRemoteJson.String), &g) == nil {
+			s.Git = &g
 		}
 	}
 	if r.DeletedAt.Valid {

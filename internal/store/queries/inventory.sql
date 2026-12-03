@@ -139,6 +139,9 @@ WHERE id = sqlc.arg(id) AND enabled != sqlc.arg(enabled);
 -- name: SetServerAPIHosts :exec
 UPDATE servers SET api_hosts_json = ? WHERE id = ?;
 
+-- name: SetServerGitRemote :exec
+UPDATE servers SET git_remote_json = ? WHERE id = ?;
+
 -- name: SetServerAPICA :exec
 UPDATE servers SET api_ca_cert = ?, api_ca_key_enc = ? WHERE id = ?;
 

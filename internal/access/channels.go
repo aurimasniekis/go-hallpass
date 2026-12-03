@@ -99,6 +99,9 @@ type RegisterInput struct {
 	// grant git-write for git-receive-pack and git-read otherwise, instead of exec.
 	GitService string
 	GitRepo    string
+	// GitLFSOperation is "download" (git-read) or "upload" (git-write) for GitService git-lfs-transfer; the role's
+	// git rules must also opt into Git LFS (ADR-0065).
+	GitLFSOperation string
 	// Subsystem is "sftp" for a file transfer; the role must grant file-transfer instead of exec.
 	Subsystem string
 	// APIHost is the API host of a tunnel through the API proxy; the role must grant api instead of exec.
@@ -194,6 +197,19 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 		role := inventory.RoleFromRow(roleRow)
 		need := inventory.CapExec
 		switch {
+		case in.GitService == gitproto.LFSTransfer:
+			switch {
+			case !role.Git.LFSEnabled():
+				return ErrCapability
+			case in.GitLFSOperation == gitproto.LFSUpload:
+				need = inventory.CapGitWrite
+			case in.GitLFSOperation == gitproto.LFSDownload:
+				need = inventory.CapGitRead
+			default:
+				return ErrCapability
+			}
+		case in.GitLFSOperation != "":
+			return ErrCapability
 		case in.GitService == gitproto.ReceivePack:
 			need = inventory.CapGitWrite
 		case in.GitService != "":
@@ -245,7 +261,7 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 			ID: chID, ConnectionID: in.ConnectionID, AccessSessionID: sess.ID, GrantID: g.ID, AgentID: g.AgentID, RoleID: g.RoleID,
 			Kind: in.Kind, Pty: b2i(in.PTY), OpenedAt: tx.NowMicros(), BootID: svc.opts.BootID,
 			GitService: optString(in.GitService), GitRepo: optString(in.GitRepo), Subsystem: optString(in.Subsystem),
-			ApiHost: optString(in.APIHost),
+			ApiHost: optString(in.APIHost), GitLfsOperation: optString(in.GitLFSOperation),
 		}); err != nil {
 			return err
 		}

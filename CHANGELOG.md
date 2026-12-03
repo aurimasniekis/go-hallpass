@@ -7,6 +7,30 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Added
+
+- Git LFS through git remotes, **gateway side only; profiles cannot opt in through the REST API or web UI yet**
+  (ADR-0065, R-18; tested with git-lfs 3 against a local LFS server, not yet against a hosted service):
+  - The gateway serves `git-lfs-transfer <remote>/<owner>/<repo>.git download|upload` and acts as the LFS client
+    towards the host: it runs `git-lfs-authenticate` there over the profile's SSH connection and calls the host's
+    batch API and storage URLs itself, through a public-only egress guard. Host tokens and URLs never reach the agent
+    or the records.
+  - Access: the profile's `git.lfs.enabled` opt-in (default off), `git-read` for downloads, `git-write` for
+    uploads. The profile may lower the object limit, and the git remote may restrict LFS and storage host names
+    (`lfs.hosts`). Database migration 0034 adds both, with the channel's LFS operation.
+  - The `git.lfs` config section: `enabled` (default true), `max_object_bytes` (2 GiB), `max_batch_objects`
+    (100), `max_bytes_per_channel` (10 GiB), `request_timeout` and `idle_timeout` (1m), `allow_cidrs` and
+    `allow_special_cidrs`.
+  - Timeline events `git.lfs.batch` and `git.lfs.object` (OIDs, sizes, results, storage host names) and the metrics
+    `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total`.
+
+### Changed
+
+- Git LFS: with `git.lfs.enabled` true (the default), `git-lfs-transfer` now gets exit 82 (`repository not found
+  or not permitted`) unless a profile has opted in, instead of the "not supported" message. Set `git.lfs.enabled:
+  false` to keep that message. `git-lfs-authenticate` from agents is still refused, now with a hint to use git-lfs
+  3.0 or newer.
+
 ## [0.8.1] - 2026-12-03
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

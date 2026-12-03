@@ -224,6 +224,31 @@ type APIProxyConfig struct {
 // GitConfig configures git remotes beyond the defaults of each access profile.
 type GitConfig struct {
 	ThinPushBases ThinPushBasesConfig `yaml:"thin_push_bases"`
+	LFS           GitLFSConfig        `yaml:"lfs"`
+}
+
+// GitLFSConfig configures Git LFS through git remotes (R-18, ADR-0065, docs/security/git-lfs.md §3.3). Each access
+// profile opts in with its own git.lfs.enabled (default false); Enabled is the operator's global switch over those
+// opt-ins. Profiles may only lower the limits.
+type GitLFSConfig struct {
+	// Enabled lets access profiles opt in. False refuses Git LFS for every profile at once (as before R-18).
+	Enabled bool `yaml:"enabled"`
+	// MaxObjectBytes is the largest object a batch may declare (1 MiB..64 GiB).
+	MaxObjectBytes int64 `yaml:"max_object_bytes"`
+	// MaxBatchObjects bounds the objects of one batch command (1..1000; git-lfs sends at most 100).
+	MaxBatchObjects int `yaml:"max_batch_objects"`
+	// MaxBytesPerChannel bounds the object bytes one git-lfs-transfer channel moves in both directions, including
+	// data the gateway discards from refused uploads. 0 means unlimited and must be set explicitly; otherwise at
+	// least 1 MiB.
+	MaxBytesPerChannel int64 `yaml:"max_bytes_per_channel"`
+	// RequestTimeout bounds git-lfs-authenticate on the host and each batch and verify call (1s..10m).
+	RequestTimeout Duration `yaml:"request_timeout"`
+	// IdleTimeout ends a transfer, or a channel waiting for the agent, that makes no progress for this long (5s..1h).
+	IdleTimeout Duration `yaml:"idle_timeout"`
+	// AllowCIDRs limits the addresses LFS and storage hosts may resolve to (default: every public address).
+	AllowCIDRs []string `yaml:"allow_cidrs"`
+	// AllowSpecialCIDRs re-allows private and special-purpose ranges, which are denied by default.
+	AllowSpecialCIDRs []string `yaml:"allow_special_cidrs"`
 }
 
 // ThinPushBasesConfig configures fetching the delta bases of a thin push from the host, so the push can be proven

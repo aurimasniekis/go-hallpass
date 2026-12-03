@@ -105,6 +105,29 @@ const (
 	BaseFetchError          BaseFetchResult = "error"               // any other failure
 )
 
+// LFSOperation is the direction of a Git LFS channel (ADR-0065).
+type LFSOperation string
+
+// Git LFS operations.
+const (
+	LFSDownload LFSOperation = "download"
+	LFSUpload   LFSOperation = "upload"
+)
+
+// LFSResult is the result class of a Git LFS object transfer (docs/security/git-lfs.md §3.4).
+type LFSResult string
+
+// Git LFS results.
+const (
+	LFSOK        LFSResult = "ok"
+	LFSRefused   LFSResult = "refused"    // refused by the gateway or the host
+	LFSMismatch  LFSResult = "mismatch"   // size or SHA-256 did not match
+	LFSHostError LFSResult = "host_error" // the host or storage failed
+	LFSLimit     LFSResult = "limit"      // an object or channel byte limit
+	LFSTimeout   LFSResult = "timeout"    // the host or storage made no progress
+	LFSAborted   LFSResult = "aborted"    // the agent's side ended or the channel was terminated
+)
+
 // RequestState is an access request state reached by a transition.
 type RequestState string
 
@@ -290,6 +313,8 @@ var (
 	enumBaseFetch  = newEnum(BaseFetchProven, BaseFetchNotProven, BaseFetchNoRead, BaseFetchRevalidation, BaseFetchDisabled,
 		BaseFetchNoCandidates, BaseFetchLimit, BaseFetchTimeout, BaseFetchBusy, BaseFetchUnsupported, BaseFetchHostRefused,
 		BaseFetchSessionRefused, BaseFetchError)
+	enumLFSOp      = newEnum(LFSDownload, LFSUpload)
+	enumLFSResult  = newEnum(LFSOK, LFSRefused, LFSMismatch, LFSHostError, LFSLimit, LFSTimeout, LFSAborted)
 	enumReqState   = newEnum(RequestPending, RequestApproved, RequestDenied, RequestExpired, RequestCanceled)
 	enumDecChannel = newEnum(DecisionWeb, DecisionSlack, DecisionTelegram, DecisionAPI)
 	enumDecOutcome = newEnum(DecisionApproved, DecisionDenied, DecisionConflict, DecisionForbidden, DecisionError)

@@ -197,6 +197,20 @@ func (c *Config) validateGit(v *validator) {
 		v.add("git.thin_push_bases.max_concurrent_per_agent (%d) must not exceed git.thin_push_bases.max_concurrent (%d)",
 			t.MaxConcurrentPerAgent, t.MaxConcurrent)
 	}
+	l := c.Git.LFS
+	v.int64Range("git.lfs.max_object_bytes", l.MaxObjectBytes, 1<<20, 64<<30)
+	v.intRange("git.lfs.max_batch_objects", l.MaxBatchObjects, 1, 1000)
+	if l.MaxBytesPerChannel != 0 {
+		v.int64Range("git.lfs.max_bytes_per_channel", l.MaxBytesPerChannel, 1<<20, 1<<40)
+	}
+	v.durationRange("git.lfs.request_timeout", l.RequestTimeout, time.Second, 10*time.Minute)
+	v.durationRange("git.lfs.idle_timeout", l.IdleTimeout, 5*time.Second, time.Hour)
+	for _, p := range l.AllowCIDRs {
+		v.prefix("git.lfs.allow_cidrs", p)
+	}
+	for _, p := range l.AllowSpecialCIDRs {
+		v.prefix("git.lfs.allow_special_cidrs", p)
+	}
 }
 
 func (c *Config) validateEvents(v *validator, prod bool) {

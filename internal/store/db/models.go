@@ -753,28 +753,29 @@ type RoleCertBinding struct {
 }
 
 type Server struct {
-	ID           string
-	Alias        string
-	DisplayName  string
-	Description  string
-	Environment  string
-	Address      string
-	Port         int64
-	Enabled      int64
-	HostCaID     sql.NullString
-	MetadataJson string
-	Version      int64
-	CreatedAt    int64
-	CreatedBy    string
-	UpdatedAt    int64
-	UpdatedBy    string
-	Kind         string
-	DeletedAt    sql.NullInt64
-	DeletedBy    sql.NullString
-	DeletedAlias sql.NullString
-	ApiHostsJson sql.NullString
-	ApiCaCert    sql.NullString
-	ApiCaKeyEnc  []byte
+	ID            string
+	Alias         string
+	DisplayName   string
+	Description   string
+	Environment   string
+	Address       string
+	Port          int64
+	Enabled       int64
+	HostCaID      sql.NullString
+	MetadataJson  string
+	Version       int64
+	CreatedAt     int64
+	CreatedBy     string
+	UpdatedAt     int64
+	UpdatedBy     string
+	Kind          string
+	DeletedAt     sql.NullInt64
+	DeletedBy     sql.NullString
+	DeletedAlias  sql.NullString
+	ApiHostsJson  sql.NullString
+	ApiCaCert     sql.NullString
+	ApiCaKeyEnc   []byte
+	GitRemoteJson sql.NullString
 }
 
 type ServerGroup struct {
@@ -855,6 +856,7 @@ type SshChannel struct {
 	GitRepo         sql.NullString
 	Subsystem       sql.NullString
 	ApiHost         sql.NullString
+	GitLfsOperation sql.NullString
 }
 
 type SshConnection struct {

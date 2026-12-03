@@ -329,3 +329,83 @@ func TestThinPushBasesEnvOverrides(t *testing.T) {
 		t.Fatal("expected parse error for a non-boolean enabled override")
 	}
 }
+
+func TestGitLFSDefaults(t *testing.T) {
+	cfg, err := Load(writeFile(t, minimalProd), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := cfg.Git.LFS
+	if !l.Enabled || l.MaxObjectBytes != 2<<30 || l.MaxBatchObjects != 100 || l.MaxBytesPerChannel != 10<<30 ||
+		l.RequestTimeout.D() != time.Minute || l.IdleTimeout.D() != time.Minute ||
+		!slices.Equal(l.AllowCIDRs, []string{"0.0.0.0/0", "::/0"}) || len(l.AllowSpecialCIDRs) != 0 {
+		t.Fatalf("defaults = %+v", l)
+	}
+}
+
+func TestGitLFSYAML(t *testing.T) {
+	cfg, err := Load(writeFile(t, minimalProd+"git:\n  lfs:\n    enabled: false\n    max_object_bytes: 1048576\n    max_batch_objects: 7\n"+
+		"    max_bytes_per_channel: 0\n    request_timeout: 5s\n    idle_timeout: 30s\n    allow_cidrs: [203.0.113.0/24]\n"+
+		"    allow_special_cidrs: [10.0.0.0/8]\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := cfg.Git.LFS
+	if l.Enabled || l.MaxObjectBytes != 1<<20 || l.MaxBatchObjects != 7 || l.MaxBytesPerChannel != 0 || l.RequestTimeout.D() != 5*time.Second ||
+		l.IdleTimeout.D() != 30*time.Second || !slices.Equal(l.AllowCIDRs, []string{"203.0.113.0/24"}) ||
+		!slices.Equal(l.AllowSpecialCIDRs, []string{"10.0.0.0/8"}) {
+		t.Fatalf("yaml not applied: %+v", l)
+	}
+	if _, err := Load(writeFile(t, minimalProd+"git:\n  lfs:\n    hosts: [x]\n"), nil); err == nil {
+		t.Fatal("unknown key under git.lfs must be rejected")
+	}
+	env, err := Load(writeFile(t, minimalProd), []string{"HALLPASS_GIT_LFS_ENABLED=false", "HALLPASS_GIT_LFS_MAX_BYTES_PER_CHANNEL=2097152"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Git.LFS.Enabled || env.Git.LFS.MaxBytesPerChannel != 2<<20 {
+		t.Fatalf("environment not applied: %+v", env.Git.LFS)
+	}
+}
+
+func TestGitLFSBounds(t *testing.T) {
+	ok := func(field, value string) string {
+		return minimalProd + "git:\n  lfs:\n    " + field + ": " + value + "\n"
+	}
+	cases := []struct {
+		name, content, problem string
+		valid                  bool
+	}{
+		{"max_object_bytes below", ok("max_object_bytes", "1048575"), "git.lfs.max_object_bytes must be within 1048576..68719476736", false},
+		{"max_object_bytes above", ok("max_object_bytes", "68719476737"), "git.lfs.max_object_bytes must be within", false},
+		{"max_object_bytes min", ok("max_object_bytes", "1048576"), "", true},
+		{"max_object_bytes max", ok("max_object_bytes", "68719476736"), "", true},
+		{"max_batch_objects 0", ok("max_batch_objects", "0"), "git.lfs.max_batch_objects must be within 1..1000, got 0", false},
+		{"max_batch_objects 1001", ok("max_batch_objects", "1001"), "git.lfs.max_batch_objects must be within 1..1000", false},
+		{"max_batch_objects 1", ok("max_batch_objects", "1"), "", true},
+		{"max_bytes_per_channel unlimited", ok("max_bytes_per_channel", "0"), "", true},
+		{"max_bytes_per_channel below", ok("max_bytes_per_channel", "1048575"), "git.lfs.max_bytes_per_channel must be within", false},
+		{"max_bytes_per_channel negative", ok("max_bytes_per_channel", "-1"), "git.lfs.max_bytes_per_channel must be within", false},
+		{"max_bytes_per_channel min", ok("max_bytes_per_channel", "1048576"), "", true},
+		{"request_timeout below", ok("request_timeout", "500ms"), "git.lfs.request_timeout must be within 1s..10m0s", false},
+		{"request_timeout above", ok("request_timeout", "11m"), "git.lfs.request_timeout must be within 1s..10m0s", false},
+		{"idle_timeout below", ok("idle_timeout", "4s"), "git.lfs.idle_timeout must be within 5s..1h0m0s", false},
+		{"idle_timeout max", ok("idle_timeout", "1h"), "", true},
+		{"allow_cidrs bad", ok("allow_cidrs", "[nope]"), "git.lfs.allow_cidrs", false},
+		{"allow_special_cidrs bad", ok("allow_special_cidrs", "[10.0.0.0/33]"), "git.lfs.allow_special_cidrs", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(writeFile(t, c.content), nil)
+			if c.valid {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if ps := problems(t, err); !hasProblem(ps, c.problem) {
+				t.Fatalf("problems %v, want %q", ps, c.problem)
+			}
+		})
+	}
+}

@@ -22,9 +22,14 @@ func errRepoNotFound() *grammar.Error {
 	return grammar.NewError(grammar.ExitNotFoundOrForbidden, "repository not found or not permitted")
 }
 
-// msgLFSUnsupported is the refusal for git-lfs-transfer and git-lfs-authenticate (ADR-0065).
+// msgLFSUnsupported is the refusal for git-lfs-transfer and git-lfs-authenticate when the gateway's Git LFS switch
+// (git.lfs.enabled) is off (ADR-0065).
 const msgLFSUnsupported = "Git LFS is not supported through this gateway yet. For work that does not touch LFS content, " +
 	"set GIT_LFS_SKIP_SMUDGE=1 and git config lfs.locksverify false"
+
+// msgLFSAuthenticate is the refusal for git-lfs-authenticate: its answer would be the host's LFS credential, which
+// agents never get. git-lfs 3.x uses git-lfs-transfer first and only falls back to it when that fails.
+const msgLFSAuthenticate = "Git LFS uses the SSH protocol through this gateway: upgrade git-lfs to 3.0 or newer"
 
 // isGitRemote reports whether the server is a git remote.
 func (s *session) isGitRemote(ctx context.Context, serverID string) bool {
@@ -45,8 +50,18 @@ func (s *session) serverKind(ctx context.Context, serverID string) string {
 
 type accessCandidate struct {
 	vr     policy.VisibleRole
+	role   *inventory.Role
 	push   *gitproto.RefPolicy
 	active *access.Grant
+}
+
+// gitRequest is a git service or Git LFS command on a git remote.
+type gitRequest struct {
+	service string
+	path    string
+	write   bool
+	// lfsOp is the operation of git-lfs-transfer ("" for the git services); the profile must opt into Git LFS.
+	lfsOp string
 }
 
 // rank orders candidate profiles: one with an active grant first, then auto-approved, then requestable.
@@ -69,10 +84,20 @@ const gitProfileUsage = "to pick an access profile, connect as <remote>+<profile
 // candidate. Access is reused or requested like connect, and the service runs on the git host with the profile's
 // credential.
 func (s *session) gitOp(ctx context.Context, gc gitproto.Command) int {
+	return s.gitRemoteOp(ctx, gitRequest{service: gc.Service, path: gc.Path, write: gc.Write()})
+}
+
+// gitLFS serves git-lfs-transfer like a git service (ADR-0065): download needs git-read, upload git-write, and the
+// profile must have opted into Git LFS. A profile that may not do it answers like an unknown repository (exit 82).
+func (s *session) gitLFS(ctx context.Context, lc gitproto.LFSCommand) int {
+	return s.gitRemoteOp(ctx, gitRequest{service: lc.Service, path: lc.Path, write: lc.Write(), lfsOp: lc.Operation})
+}
+
+func (s *session) gitRemoteOp(ctx context.Context, gc gitRequest) int {
 	if s.pty != nil {
 		return s.fail(grammar.Usage("git operations do not use a terminal"))
 	}
-	tgt, err := gitproto.SplitPath(gc.Path)
+	tgt, err := gitproto.SplitPath(gc.path)
 	if err != nil {
 		return s.fail(grammar.Usage("invalid repository path: use <remote>/<owner>/<repository>.git"))
 	}
@@ -86,7 +111,7 @@ func (s *session) gitOp(ctx context.Context, gc gitproto.Command) int {
 		return s.fail(errRepoNotFound())
 	}
 	need := inventory.CapGitRead
-	if gc.Write() {
+	if gc.write {
 		need = inventory.CapGitWrite
 	}
 	active := s.activeGrants(ctx)
@@ -96,7 +121,7 @@ func (s *session) gitOp(ctx context.Context, gc gitproto.Command) int {
 			continue
 		}
 		role, err := s.h.Inventory.GetRole(ctx, vr.Role.ID)
-		if err != nil || role.Git == nil || !role.Has(need) {
+		if err != nil || role.Git == nil || !role.Has(need) || (gc.lfsOp != "" && !role.Git.LFSEnabled()) {
 			continue
 		}
 		repos, push, err := role.Git.Compile()
@@ -107,7 +132,7 @@ func (s *session) gitOp(ctx context.Context, gc gitproto.Command) int {
 		if g == nil && !vr.Decision.Requestable() {
 			continue
 		}
-		cands = append(cands, accessCandidate{vr: vr, push: push, active: g})
+		cands = append(cands, accessCandidate{vr: vr, role: role, push: push, active: g})
 	}
 	if len(cands) == 0 {
 		return s.fail(errRepoNotFound())
@@ -126,8 +151,15 @@ func (s *session) gitOp(ctx context.Context, gc gitproto.Command) int {
 	if g == nil {
 		return code
 	}
-	op := &sshproxy.GitOp{Service: gc.Service, Repo: tgt.Repo, Forward: tgt.Forward}
-	if gc.Write() {
+	op := &sshproxy.GitOp{Service: gc.service, Repo: tgt.Repo, Forward: tgt.Forward}
+	switch {
+	case gc.lfsOp != "":
+		srv, err := s.h.Inventory.GetServer(ctx, vs.Server.ID)
+		if err != nil {
+			return s.fail(errRepoNotFound())
+		}
+		op.LFS = &sshproxy.LFSOp{Operation: gc.lfsOp, MaxObjectBytes: c.role.Git.LFS.MaxObjectBytes, Hosts: srv.Git.LFSHosts()}
+	case gc.write:
 		op.Push = c.push
 	}
 	return s.proxy(ctx, &sshproxy.Session{

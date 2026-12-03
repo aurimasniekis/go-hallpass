@@ -195,6 +195,10 @@ const (
 	EvGitPush        = "git.push"
 	EvGitPushRefused = "git.push_refused"
 	EvGitTransferred = "git.transferred"
+	// Git LFS (ADR-0065) records one event per batch command and one per object command: operation, OIDs, sizes,
+	// bytes, result and the storage host name; never URLs, headers, tokens or object content.
+	EvGitLFSBatch  = "git.lfs.batch"
+	EvGitLFSObject = "git.lfs.object"
 	// File transfers (SFTP) record one event per file operation and a summary; no file content.
 	EvFileOperation = "file.operation"
 	EvFileSummary   = "file.summary"

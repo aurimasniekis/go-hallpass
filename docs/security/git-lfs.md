@@ -1,6 +1,6 @@
 # Git LFS through the git gateway (R-18)
 
-> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1; T2 (the agent-facing protocol server, `internal/gitproto/lfs`) and T3 (the upstream LFS client, `internal/gitproto/lfs/upstream`) are implemented and tested against local reference servers, not wired in (T4). Security-relevant: HallPass would move repository content
+> **Status: accepted (2026-11-30, operator review), partly implemented, unreleased.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1; T2 (the agent-facing protocol server, `internal/gitproto/lfs`) and T3 (the upstream LFS client, `internal/gitproto/lfs/upstream`) are implemented and tested against local reference servers; T4a (the wiring in `internal/sshproxy`, config, profile field, limits, recording) is implemented and tested with real git-lfs against a local LFS server, **not externally verified**; T4b (REST API, web UI, import/export, operator docs for the profile rule) is pending, so profiles cannot opt in through the supported interfaces yet. Security-relevant: HallPass would move repository content
 > outside git packs and make HTTPS requests to URLs the git host chooses.
 > Decision record: [DECISIONS.md ADR-0065](../DECISIONS.md#adr-0065--git-lfs-through-the-git-gateway-security-relevant-change)
 > (review item R-18). Background: ADR-0047 (git remotes), ADR-0060 (API targets), ADR-0062 (profile in the SSH user).
@@ -202,6 +202,7 @@ git:
     max_batch_objects: 100        # objects per batch command (git-lfs sends ≤ 100)
     max_bytes_per_channel: 10737418240  # 10 GiB default (5 × max_object_bytes); total object bytes per channel; 0 = unlimited is allowed only explicitly
     request_timeout: 60s          # batch and verify calls; transfers time out on idle (60s), not on total time
+    idle_timeout: 60s             # T4: the agent makes no progress while the gateway waits for it (5s..1h); also the storage-side idle timeout
     allow_cidrs: [0.0.0.0/0, ::/0]
     allow_special_cidrs: []
 ```
@@ -229,7 +230,7 @@ Objects are streamed, never written to the gateway's disk. Bytes count against t
 Metadata only, like all git channels (ADR-0047). The channel row has service `git-lfs-transfer`, the operation and
 the repository. Timeline events: `git.lfs.batch` (operation, object count, total declared size, result counts) and
 `git.lfs.object` (operation, OID, size, bytes moved, duration, result class: `ok`, `refused`, `mismatch`,
-`host_error`, `limit`, `timeout`). The object content, the host's `href`, headers and action URLs (signed) are not
+`host_error`, `limit`, `timeout`, and since T4 `aborted`: see "T4 notes"). The object content, the host's `href`, headers and action URLs (signed) are not
 recorded; storage host names are (in `git.lfs.object`) for egress review. Metrics: objects and bytes per operation and
 result.
 
@@ -278,7 +279,7 @@ advertised in the first version.
 | T1 (**done**, #23, released in 0.8.1) | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
 | T2 (**implemented and tested**, unreleased, not wired) | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. See "T2 notes" below. | — | minor release |
 | T3 (**implemented and tested**, unreleased, not wired) | `internal/gitproto/lfs/upstream`. LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). See "T3 notes" below. | T0 | minor release |
-| T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
+| T4 (T4a **implemented and tested**, unreleased, not externally verified; T4b pending) | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
 | T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (a fresh disposable repository with write and read-only deploy keys (as in T0)), including that the read-only key downloads objects the write key uploaded. | T4 | minor release |
 | T6 | Docs and records: THREAT_MODEL entry, security-guarantees, TEST_STRATEGY rows, operator and agent docs, CHANGELOG, `ParseCommand` package comment; ADR-0065 status to implemented once T5 passes. | T5 | minor release |
 | T7 (later) | Locks (`list-lock` with `git-read`, `lock`/`unlock` with `git-write`), relaying to hosts that serve `git-lfs-transfer`. | T6 | later |
@@ -424,3 +425,61 @@ How the design was read where it leaves room (no requirement relaxed):
 
 Not covered yet: a real host (T5 runs against a hosted service), hosts other than the GitHub shapes seen in T0, and the wiring, limits per
 channel and recording (T4).
+
+## T4 notes (wiring, `internal/sshproxy`)
+
+T4 is split: **T4a** (this part) wires T2 and T3 into the SSH proxy; **T4b** adds the REST API, web UI, inventory
+import/export and operator documentation for the profile's `git.lfs` block and the remote's `lfs.hosts`. Until T4b,
+the data model, validation and enforcement are in place but operators have no supported way to set them, so no profile
+can opt in and every `git-lfs-transfer` is answered with exit 82 (the ADR-0065 answer for a profile that has not opted
+in) instead of T1's "not supported" message. `git.lfs.enabled: false` keeps T1's message.
+
+What T4a does:
+
+- **Commands.** `git-lfs-transfer <remote>/<owner>/<repo>.git download|upload` is parsed like the git services (same
+  quoting, same repository rules); a malformed command is exit 81. `git-lfs-authenticate` from agents is still
+  refused (exit 81) with a hint to use git-lfs ≥ 3.0, which speaks the SSH protocol; it is never relayed.
+- **Access.** Profile choice, requests, approvals and grants are git's. Only profiles whose `git.lfs.enabled` is true are
+  candidates; `download` needs `git-read`, `upload` `git-write`. The channel row stores service
+  `git-lfs-transfer` and the operation (migration 0034), and the enforcer revalidates both like any channel: a profile
+  that loses the opt-in or the capability, a revoked grant or key, lockdown and expiry end the channel.
+- **Upstream.** `git-lfs-authenticate` runs in a new session on the profile's existing SSH connection to the host (one
+  per call, bounded output). HTTPS goes through a dedicated public-only egress guard built from
+  `git.lfs.allow_cidrs`/`allow_special_cidrs` and the remote's `lfs.hosts` (validated when stored: at most 32
+  patterns, T3's rules).
+- **Limits.** The object limit is the lower of `git.lfs.max_object_bytes` and the profile's `max_object_bytes`.
+  `max_bytes_per_channel` counts the bytes moved on the agent's side in both directions, including upload data the
+  gateway reads and discards after refusing an object. Before each transfer the backend checks the declared size
+  against what is left and answers **413 (result `limit`)**, so git-lfs gets a per-object error and the stream
+  stays in sync. As a backstop, a channel that moves more than the limit plus one maximum object plus 2 MiB (framing,
+  commands, drained data) is ended (close reason `lfs_byte_limit`, exit 89).
+- **Timeouts.** `git.lfs.idle_timeout` (default 60 s) ends a channel only while the gateway waits for the agent (the
+  next command, upload data, or a write the agent does not take) and nothing moves (close reason `idle_timeout`, exit
+  87). Waiting for the host is bounded by `request_timeout` and by the same idle value on storage transfers.
+- **Termination.** Revocation, expiry, lockdown, the enforcer and destination keepalive failures close the agent's
+  stream at once (an in-flight transfer is cut, recorded `aborted`), and the channel exits 87 (88 for keepalive).
+  A session that ends normally exits 0; one that ends with a protocol error exits 1.
+- **Recording.** `git.lfs.batch` (operation, object count, total declared size, batch status, counts of download,
+  upload and no-op answers) and `git.lfs.object` (command, OID, size, bytes, status, result, `duration_ms`, and the
+  storage host name when known, including the host `lfs.hosts` refused). `git.requested` and `git.transferred`
+  carry the operation. No URL, token, header or object content is recorded; the tests check timeline and channel rows
+  for them. Metrics: `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total` by operation and result
+  (verify commands are not counted). The new events are not published to Pulse yet (T4b decides).
+
+How the design was read where it leaves room (no requirement relaxed):
+
+- **Result `aborted`.** §3.4 lists six result classes. A transfer cut by the agent (it stopped reading or sent less
+  data than declared) or by the session ending (revocation, idle timeout) is recorded as `aborted` rather than
+  `host_error`, so the record does not blame the host for the agent or the gateway. A get-object stream the storage
+  side breaks is `host_error`, or `timeout` when it made no progress (504); a refusal by `lfs.hosts` is
+  `refused`.
+- **`git.lfs.idle_timeout`** is a new key (§3.3 named only idle behaviour): 5 s–1 h, default 60 s.
+- **Global switch off.** With `git.lfs.enabled: false` the gateway keeps T1's exit-81 message instead of exit 82, since
+  no profile can use LFS then and the message is the useful answer.
+
+Tested (`go test -race`, `internal/app/git_lfs_e2e_test.go` and the package tests) against `internal/gitproto/lfs/lfstest`
+(a local TLS LFS server on reserved test names, resolved through the guard to loopback): a real git-lfs 3 push and clone
+through the gateway; access refusals (no opt-in, other repository, read-only profile uploading, malformed commands,
+`git-lfs-authenticate`); the per-channel limit answered with 413 and then the hard cap; revocation mid-upload;
+the idle timeout; a broken download stream and an `lfs.hosts` refusal. Not covered: a real host (T5), the REST API
+and web UI (T4b).

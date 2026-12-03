@@ -99,6 +99,8 @@ type Options struct {
 	// Metrics records channel results, active channels, dial latency and rejected environment variables
 	// (HP-OBS-004). Nil disables.
 	Metrics *metrics.Metrics
+	// LFS configures git-lfs-transfer channels (ADR-0065).
+	LFS LFSOptions
 }
 
 // Proxy runs destination sessions.
@@ -148,6 +150,8 @@ type GitOp struct {
 	Repo    string              // normalized repository, for the timeline and audit
 	Forward string              // path sent to the upstream host
 	Push    *gitproto.RefPolicy // receive-pack only
+	// LFS is set for git-lfs-transfer (Service gitproto.LFSTransfer): the gateway serves Git LFS itself.
+	LFS *LFSOp
 }
 
 // CodeNotPermitted is the gateway exit code for a refused git push (the agent's ref updates are not allowed).
@@ -175,6 +179,9 @@ func (p *Proxy) Run(ctx context.Context, s *Session) Result {
 		GrantID: s.Grant.ID, Kind: s.Kind, PTY: s.PTY != nil, OperatorID: s.OperatorID, AgentSession: s.AgentSession}
 	if s.Git != nil {
 		in.GitService, in.GitRepo = s.Git.Service, s.Git.Repo
+		if s.Git.LFS != nil {
+			in.GitLFSOperation = s.Git.LFS.Operation
+		}
 	}
 	if s.FileTransfer {
 		in.Subsystem = "sftp"
@@ -326,6 +333,9 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Res
 		}
 		_ = client.Close()
 	}()
+	if s.Git != nil && s.Git.LFS != nil {
+		return p.runLFS(ctx, s, reg, client, auth.CredentialRef, auth.Kind, &term)
+	}
 	var sess remoteSession
 	var sub *subsystemSession
 	if s.FileTransfer {
@@ -637,6 +647,9 @@ type terminator struct {
 	sess   remoteSession
 	client *ssh.Client
 	notify func(string)
+	// onEnd, when set, runs when the channel is ended (a Git LFS channel has no destination session: it cancels the
+	// protocol server instead).
+	onEnd func()
 
 	mu       sync.Mutex
 	why      string
@@ -664,8 +677,13 @@ func (t *terminator) end(reason, notice string) {
 			t.notify(notice)
 		}
 	}()
-	_ = t.sess.Signal(ssh.SIGHUP)
-	_ = t.sess.Close()
+	if t.onEnd != nil {
+		t.onEnd()
+	}
+	if t.sess != nil {
+		_ = t.sess.Signal(ssh.SIGHUP)
+		_ = t.sess.Close()
+	}
 	_ = t.client.Close() // unblocks pumps and Wait
 	// An output pump blocked on a full agent window (the agent stopped reading) would keep the channel open forever:
 	// close the agent side if the normal finish has not happened shortly (HP-SSH-012, HP-SSH-015).
