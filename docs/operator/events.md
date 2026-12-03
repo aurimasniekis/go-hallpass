@@ -9,7 +9,7 @@ is off by default.
 | Subject | Published for | Payload |
 |---|---|---|
 | `evt.hallpass.<action>` | Every audit event, for example `evt.hallpass.request.created`, `evt.hallpass.request.approved`, `evt.hallpass.grant.revoked`, `evt.hallpass.operator.login`, `evt.hallpass.server.updated`, `evt.hallpass.policy.rule.created`. The action is the one shown on the console's audit page. | The audit record |
-| `evt.hallpass.session.<event>` | Agent and web-terminal sessions: `connection.opened`, `connection.closed`, `channel.opened`, `channel.exited`, `channel.failed`, `exec.requested`, `git.requested`, `git.push`, `git.push_refused`, `git.lfs.batch`, `git.lfs.object`, `git.transferred`, `file.summary`, `recording.failed`, and `closed` when the session ends. | The session event |
+| `evt.hallpass.session.<event>` | Agent and web-terminal sessions: `connection.opened`, `connection.closed`, `channel.opened`, `channel.exited`, `channel.failed`, `exec.requested`, `git.requested`, `git.push`, `git.push_refused`, `git.lfs.batch`, `git.transferred`, `file.summary`, `recording.failed`, and `closed` when the session ends. | The session event |
 
 Subscribe to `evt.hallpass.>` for everything. Each event carries CloudEvents headers:
 
