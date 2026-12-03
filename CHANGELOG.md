@@ -16,9 +16,12 @@ agent JSON schemas, the recording format and the database schema).
   second session on the same connection (protocol v2, `filter tree:0`, `deepen 1`), proves the fast-forward and lets the
   push through. Any other outcome is refused as before, with the `--no-thin` hint. The outcome is recorded on the push
   event as `base_fetch` and in `hallpass_git_base_fetch_total`.
-  - Configuration: the `git.thin_push_bases` section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`,
-    `max_concurrent`, `max_concurrent_per_agent`), validated at load, and the per-profile `thin_push_bases` field in the
-    REST API and the web console. See docs/operator/configuration.md and docs/operator/observability.md.
+  - Configuration: the `git.thin_push_bases` section and the per-profile `thin_push_bases` field were added in 0.8.0 and now
+    take effect. The section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`, `max_concurrent`,
+    `max_concurrent_per_agent`) is validated at load; the field is set in the REST API and the web console. See
+    docs/operator/configuration.md and docs/operator/observability.md.
+  - Metrics: `hallpass_git_base_fetch_total`, `hallpass_git_base_fetch_duration_seconds` and
+    `hallpass_git_base_fetch_bytes` (registered in 0.8.0, not yet emitted then) are now emitted.
 
 ### Security
 

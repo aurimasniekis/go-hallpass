@@ -100,7 +100,7 @@ The `result` values, and the same values in the `base_fetch.result` field of the
 | `proven` | Every needed base was fetched, verified and resolved, and the push is a fast-forward. The push goes through. |
 | `not_proven` | The bases were fetched and resolved, but an update is still not a fast-forward. The push is refused. |
 | `no_read` | The grant or the current role lacks `git-read`. Nothing is fetched. |
-| `revalidation_failed` | Access no longer holds at the fetch: lockdown, storage below its reserve, an expired or revoked grant, the agent key, the login credential, policy, or a closed access session. Nothing is fetched. |
+| `revalidation_failed` | Access no longer holds at the fetch: lockdown, storage below its reserve, an expired or revoked grant, the agent key, policy, a closed access session, or a repository no longer matching the role's patterns. Nothing is fetched. |
 | `disabled` | The global switch is off, the profile did not opt in, or it opted out after the push started. Nothing is fetched. |
 | `no_candidates` | No retained candidate delta needs a base that the pack lacks. Nothing is fetched. |
 | `limit` | More than `max_bases` bases are needed (none are requested), or the response is larger than `max_fetch_bytes`. |
