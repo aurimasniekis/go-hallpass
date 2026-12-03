@@ -51,6 +51,7 @@ login key. Instead of a remote account and shell capabilities it has:
 | **Repositories** | Patterns for the repositories it covers, matched without `.git` and case-insensitively. |
 | **Allow pushing** | Off: clone and fetch only. On: push, limited by the push rules. |
 | **Push rules** | Which branches and tags may change; see below. |
+| **Git LFS** | Off by default. On: the profile may use Git LFS, see [Git LFS](#git-lfs). |
 | **Approvers needed** | How many distinct approvers each request needs (1–5). |
 | **Durations** | Default and maximum grant length. |
 
@@ -124,6 +125,49 @@ send every new commit whole, and the push goes through. The check is not relaxed
 
 Branch protection on the host itself remains a good second layer.
 
+## Git LFS
+
+Repositories that keep large files in [Git LFS](https://git-lfs.com/) work through a git remote when the access
+profile opts in. HallPass speaks the pure-SSH LFS protocol to the agent (`git-lfs-transfer`, git-lfs 3.0 or newer)
+and acts as the LFS client towards the git host: it asks the host for its LFS endpoint with the profile's login key,
+calls the batch API and moves the objects itself. The host's LFS token and storage URLs never reach the agent.
+
+**Turn it on per profile.** Edit the profile and switch on **Git LFS** (`git.lfs.enabled` in the API). A profile
+never gains LFS on its own: an omitted block, an omitted `enabled` and `false` all mean off. With it on, clone,
+fetch and pull may download LFS objects (the profile needs git-read) and push may upload them (git-write). Agents
+whose profile has not opted in get `repository not found or not permitted` (exit 82) for LFS, like any operation the
+profile does not allow.
+
+| Profile setting (`git.lfs`) | Meaning |
+|---|---|
+| `enabled` | Opt in. Default off. |
+| `max_object_bytes` | Largest object for this profile, 1 MiB to 64 GiB (the form takes MiB). Empty or 0 uses the gateway's `git.lfs.max_object_bytes` (default 2 GiB). A profile can only lower the gateway's limit. |
+| `max_batches` | Batch commands per channel, 1 to 10000. Empty or 0 uses `git.lfs.max_batches_per_channel` (default 64). Only lowers. |
+
+**Restrict the host names (optional).** On the git remote's page, **Git LFS hosts** lists the host names the git
+host may send in its LFS batch, verify and storage URLs: exact names (`lfs.example.com`) or `*.domain` patterns, at
+most 32. IP addresses, ports, URLs, `localhost` and top-level wildcards such as `*.com` are refused. Empty allows any
+public host name. Check the names your repositories actually use in the session timeline (`storage_host` of
+`git.lfs.object`) before narrowing the list; an object whose URL is outside the list is refused.
+
+**Gateway limits and switch** are configuration keys (`git.lfs.*`, see
+[Configuration](/reference/configuration#git-lfs-git-lfs)): `git.lfs.enabled: false` turns LFS off for every
+profile, and agents then see "Git LFS is not supported through this gateway yet". HallPass only reaches LFS and
+storage hosts inside `git.lfs.allow_cidrs` (default: any public address; private, loopback and link-local ranges stay
+denied unless listed in `git.lfs.allow_special_cidrs`), separately from `egress.*`.
+
+**Limits to know.**
+
+- The git host must answer `git-lfs-authenticate` over SSH with an HTTPS batch API (GitHub, GitLab and Gitea do), and
+  the profile's login key must be allowed to use LFS there. A read-only deploy key on GitHub can download but not
+  upload.
+- File locking is not supported; git-lfs prints that and carries on.
+- Editing a profile affects new channels only; a channel that is already open continues until its grant ends.
+- Through the REST API, a role edit replaces the whole `git` block, so send `git.lfs` again or the profile turns off.
+  The web form keeps it (and every other git field) when you save.
+
+Design, limits and threat analysis: [Git LFS design](https://github.com/aurimasniekis/go-hallpass/blob/main/docs/security/git-lfs.md).
+
 ## Several approvers
 
 Set **Approvers needed** to 2 or more for sensitive profiles (for example any profile that pushes). Each approver
@@ -137,7 +181,10 @@ Git operations are recorded as metadata, not as byte streams:
 
 - the repository, the operation and the bytes transferred;
 - for every push, each ref update with the old and new commit IDs and whether it was a fast-forward;
-- every refused push, with the reason.
+- every refused push, with the reason;
+- for Git LFS, one `git.lfs.batch` per batch (operation, object count, declared size, status) and one
+  `git.lfs.object` per object (OID, size, bytes moved, duration, result: `ok`, `refused`, `mismatch`, `host_error`,
+  `limit`, `timeout` or `aborted`, and the storage host name). No object content, URL or token is stored.
 
 These appear in the session timeline and the audit log. The pushed code itself is not stored by HallPass: it is in the
 repository.
