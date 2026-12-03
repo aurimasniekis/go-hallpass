@@ -25,6 +25,8 @@ const LABELS: Record<string, { label: string; tone: StatusTone }> = {
   'git.requested': { label: 'Git operation', tone: 'info' },
   'git.push': { label: 'Git push', tone: 'success' },
   'git.push_refused': { label: 'Git push refused', tone: 'error' },
+  'git.lfs.batch': { label: 'Git LFS batch', tone: 'info' },
+  'git.lfs.object': { label: 'Git LFS object', tone: 'neutral' },
   'git.transferred': { label: 'Git transfer finished', tone: 'neutral' },
   'file.operation': { label: 'File operation', tone: 'info' },
   'api.request': { label: 'API call', tone: 'info' },

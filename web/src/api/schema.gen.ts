@@ -2978,9 +2978,14 @@ export interface components {
              * @description Git operation on a git remote.
              * @enum {string}
              */
-            git_service?: "git-upload-pack" | "git-receive-pack" | "git-upload-archive";
+            git_service?: "git-upload-pack" | "git-receive-pack" | "git-upload-archive" | "git-lfs-transfer";
             /** @description Normalized repository of a git operation. */
             git_repo?: string;
+            /**
+             * @description Direction of a git-lfs-transfer channel: download needs git-read, upload git-write.
+             * @enum {string}
+             */
+            git_lfs_operation?: "download" | "upload";
             /**
              * @description SSH subsystem of a file transfer (scp or sftp).
              * @enum {string}

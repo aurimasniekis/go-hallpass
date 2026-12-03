@@ -15,6 +15,7 @@ import { LifecycleActions } from '../servers/LifecycleActions';
 import { HostIdentities } from '../servers/HostIdentities';
 import { AddressCell } from '../servers/ServersPage';
 import { GitProfiles } from './GitProfiles';
+import { GitRemoteSettings } from './GitRemoteSettings';
 import { CUSTOM_KEY_HINT, presetFor } from './presets';
 
 /** One git remote: its pinned host keys, access profiles (with login keys) and who may use which profile. */
@@ -109,6 +110,7 @@ export function GitRemoteDetailPage({ id }: { id: string }) {
               }
             : {})}
         />
+        <GitRemoteSettings server={remote} canWrite={canWrite} />
         <GitProfiles serverId={id} canWrite={canWrite} keyHint={preset?.keyHint ?? CUSTOM_KEY_HINT} />
         {can('policy.read') ? <EffectiveAccessCard kind="server" id={id} /> : null}
       </Space>

@@ -182,6 +182,7 @@ export function SessionTimeline({ sessionId }: { sessionId: string }) {
           pty: c.pty,
           connection_id: c.connection_id,
           git_service: c.git_service,
+          git_lfs_operation: c.git_lfs_operation,
           subsystem: c.subsystem,
         },
       ]),
