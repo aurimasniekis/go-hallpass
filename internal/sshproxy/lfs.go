@@ -16,7 +16,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/access"
 	"github.com/aurimasniekis/go-hallpass/internal/egress"
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs"
-	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs/upstream"
+	lfsupstream "github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs/upstream"
 	"github.com/aurimasniekis/go-hallpass/internal/obs"
 	"github.com/aurimasniekis/go-hallpass/internal/obs/metrics"
 )
@@ -123,7 +123,7 @@ func (w lfsWriter) Write(p []byte) (int, error) {
 // would exceed it is answered with 413 (result "limit") instead of being cut off mid-stream, and records which host an
 // object went to.
 type lfsBackend struct {
-	up    *upstream.Client
+	up    *lfsupstream.Client
 	limit int64 // 0: unlimited
 	used  func() int64
 
@@ -139,7 +139,7 @@ func (b *lfsBackend) budget(size int64) error {
 }
 
 func (b *lfsBackend) note(oid string, err error) error {
-	if h := upstream.RefusedHost(err); h != "" {
+	if h := lfsupstream.RefusedHost(err); h != "" {
 		b.mu.Lock()
 		b.hosts[oid] = h
 		b.mu.Unlock()
@@ -286,7 +286,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	if maxBatches <= 0 {
 		maxBatches = lfs.DefaultMaxBatches
 	}
-	up, err := upstream.New(upstream.Options{Runner: sshRunner{client}, Path: s.Git.Forward, Operation: op, Guard: o.Guard,
+	up, err := lfsupstream.New(lfsupstream.Options{Runner: sshRunner{client}, Path: s.Git.Forward, Operation: op, Guard: o.Guard,
 		Hosts: s.Git.LFS.Hosts, RootCAs: o.RootCAs, RequestTimeout: o.RequestTimeout, IdleTimeout: o.IdleTimeout, DialPort: o.DialPort})
 	if err != nil {
 		return fail(CodeInternal, "git lfs", err)

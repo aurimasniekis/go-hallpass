@@ -5,7 +5,9 @@ package openssh
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -162,5 +164,97 @@ func TestOpenSSHGit(t *testing.T) {
 		`SELECT git_service, git_repo FROM ssh_channels WHERE git_service = 'git-receive-pack' LIMIT 1`).Scan(&service, &repoName))
 	if repoName != "acme/api" {
 		t.Errorf("channel repo = %q", repoName)
+	}
+}
+
+// A thin push after a repack with reachability bitmaps, against a real OpenSSH sshd and real git (R-17, ADR-0064):
+// with the profile opted into thin_push_bases, the gateway fetches the missing delta bases from the host with
+// git-upload-pack and protocol v2 and the push lands. First on a second session of the push's connection, then, with
+// the host limited to one session per connection (MaxSessions 1), over a fallback connection.
+func TestOpenSSHGitThinPush(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	g := startGateway(t)
+	ctx := context.Background()
+	host := StartDestination(t)
+	host.Exec(`su deploy -s /bin/sh -c 'set -e; mkdir -p ~/acme; for r in api web; do git init -q --bare -b main ~/acme/$r.git;
+		git --git-dir ~/acme/$r.git config uploadpack.allowFilter true; done'`)
+	remote, err := g.A.Inventory.CreateServer(ctx, admin, inventory.ServerInput{Kind: ptr(inventory.KindGit), Alias: ptr("github"),
+		Address: ptr(host.Host), Port: ptr(host.Port)})
+	must(t, err)
+	_, err = g.A.Inventory.AddHostIdentity(ctx, admin, remote.ID, host.HostKey())
+	must(t, err)
+	g.gitProfile(host, remote.ID, "acme-push", []string{inventory.CapGitRead, inventory.CapGitWrite}, &inventory.GitRules{
+		Repos: []string{"acme/{api,web}"}, Push: gitproto.RefRules{Branches: []string{"**"}}, ThinPushBases: true,
+	})
+
+	thinPush := func(name string) (string, int, string) {
+		t.Helper()
+		repo := filepath.Join(t.TempDir(), name)
+		run := func(args ...string) string {
+			t.Helper()
+			out, code := g.git(repo, args...)
+			if code != 0 {
+				t.Fatalf("git %v: %d %s", args, code, out)
+			}
+			return strings.TrimSpace(out)
+		}
+		writeFile := func(file, content string) {
+			must(t, os.WriteFile(filepath.Join(repo, file), []byte(content), 0o600))
+			run("add", file)
+		}
+		must(t, os.Mkdir(repo, 0o700))
+		run("init", "-q", "-b", "main")
+		run("remote", "add", "origin", "agent@127.0.0.1:github/acme/"+name+".git")
+		long := strings.Repeat(" with a long description", 20)
+		for i := range 4 {
+			writeFile("f", strings.Repeat(fmt.Sprintf("line %d\n", i), i+1))
+			run("commit", "-q", "-m", fmt.Sprintf("change %d%s", i, long))
+		}
+		run("push", "-q", "origin", "main")
+		run("checkout", "-q", "-b", "other")
+		writeFile("g", "other\n")
+		run("commit", "-q", "-m", "other work")
+		run("push", "-q", "origin", "other")
+		run("checkout", "-q", "main")
+		writeFile("f", "new work\n")
+		run("commit", "-q", "-m", "new work")
+		run("merge", "-q", "--no-edit", "other")
+		merge := run("rev-parse", "HEAD")
+		run("repack", "-q", "-a", "-d", "-f", "-b")
+		out, code := g.git(repo, "push", "origin", "HEAD:main")
+		return out, code, merge
+	}
+	lastBaseFetch := func() map[string]any {
+		t.Helper()
+		var raw string
+		must(t, g.A.Store.ReadDB().QueryRowContext(ctx,
+			`SELECT data_json FROM timeline_events WHERE type IN ('git.push', 'git.push_refused') ORDER BY at DESC, seq DESC LIMIT 1`).Scan(&raw))
+		var data struct {
+			BaseFetch map[string]any `json:"base_fetch"`
+		}
+		must(t, json.Unmarshal([]byte(raw), &data))
+		return data.BaseFetch
+	}
+
+	for _, tc := range []struct {
+		repo     string
+		fallback bool
+	}{{"api", false}, {"web", true}} {
+		if tc.fallback {
+			host.Exec("echo 'MaxSessions 1' >> /etc/ssh/sshd_config && pkill -HUP -o sshd")
+			time.Sleep(time.Second)
+		}
+		out, code, merge := thinPush(tc.repo)
+		if code != 0 {
+			t.Fatalf("%s: thin push: %d %s", tc.repo, code, out)
+		}
+		if got := host.Exec("git --git-dir=/home/deploy/acme/" + tc.repo + ".git rev-parse main"); got != merge {
+			t.Fatalf("%s: host main = %q, want %q", tc.repo, got, merge)
+		}
+		if bf := lastBaseFetch(); bf["result"] != "proven" || bf["fallback_dial"] != tc.fallback {
+			t.Fatalf("%s: base_fetch = %v, want proven with fallback_dial %v", tc.repo, bf, tc.fallback)
+		}
 	}
 }
