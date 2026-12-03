@@ -1,17 +1,27 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/aurimasniekis/go-hallpass/internal/config"
 	"github.com/aurimasniekis/go-hallpass/internal/egress"
@@ -95,6 +105,62 @@ func (f *lfsFx) requestsTo(host string) int {
 		}
 	}
 	return n
+}
+
+// verifyRequests is the number of POST .../verify requests the reference host saw.
+func (f *lfsFx) verifyRequests() int {
+	n := 0
+	for _, r := range f.ref.Requests() {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/verify") {
+			n++
+		}
+	}
+	return n
+}
+
+// countResolver counts the lookups of each host name made through the egress guard (a dial always resolves, so a
+// host that was never looked up was never dialled).
+type countResolver struct {
+	inner egress.Resolver
+	mu    sync.Mutex
+	n     map[string]int
+}
+
+func (r *countResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	if r.n == nil {
+		r.n = map[string]int{}
+	}
+	r.n[host]++
+	r.mu.Unlock()
+	return r.inner.LookupNetIP(ctx, network, host)
+}
+
+func (r *countResolver) count(host string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.n[host]
+}
+
+// except is the number of lookups of hosts other than the given ones.
+func (r *countResolver) except(hosts ...string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := 0
+	for h, n := range r.n {
+		if !slices.Contains(hosts, h) {
+			t += n
+		}
+	}
+	return t
+}
+
+// newCountedFx is newLFSFx with a counting resolver in front of the reference host's names.
+func newCountedFx(t *testing.T, profiles map[string]inventory.RoleInput) (*lfsFx, *countResolver) {
+	t.Helper()
+	rr := &countResolver{inner: lfstestResolver{}}
+	f := newLFSFx(t, profiles, func(o *sshproxy.LFSOptions) { o.Guard = rebindGuard(t, rr) })
+	return f, rr
 }
 
 func (f *lfsFx) setLFSHosts(hosts ...string) {
@@ -186,11 +252,11 @@ func TestGatewayGitLFSMaxObjectBytes(t *testing.T) {
 			if _, have := f.ref.Object(lfstest.OID(big)); have {
 				t.Fatal("oversized object stored")
 			}
-			ev := f.timeline("git.lfs.batch")
-			if len(ev) != 1 && len(ev) != 2 || ev[0]["status"] != float64(413) {
+			c.quit()
+			ev := f.timeline("git.lfs.batch") // the refused batch, then the accepted one
+			if len(ev) != 2 || ev[0]["status"] != float64(413) || ev[1]["status"] != float64(200) {
 				t.Fatalf("batch events %v", ev)
 			}
-			c.quit()
 		})
 	}
 }
@@ -222,6 +288,10 @@ func TestGatewayGitLFSObjectMismatch(t *testing.T) {
 		if _, have := f.ref.Object(lfstest.OID(d)); have {
 			t.Fatal("a mismatching object was stored")
 		}
+	}
+	// "Never stored": the reference host stores an object on verify only, so no refusal may have led to one.
+	if n := f.verifyRequests(); n != 0 {
+		t.Fatalf("%d verify requests after refused uploads", n)
 	}
 	if code, msg := c.putStatus(lfstest.OID(good), len(good), good); code != 200 {
 		t.Fatalf("correct object after the refusals: %d %q", code, msg)
@@ -274,19 +344,21 @@ func TestGatewayGitLFSSSRFHrefs(t *testing.T) {
 		name, href string
 		want       int
 		hostSeen   string // a host of the reference server that must not have been contacted ("" for none)
+		noLookup   bool   // the refusal comes from the URL policy: no host but the batch host may be resolved
 	}{
-		{"private address literal", "https://10.1.2.3/dl/x", 502, ""},
-		{"metadata address literal", "https://169.254.169.254/latest/meta-data/", 502, ""},
-		{"loopback literal", "https://127.0.0.1/dl/x", 502, ""},
-		{"private address by name", "https://" + lfstest.Internal + "/dl/x", 403, lfstest.Internal},
-		{"metadata address by name", "https://" + lfstest.Metadata + "/dl/x", 403, lfstest.Metadata},
-		{"plain http", "http://" + lfstest.StorageHost + "/dl/x", 502, lfstest.StorageHost},
-		{"another port", "https://" + lfstest.StorageHost + ":8443/dl/x", 502, lfstest.StorageHost},
-		{"credentials in the URL", "https://user:pw@" + lfstest.StorageHost + "/dl/x", 502, lfstest.StorageHost},
-		{"localhost name", "https://localhost/dl/x", 502, ""},
+		{"private address literal", "https://10.1.2.3/dl/x", 502, "", true},
+		{"metadata address literal", "https://169.254.169.254/latest/meta-data/", 502, "", true},
+		{"loopback literal", "https://127.0.0.1/dl/x", 502, "", true},
+		{"private address by name", "https://" + lfstest.Internal + "/dl/x", 403, lfstest.Internal, false},
+		{"metadata address by name", "https://" + lfstest.Metadata + "/dl/x", 403, lfstest.Metadata, false},
+		{"plain http", "http://" + lfstest.StorageHost + "/dl/x", 502, lfstest.StorageHost, true},
+		{"plain http on port 443", "http://" + lfstest.StorageHost + ":443/dl/x", 502, lfstest.StorageHost, true},
+		{"another port", "https://" + lfstest.StorageHost + ":8443/dl/x", 502, lfstest.StorageHost, true},
+		{"credentials in the URL", "https://user:pw@" + lfstest.StorageHost + "/dl/x", 502, lfstest.StorageHost, true},
+		{"localhost name", "https://localhost/dl/x", 502, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newLFSFx(t, readerProfile(lfsOn), nil)
+			f, rr := newCountedFx(t, readerProfile(lfsOn))
 			data := blob(500)
 			batchHook(f, func(string) string { return tc.href })
 			c := f.open("agent", "git-lfs-transfer 'github/acme/api.git' download")
@@ -305,6 +377,13 @@ func TestGatewayGitLFSSSRFHrefs(t *testing.T) {
 			}
 			if f.requestsTo(lfstest.StorageHost) != 0 {
 				t.Fatal("the storage host was contacted")
+			}
+			// Only the URL policy refuses before a dial; the transport itself would also fail (a plain-http request
+			// sent to the reference server's TLS port never reaches a handler), so check that nothing was resolved.
+			if tc.noLookup {
+				if n := rr.except(lfstest.BatchHost); n != 0 {
+					t.Fatalf("the href's host was resolved (%d lookups): the URL policy did not refuse it", n)
+				}
 			}
 			c.quit()
 			f.noSecrets()
@@ -336,15 +415,17 @@ func TestGatewayGitLFSRedirects(t *testing.T) {
 		hosts        bool // restrict lfs.hosts to the batch and storage hosts
 		want         int
 		contacted    string
+		noRedial     bool // refused by the URL policy: the storage host was resolved once (the first request), no other host at all
 	}{
-		{"to a host outside lfs.hosts", "https://" + lfstest.OtherHost + "/dl/x", true, 403, lfstest.OtherHost},
-		{"to an internal address by name", "https://" + lfstest.Internal + "/dl/x", false, 403, lfstest.Internal},
-		{"to a metadata address by name", "https://" + lfstest.Metadata + "/dl/x", false, 403, lfstest.Metadata},
-		{"to an address literal", "https://169.254.169.254/dl/x", false, 502, ""},
-		{"to plain http", "http://" + lfstest.StorageHost + "/dl/x", false, 502, ""},
+		{"to a host outside lfs.hosts", "https://" + lfstest.OtherHost + "/dl/x", true, 403, lfstest.OtherHost, false},
+		{"to an internal address by name", "https://" + lfstest.Internal + "/dl/x", false, 403, lfstest.Internal, false},
+		{"to a metadata address by name", "https://" + lfstest.Metadata + "/dl/x", false, 403, lfstest.Metadata, false},
+		{"to an address literal", "https://169.254.169.254/dl/x", false, 502, "", true},
+		{"to plain http", "http://" + lfstest.StorageHost + "/dl/x", false, 502, "", true},
+		{"to plain http on port 443", "http://" + lfstest.StorageHost + ":443/dl/x", false, 502, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newLFSFx(t, readerProfile(lfsOn), nil)
+			f, rr := newCountedFx(t, readerProfile(lfsOn))
 			if tc.hosts {
 				f.setLFSHosts(lfstest.BatchHost, lfstest.StorageHost)
 			}
@@ -364,6 +445,11 @@ func TestGatewayGitLFSRedirects(t *testing.T) {
 			}
 			if tc.contacted != "" && f.requestsTo(tc.contacted) != 0 {
 				t.Fatalf("%s was contacted", tc.contacted)
+			}
+			if tc.noRedial {
+				if n, o := rr.count(lfstest.StorageHost), rr.except(lfstest.BatchHost, lfstest.StorageHost); n != 1 || o != 0 {
+					t.Fatalf("lookups: storage host %d (want 1), other hosts %d (want 0): the redirect was not refused by the URL policy", n, o)
+				}
 			}
 			c.quit()
 			f.noSecrets()
@@ -445,20 +531,33 @@ func TestGatewayGitLFSDNSRebinding(t *testing.T) {
 			rr = &rebindResolver{inner: lfstestResolver{}, host: lfstest.StorageHost, seq: []netip.Addr{loop, meta}}
 			o.Guard = rebindGuard(t, rr)
 		})
-		data := blob(500)
-		f.ref.Put(data)
+		first, second := blob(500), blob(600)
+		f.ref.Put(first)
+		f.ref.Put(second)
+		// Close the connection after each download so that the second object needs a new dial, which resolves the
+		// name again (to the internal address).
+		f.ref.Hook = func(w http.ResponseWriter, r *http.Request) bool {
+			if strings.HasPrefix(r.URL.Path, "/dl/") {
+				w.Header().Set("Connection", "close")
+			}
+			return false
+		}
 		c := f.open("agent", "git-lfs-transfer 'github/acme/api.git' download")
-		c.batch(200, data)
-		// The first connection resolved to the permitted address and worked; whatever the name answers later, no
-		// request can reach a forbidden address (the guard checks each dial) and no answer is relayed from one.
-		if code, msg := c.getStatus(data); code != 200 {
+		c.batch(200, first, second)
+		if code, msg := c.getStatus(first); code != 200 {
 			t.Fatalf("first get-object: %d %q", code, msg)
+		}
+		if code, msg := c.getStatus(second); code != 403 {
+			t.Fatalf("second get-object after the name moved to an internal address: %d %q, want 403", code, msg)
 		}
 		rr.mu.Lock()
 		calls := rr.calls
 		rr.mu.Unlock()
-		if calls < 1 {
-			t.Fatal("the storage name was never resolved through the guard")
+		if calls != 2 {
+			t.Fatalf("the storage name was resolved %d times, want 2 (one per dial)", calls)
+		}
+		if n := f.requestsTo(lfstest.StorageHost); n != 1 {
+			t.Fatalf("%d requests reached the storage host, want 1 (the second dial must be refused)", n)
 		}
 		c.quit()
 		f.noSecrets()
@@ -487,7 +586,12 @@ func TestGatewayGitLFSBatchEventKeys(t *testing.T) {
 	f.ref.Put(a)
 	c := f.open("agent", "git-lfs-transfer 'github/acme/api.git' upload")
 	c.batch(200, a, b) // one object the host has, one it wants
-	c.batch(413, blob(3<<30))
+	// An oversized object: only its declared size matters (the refusal never reads data), so nothing is allocated.
+	c.send("batch", "transfer=ssh", "hash-algo=sha256", "refname=refs/heads/main")
+	c.delim()
+	c.send(strings.Repeat("ab", 32) + " 3221225472")
+	c.flush()
+	c.status(413)
 	c.quit()
 
 	want := []string{"download", "noop", "objects", "operation", "repo", "status", "total_size", "upload"}
@@ -526,4 +630,92 @@ func TestGatewayGitLFSBatchEventKeys(t *testing.T) {
 			t.Errorf("%d git.lfs.object events published", k)
 		}
 	})
+}
+
+// A real git-lfs client pushing LFS objects through a read-only profile is refused (§6 T5): its upload channel is answered like an unknown repository, neither the git host nor the LFS hosts are contacted and
+// the push fails.
+func TestGatewayGitLFSReadOnlyPushRealClient(t *testing.T) {
+	for _, bin := range []string{"git", "git-lfs", "ssh"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s not available in CI (the workflow installs git-lfs): %v", bin, err)
+			}
+			t.Skip(bin + " not available")
+		}
+	}
+	f := newLFSFx(t, readerProfile(lfsOn), nil)
+	dir := t.TempDir()
+	blk, err := ssh.MarshalPrivateKey(f.key.Private, "")
+	must(t, err)
+	keyFile, knownHosts := filepath.Join(dir, "key"), filepath.Join(dir, "known_hosts")
+	must(t, os.WriteFile(keyFile, pem.EncodeToMemory(blk), 0o600))
+	gwHost, gwPort, _ := net.SplitHostPort(f.addr)
+	must(t, os.WriteFile(knownHosts, fmt.Appendf(nil, "[%s]:%s %s\n", gwHost, gwPort, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(f.hostPK)))), 0o600))
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@example.test", "GIT_COMMITTER_NAME=agent",
+		"GIT_COMMITTER_EMAIL=agent@example.test", "HOME="+dir, "GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=lfs.ssh.automultiplex", "GIT_CONFIG_VALUE_0=false",
+		// git-lfs derives an https endpoint from the ssh URL for its locking API and would call it (the gateway
+		// host's port 443, which is not ours to touch); the test is about the transfer channel only.
+		"GIT_CONFIG_KEY_1=lfs.https://"+gwHost+"/github/acme/api.git/info/lfs.locksverify", "GIT_CONFIG_VALUE_1=false",
+		"GIT_SSH_COMMAND=ssh -F /dev/null -i "+keyFile+" -o IdentitiesOnly=yes -o UserKnownHostsFile="+knownHosts+
+			" -o StrictHostKeyChecking=yes -o BatchMode=yes -p "+gwPort)
+	git := func(wd string, args ...string) (string, int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second) // a regression must fail, not hang
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir, cmd.Env, cmd.WaitDelay = wd, env, 3*time.Second
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		var ee *exec.ExitError
+		switch {
+		case errors.As(err, &ee):
+			return out.String(), ee.ExitCode()
+		case err != nil:
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return out.String(), 0
+	}
+	repo := filepath.Join(dir, "api")
+	must(t, os.Mkdir(repo, 0o700))
+	// The host's repository exists (git-lfs reads the remote's refs through a read-only git session).
+	if out, code := git(f.hostRoot, "init", "-q", "--bare", "-b", "main", "acme/api.git"); code != 0 {
+		t.Fatalf("init host repository: %s", out)
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"lfs", "install", "--local"}, {"lfs", "track", "*.bin"}} {
+		if out, code := git(repo, args...); code != 0 {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	content := blob(64 << 10)
+	must(t, os.WriteFile(filepath.Join(repo, "asset.bin"), content, 0o600))
+	for _, args := range [][]string{{"add", ".gitattributes", "asset.bin"}, {"commit", "-q", "-m", "add an asset"},
+		{"remote", "add", "origin", "agent@" + gwHost + ":github/acme/api.git"}} {
+		if out, code := git(repo, args...); code != 0 {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	// Not "git push": git itself is refused at the receive-pack connection before the pre-push hook would run git-lfs.
+	// "git lfs push" is what the hook runs: the LFS client uploads the objects over its own SSH channel.
+	out, code := git(repo, "lfs", "push", "origin", "main")
+	if code == 0 {
+		t.Fatalf("a read-only profile pushed LFS objects: %s", out)
+	}
+	if !strings.Contains(out, "access") && !strings.Contains(out, "not found") && !strings.Contains(out, "git-lfs-transfer") && !strings.Contains(out, "git-lfs") {
+		t.Fatalf("unexpected failure output: %s", out)
+	}
+	if _, ok := f.ref.Object(lfstest.OID(content)); ok {
+		t.Fatal("the object reached the LFS host")
+	}
+	if n := f.requestsTo(lfstest.BatchHost) + f.requestsTo(lfstest.StorageHost); n != 0 {
+		t.Fatalf("%d requests reached the LFS hosts", n)
+	}
+	for _, cmd := range f.commands() {
+		if strings.Contains(cmd, "lfs") || strings.Contains(cmd, "receive-pack") {
+			t.Fatalf("the git host was asked %q for a read-only push", cmd)
+		}
+	}
+	f.noSecrets()
 }
