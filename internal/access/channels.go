@@ -128,88 +128,20 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 	if in.Kind != KindShell && in.Kind != KindExec {
 		return nil, apperr.New(apperr.CodeInvalid, "invalid channel kind")
 	}
-	if svc.opts.StorageReserve != nil {
-		if err := svc.opts.StorageReserve(); err != nil {
-			// Fail closed below the free-space reserve (HP-OPS-006, PLAN §4.5): no new activity that must be recorded.
-			svc.log.Warn("channel refused: storage below reserve", obs.Err(err))
-			return nil, ErrStorageUnavailable
-		}
-	}
-	sess, err := svc.s.R().GetSessionByGrant(ctx, in.GrantID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrAccessEnded
-	} else if err != nil {
+	sessID, err := svc.channelSession(ctx, in)
+	if err != nil {
 		return nil, err
 	}
-	seq, err := svc.seq.Next(ctx, sess.ID, 1)
+	seq, err := svc.seq.Next(ctx, sessID, 1)
 	if err != nil {
 		return nil, err
 	}
 	var reg *ChannelReg
 	err = svc.withPolicy(ctx, "access.register_channel", func(tx *store.Tx, snap *policy.Snapshot) error {
 		reg = nil
-		gr, err := tx.Q.GetGrant(ctx, in.GrantID)
+		g, role, err := svc.checkChannel(ctx, tx, snap, in, sessID)
 		if err != nil {
 			return err
-		}
-		g := grantFromRow(gr)
-		if g.AgentID != in.AgentID || g.OperatorID != in.OperatorID || g.AgentSession != in.AgentSession {
-			return ErrNotFoundOrForbidden
-		}
-		if snap.Lockdown {
-			return ErrLockdown
-		}
-		if !g.ActiveAt(tx.Now.Add(svc.opts.MinRemainingToConnect)) {
-			return ErrAccessEnded
-		}
-		if g.Console() {
-			// A web terminal: no agent key or agent rules; the server and role must still be live and the operator
-			// still an enabled administrator (ADR-0055).
-			if !snap.EvaluateConsole(g.ServerID, g.RoleID).Requestable() {
-				return ErrAccessEnded
-			}
-			if err := consoleOperator(ctx, tx.Q, policy.OperatorInfo{ID: g.OperatorID}); err != nil {
-				return ErrAccessEnded
-			}
-		} else {
-			if !snap.Evaluate(g.AgentID, g.ServerID, g.RoleID).Requestable() {
-				return ErrAccessEnded
-			}
-			key, err := tx.Q.GetAgentKey(ctx, in.KeyID)
-			if err != nil || key.State != "active" || key.AgentID != in.AgentID {
-				return ErrAccessEnded
-			}
-		}
-		s, err := tx.Q.GetSession(ctx, sess.ID)
-		if err != nil {
-			return err
-		}
-		if s.State != "open" {
-			return ErrAccessEnded
-		}
-		roleRow, err := tx.Q.GetRole(ctx, g.RoleID)
-		if err != nil {
-			return err
-		}
-		role := inventory.RoleFromRow(roleRow)
-		need := inventory.CapExec
-		switch {
-		case in.GitService == gitproto.ReceivePack:
-			need = inventory.CapGitWrite
-		case in.GitService != "":
-			need = inventory.CapGitRead
-		case in.Subsystem == "sftp":
-			need = inventory.CapFileTransfer
-		case in.APIHost != "":
-			need = inventory.CapAPI
-		case in.Kind == KindShell:
-			need = inventory.CapShell
-		}
-		if (in.GitService != "" || in.Subsystem != "" || in.APIHost != "") && (in.Kind != KindExec || in.PTY) {
-			return ErrCapability
-		}
-		if !slices.Contains(g.Capabilities, need) || !role.Has(need) || (in.PTY && (!role.Has(inventory.CapPTY) || !slices.Contains(g.Capabilities, inventory.CapPTY))) {
-			return ErrCapability
 		}
 		total, err := tx.Q.CountLiveChannelsForRole(ctx, g.RoleID)
 		if err != nil {
@@ -236,13 +168,13 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 				return ErrConcurrencyLimit
 			}
 		}
-		firstOnConn, err := tx.Q.CountChannelsForConnectionInSession(ctx, db.CountChannelsForConnectionInSessionParams{ConnectionID: in.ConnectionID, AccessSessionID: sess.ID})
+		firstOnConn, err := tx.Q.CountChannelsForConnectionInSession(ctx, db.CountChannelsForConnectionInSessionParams{ConnectionID: in.ConnectionID, AccessSessionID: sessID})
 		if err != nil {
 			return err
 		}
 		chID := ids.New(ids.Channel)
 		if err := tx.Q.InsertChannel(ctx, db.InsertChannelParams{
-			ID: chID, ConnectionID: in.ConnectionID, AccessSessionID: sess.ID, GrantID: g.ID, AgentID: g.AgentID, RoleID: g.RoleID,
+			ID: chID, ConnectionID: in.ConnectionID, AccessSessionID: sessID, GrantID: g.ID, AgentID: g.AgentID, RoleID: g.RoleID,
 			Kind: in.Kind, Pty: b2i(in.PTY), OpenedAt: tx.NowMicros(), BootID: svc.opts.BootID,
 			GitService: optString(in.GitService), GitRepo: optString(in.GitRepo), Subsystem: optString(in.Subsystem),
 			ApiHost: optString(in.APIHost),
@@ -250,19 +182,160 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 			return err
 		}
 		if firstOnConn == 0 {
-			if err := svc.appendTimeline(ctx, tx, TimelineEvent{SessionID: sess.ID, Seq: seq, Type: EvConnOpened, ConnectionID: in.ConnectionID,
+			if err := svc.appendTimeline(ctx, tx, TimelineEvent{SessionID: sessID, Seq: seq, Type: EvConnOpened, ConnectionID: in.ConnectionID,
 				Data: map[string]any{"key_id": in.KeyID}}); err != nil {
 				return err
 			}
 		}
-		g.SessionID = sess.ID
-		reg = &ChannelReg{ChannelID: chID, SessionID: sess.ID, Grant: g, Role: role}
+		g.SessionID = sessID
+		reg = &ChannelReg{ChannelID: chID, SessionID: sessID, Grant: g, Role: role}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return reg, nil
+}
+
+// channelSession runs the checks RegisterChannel and RevalidateGit make before their transaction: the storage reserve
+// and the access session of the grant. It returns that session's ID.
+func (svc *Service) channelSession(ctx context.Context, in RegisterInput) (string, error) {
+	if svc.opts.StorageReserve != nil {
+		if err := svc.opts.StorageReserve(); err != nil {
+			// Fail closed below the free-space reserve (HP-OPS-006, PLAN §4.5): no new activity that must be recorded.
+			svc.log.Warn("channel refused: storage below reserve", obs.Err(err))
+			return "", ErrStorageUnavailable
+		}
+	}
+	sess, err := svc.s.R().GetSessionByGrant(ctx, in.GrantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrAccessEnded
+	} else if err != nil {
+		return "", err
+	}
+	return sess.ID, nil
+}
+
+// checkChannel makes every check of RegisterChannel except the concurrency limits, inside the caller's policy
+// transaction: the grant belongs to the agent (or operator) and agent session, no lockdown, the grant is active and
+// not expiring within MinRemainingToConnect, the current policy still allows agent/server/role, the authenticating key
+// is still active and the agent's, the access session is open, and the grant's snapshotted capabilities and the
+// current role both hold the capability the channel needs. RevalidateGit runs the same checks (ADR-0064).
+func (svc *Service) checkChannel(ctx context.Context, tx *store.Tx, snap *policy.Snapshot, in RegisterInput, sessID string) (*Grant, *inventory.Role, error) {
+	gr, err := tx.Q.GetGrant(ctx, in.GrantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	g := grantFromRow(gr)
+	if g.AgentID != in.AgentID || g.OperatorID != in.OperatorID || g.AgentSession != in.AgentSession {
+		return nil, nil, ErrNotFoundOrForbidden
+	}
+	if snap.Lockdown {
+		return nil, nil, ErrLockdown
+	}
+	if !g.ActiveAt(tx.Now.Add(svc.opts.MinRemainingToConnect)) {
+		return nil, nil, ErrAccessEnded
+	}
+	if g.Console() {
+		// A web terminal: no agent key or agent rules; the server and role must still be live and the operator
+		// still an enabled administrator (ADR-0055).
+		if !snap.EvaluateConsole(g.ServerID, g.RoleID).Requestable() {
+			return nil, nil, ErrAccessEnded
+		}
+		if err := consoleOperator(ctx, tx.Q, policy.OperatorInfo{ID: g.OperatorID}); err != nil {
+			return nil, nil, ErrAccessEnded
+		}
+	} else {
+		if !snap.Evaluate(g.AgentID, g.ServerID, g.RoleID).Requestable() {
+			return nil, nil, ErrAccessEnded
+		}
+		key, err := tx.Q.GetAgentKey(ctx, in.KeyID)
+		if err != nil || key.State != "active" || key.AgentID != in.AgentID {
+			return nil, nil, ErrAccessEnded
+		}
+	}
+	s, err := tx.Q.GetSession(ctx, sessID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if s.State != "open" {
+		return nil, nil, ErrAccessEnded
+	}
+	roleRow, err := tx.Q.GetRole(ctx, g.RoleID)
+	if err != nil {
+		return nil, nil, err
+	}
+	role := inventory.RoleFromRow(roleRow)
+	need := inventory.CapExec
+	switch {
+	case in.GitService == gitproto.ReceivePack:
+		need = inventory.CapGitWrite
+	case in.GitService != "":
+		need = inventory.CapGitRead
+	case in.Subsystem == "sftp":
+		need = inventory.CapFileTransfer
+	case in.APIHost != "":
+		need = inventory.CapAPI
+	case in.Kind == KindShell:
+		need = inventory.CapShell
+	}
+	if (in.GitService != "" || in.Subsystem != "" || in.APIHost != "") && (in.Kind != KindExec || in.PTY) {
+		return nil, nil, ErrCapability
+	}
+	if !slices.Contains(g.Capabilities, need) || !role.Has(need) || (in.PTY && (!role.Has(inventory.CapPTY) || !slices.Contains(g.Capabilities, inventory.CapPTY))) {
+		return nil, nil, ErrCapability
+	}
+	return g, role, nil
+}
+
+// RevalidateGit checks, without registering anything, that the git channel reg (registered with in) may still read
+// from its repository: every check of RegisterChannel except the concurrency limits (checkChannel, with the storage
+// reserve and the access session), then capability in both the grant's snapshotted capabilities and the current role,
+// and the repository patterns of the current role row (not the set compiled when the channel was opened) still
+// matching in.GitRepo. A thin push fetches its delta bases from the host only after this passed (R-17, ADR-0064,
+// docs/security/thin-push-bases.md §4.1). It returns the current role.
+//
+// Errors: ErrCapability when the grant or the role lacks capability; ErrNotFoundOrForbidden when the repository is no
+// longer covered; ErrAccessEnded, ErrLockdown or ErrStorageUnavailable when access no longer holds (a channel that lost
+// its own capability counts as ended).
+func (svc *Service) RevalidateGit(ctx context.Context, reg *ChannelReg, in RegisterInput, capability string) (*inventory.Role, error) {
+	if in.GitService == "" || in.GitRepo == "" || reg == nil || in.GrantID != reg.Grant.ID {
+		return nil, ErrNotFoundOrForbidden
+	}
+	sessID, err := svc.channelSession(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	if sessID != reg.SessionID {
+		return nil, ErrAccessEnded
+	}
+	var role *inventory.Role
+	err = svc.withPolicy(ctx, "access.revalidate_git", func(tx *store.Tx, snap *policy.Snapshot) error {
+		role = nil
+		g, r, err := svc.checkChannel(ctx, tx, snap, in, sessID)
+		if errors.Is(err, ErrCapability) {
+			return ErrAccessEnded
+		}
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(g.Capabilities, capability) || !r.Has(capability) {
+			return ErrCapability
+		}
+		if r.Git == nil {
+			return ErrNotFoundOrForbidden
+		}
+		repos, _, err := r.Git.Compile()
+		if err != nil || !repos.Match(in.GitRepo) {
+			return ErrNotFoundOrForbidden
+		}
+		role = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return role, nil
 }
 
 // ActivateChannel marks a registered channel active once the destination channel is open and recording is

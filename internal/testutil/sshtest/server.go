@@ -52,7 +52,29 @@ type Server struct {
 	// Unresponsive, when set, makes the server read global requests (keepalives) without ever replying: a hung
 	// host whose TCP connection stays open.
 	Unresponsive atomic.Bool
-	wg           sync.WaitGroup
+	// ExecEnv, when set, handles exec requests instead of Exec and also gets the environment the session set.
+	ExecEnv func(cmd string, env [][2]string, stdin io.Reader, stdout, stderr io.Writer) uint32
+	// MaxSessions, when positive, refuses session channels beyond that many open at once on one connection (sshd
+	// MaxSessions), with "open failed" as OpenSSH does.
+	MaxSessions atomic.Int32
+	commands    []string
+	acceptEnv   func(name string) bool
+	wg          sync.WaitGroup
+}
+
+// SetAcceptEnv decides which environment variables sessions may set from now on (sshd AcceptEnv); others are
+// refused. Nil accepts all.
+func (s *Server) SetAcceptEnv(accept func(name string) bool) {
+	s.mu.Lock()
+	s.acceptEnv = accept
+	s.mu.Unlock()
+}
+
+// Commands returns the exec commands sessions ran, in order.
+func (s *Server) Commands() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.commands)
 }
 
 // Envs returns the environment variables sessions requested, in order.
@@ -184,21 +206,31 @@ func (s *Server) handle(c net.Conn) {
 			}
 		}
 	}()
+	var open atomic.Int32
 	for nc := range chans {
 		if nc.ChannelType() != "session" {
 			_ = nc.Reject(ssh.UnknownChannelType, "only sessions")
+			continue
+		}
+		if m := s.MaxSessions.Load(); m > 0 && open.Load() >= m {
+			_ = nc.Reject(ssh.Prohibited, "open failed")
 			continue
 		}
 		ch, creqs, err := nc.Accept()
 		if err != nil {
 			return
 		}
-		go s.session(ch, creqs)
+		open.Add(1)
+		go func() {
+			defer open.Add(-1)
+			s.session(ch, creqs)
+		}()
 	}
 }
 
 func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
+	var env [][2]string
 	for req := range reqs {
 		switch req.Type {
 		case "exec":
@@ -208,7 +240,15 @@ func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 				continue
 			}
 			_ = req.Reply(true, nil)
-			status := s.Exec(p.Cmd, ch, ch, ch.Stderr())
+			s.mu.Lock()
+			s.commands = append(s.commands, p.Cmd)
+			s.mu.Unlock()
+			var status uint32
+			if s.ExecEnv != nil {
+				status = s.ExecEnv(p.Cmd, env, ch, ch, ch.Stderr())
+			} else {
+				status = s.Exec(p.Cmd, ch, ch, ch.Stderr())
+			}
 			_ = ch.CloseWrite()
 			if s.ExitSignal != nil {
 				if sig := s.ExitSignal(p.Cmd); sig != "" {
@@ -229,11 +269,17 @@ func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			return
 		case "env":
 			var e struct{ Name, Value string }
-			if ssh.Unmarshal(req.Payload, &e) == nil {
-				s.mu.Lock()
-				s.envs = append(s.envs, [2]string{e.Name, e.Value})
-				s.mu.Unlock()
+			s.mu.Lock()
+			accept := s.acceptEnv
+			s.mu.Unlock()
+			if ssh.Unmarshal(req.Payload, &e) != nil || (accept != nil && !accept(e.Name)) {
+				_ = req.Reply(false, nil)
+				continue
 			}
+			s.mu.Lock()
+			s.envs = append(s.envs, [2]string{e.Name, e.Value})
+			s.mu.Unlock()
+			env = append(env, [2]string{e.Name, e.Value})
 			_ = req.Reply(true, nil)
 		case "pty-req", "window-change":
 			_ = req.Reply(req.Type != "window-change", nil)
