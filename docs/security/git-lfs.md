@@ -1,6 +1,6 @@
 # Git LFS through the git gateway (R-18)
 
-> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1. Security-relevant: HallPass would move repository content
+> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1; T2 (the agent-facing protocol server, `internal/gitproto/lfs`) is implemented and tested, not wired in (T4). Security-relevant: HallPass would move repository content
 > outside git packs and make HTTPS requests to URLs the git host chooses.
 > Decision record: [DECISIONS.md ADR-0065](../DECISIONS.md#adr-0065--git-lfs-through-the-git-gateway-security-relevant-change)
 > (review item R-18). Background: ADR-0047 (git remotes), ADR-0060 (API targets), ADR-0062 (profile in the SSH user).
@@ -276,7 +276,7 @@ advertised in the first version.
 |---|---|---|---|
 | T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Recorded in git-lfs.md 'T0 findings'; the raw output stays outside the repository (it contains repository identifiers). | — | **done** for GitHub (2026-12-01, T0 findings); other hosts when they are added |
 | T1 (**done**, #23, released in 0.8.1) | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
-| T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. | — | minor release |
+| T2 (**implemented and tested**, unreleased, not wired) | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. See "T2 notes" below. | — | minor release |
 | T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
 | T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (a fresh disposable repository with write and read-only deploy keys (as in T0)), including that the read-only key downloads objects the write key uploaded. | T4 | minor release |
@@ -350,3 +350,25 @@ Checked against the results; no requirement was relaxed.
 - **Lifetimes:** the download token is short (10 min), so renewal is on the normal path; storage actions are short (900 s upload) and are
   re-requested per OID when expired (§3.1 steps 5 and 6).
 - **Read-only keys:** GitHub enforces them (threat 2, §5).
+
+## T2 notes (`internal/gitproto/lfs`)
+
+Implemented against the proposal (git-lfs v3.8.0, `docs/proposals/ssh_adapter.md`) and verified with the real git-lfs 3.8.0 client (`TestRealGitLFS`: upload and
+download of a 1.3 MB object through a fake ssh that runs the server; skipped when git-lfs is not installed). Facts observed from the real client that the
+proposal does not state, and that the tests pin:
+
+- Success responses without data are `status 200` + flush-pkt (no delim-pkt); errors are `status <code>`, delim-pkt, message lines, flush-pkt.
+- A batch is `batch`, arguments, delim-pkt, one `<oid> <size>` line per object, flush-pkt (T0's "flush" before the object lines is a delim-pkt).
+  This also holds for `download` (`transfer=ssh`, `hash-algo=sha256`, `refname=…` as for upload).
+- `get-object` and `verify-object` carry `size=` as well; the server checks it against the batch. `put-object` sends `size=`, delim-pkt, data, flush-pkt.
+- git-lfs sends `list-lock` (with `refname=`) before an upload even though `locking` is not advertised. The server answers it as an unknown
+  command (`status 400`), keeps the session, and git-lfs prints "does not support the Git LFS locking API" and goes on.
+- A per-object backend error (for example a missing download) is answered as `noop`; `get-object`/`put-object` for it then answer 404.
+- Not covered: other git-lfs 3.x versions; the byte stream was captured with one client version.
+
+Behaviour of the server beyond the proposal: `get-object`/`put-object`/`verify-object` only for an OID of a batch of the same session, with the matching action
+and declared size (`verify-object` only after a verified `put-object`); a session is fixed to one operation; `put-object` withholds the last byte from the backend until
+size and SHA-256 match; `get-object` withholds the last packet until they match and, if the stream is bad after the `status 200` header went out, the session
+ends without the final flush-pkt (the status line cannot be taken back); framing violations (bad or oversize pkt-line, too many arguments, control characters)
+end the session; the object count, object size, argument and distinct-OID counts are bounded; only `StatusError` text from the backend reaches the agent.
+The per-channel byte limit, idle timeouts, recording and metrics belong to T4 (the server offers `OnBatch`/`OnObject` callbacks for the recorder).
