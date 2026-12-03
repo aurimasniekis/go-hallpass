@@ -88,6 +88,15 @@ func TestRevalidateGit(t *testing.T) {
 			t.Fatalf("RevalidateGit = %v, want ErrNotFoundOrForbidden", err)
 		}
 	})
+	t.Run("registration of another session", func(t *testing.T) {
+		f := newFx(t)
+		reg, in := f.gitPush(readWrite)
+		other := *reg
+		other.SessionID = "ses_other"
+		if _, err := f.svc.RevalidateGit(f.ctx, &other, in, inventory.CapGitRead); !errors.Is(err, ErrAccessEnded) {
+			t.Fatalf("RevalidateGit = %v, want ErrAccessEnded", err)
+		}
+	})
 	t.Run("lockdown", func(t *testing.T) {
 		f := newFx(t)
 		reg, in := f.gitPush(readWrite)

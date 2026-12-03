@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/aurimasniekis/go-hallpass/internal/access"
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto"
@@ -114,17 +115,27 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	// A thin pack whose proof is Unknown: with the profile opted in, fetch the missing delta bases from the host and
 	// try again. Only a "proven" result may let the push through; anything else refuses it as before.
 	var bf *baseFetch
+	pre := make(map[int]string, len(checks)) // the ancestry before any fetch
+	for _, i := range checks {
+		pre[i] = graph.AncestryOf(pc.Updates[i].Old, pc.Updates[i].New)
+	}
 	if graph.Thin() && !allFastForward() && !p.anyNotFastForward(graph, pc.Updates, checks) {
 		bf = p.proveThin(ctx, s, reg, t, up, graph, hashLen, allFastForward)
 		bytesFetched.Add(bf.bytes)
+		// The trailer is withheld for at most one timeout: a proof that arrived after the deadline is not used. This is
+		// the last deadline check before the checksum is written (only the event append follows).
+		if bf.result == metrics.BaseFetchProven && !bf.deadline.IsZero() && time.Now().After(bf.deadline) {
+			bf.result = metrics.BaseFetchTimeout
+		}
 	}
 	var refused []map[string]any
 	for _, i := range checks {
 		u := pc.Updates[i]
 		ff := graph.AncestryOf(u.Old, u.New)
-		if bf != nil && bf.result != metrics.BaseFetchProven && ff == gitproto.FastForward {
-			// Resolved commits prove nothing unless the whole fetch was proven (an error after partial resolution).
-			ff = gitproto.Unknown
+		if bf != nil && bf.result != metrics.BaseFetchProven {
+			// Resolved commits prove nothing unless the whole fetch was proven (an error after partial resolution):
+			// report what was known before the fetch, so an update already proven is not called unprovable.
+			ff = pre[i]
 		}
 		updates[i]["fast_forward"] = ff == gitproto.FastForward
 		if ff != gitproto.FastForward {

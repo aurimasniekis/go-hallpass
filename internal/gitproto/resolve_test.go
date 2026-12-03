@@ -948,14 +948,33 @@ func TestDeltaBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resolved > maxTotalCommitData/len(base) || resolved == 0 {
-			t.Errorf("resolved %d commits, budget allows %d", resolved, maxTotalCommitData/len(base))
+		// Each candidate's delta is charged once while it waits, and each applied result is charged its declared size
+		// once more; what is left of the budget holds exactly this many results. Charging a result twice halves it.
+		want := (maxTotalCommitData - n*len(delta)) / len(base)
+		if resolved != want {
+			t.Errorf("resolved %d commits, want exactly %d", resolved, want)
 		}
 		if alloc > maxTotalCommitData+slack {
 			t.Errorf("allocated %d MiB for %d candidates", alloc>>20, n)
 		}
 		if g.complete {
 			t.Error("graph complete although candidates were left unresolved")
+		}
+	})
+	t.Run("ResolveWith within budget", func(t *testing.T) {
+		// One candidate below the budget edge: its delta and its result all fit, so every candidate must resolve.
+		fit := maxTotalCommitData/len(base) - 1
+		objs := make([]pobj, fit)
+		for i := range objs {
+			objs[i] = refDelta(baseID, delta)
+		}
+		g := scan(t, buildPack(h, objs...))
+		resolved, err := g.ResolveWith(map[string]Object{baseID: {Type: "commit", Data: base}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resolved != fit {
+			t.Errorf("resolved %d of %d candidates that fit the budget", resolved, fit)
 		}
 	})
 	t.Run("ResolveWith failing deltas", func(t *testing.T) {

@@ -106,6 +106,7 @@ type baseFetch struct {
 	resolved       int
 	bytes          int64
 	fallbackDial   bool
+	deadline       time.Time // the end of the timeout: a proof reached after it is not used
 	duration       time.Duration
 }
 
@@ -142,6 +143,7 @@ func (p *Proxy) proveThin(ctx context.Context, s *Session, reg *access.ChannelRe
 	// The timeout runs from the decision to fetch, through revalidation and the slot wait, to the trailer decision:
 	// the pack checksum is withheld for at most one timeout (§3 row 10).
 	fctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	bf.deadline = start.Add(cfg.Timeout)
 	defer cancel()
 
 	bases, ok := graph.ThinBases(cfg.MaxBases)
@@ -154,6 +156,16 @@ func (p *Proxy) proveThin(ctx context.Context, s *Session, reg *access.ChannelRe
 		return bf
 	}
 	bf.bases = bases
+
+	// Slots first, then the revalidation: a slot wait can take up to the whole timeout, and a role edit made meanwhile
+	// (git-read removed, repository patterns narrowed) must stop the fetch. The revalidation is the last check before
+	// the host is asked.
+	release, err := p.slots.acquire(fctx, s.AgentID)
+	if err != nil {
+		bf.result = metrics.BaseFetchBusy
+		return bf
+	}
+	defer release()
 
 	role, err := p.o.Access.RevalidateGit(fctx, reg, up.in, inventory.CapGitRead)
 	switch {
@@ -170,13 +182,6 @@ func (p *Proxy) proveThin(ctx context.Context, s *Session, reg *access.ChannelRe
 		bf.result = metrics.BaseFetchDisabled // the profile opted out since the push started
 		return bf
 	}
-
-	release, err := p.slots.acquire(fctx, s.AgentID)
-	if err != nil {
-		bf.result = metrics.BaseFetchBusy
-		return bf
-	}
-	defer release()
 
 	pack, err := p.fetchBases(fctx, s, reg, t, up, bases, hashLen, bf)
 	if err != nil {
@@ -242,6 +247,9 @@ func (p *Proxy) fetchBases(ctx context.Context, s *Session, reg *access.ChannelR
 		var oce *ssh.OpenChannelError
 		if !errors.As(err, &oce) {
 			return nil, err // the connection itself is gone
+		}
+		if t.reason() != "" {
+			return nil, errors.New("channel ended") // no certificate is minted and nothing dialed for an ended channel
 		}
 		fb, ferr := p.fallbackDial(ctx, s, reg, up)
 		if ferr != nil {

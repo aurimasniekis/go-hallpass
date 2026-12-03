@@ -350,6 +350,30 @@ func TestGatewayGitPushThinPackNotOptedIn(t *testing.T) {
 	}
 }
 
+// A push of several updates where only some are unprovable: when no base fetch happens, an update the pack proved is
+// reported as a fast-forward, not as unprovable (F2 of the security review).
+func TestGatewayGitPushThinPackMultiUpdateReport(t *testing.T) {
+	e := setupThinPush(t, thinPushOpts{})
+	e.run("checkout", "-q", "other")
+	must(t, os.WriteFile(filepath.Join(e.repo, "h"), []byte("more\n"), 0o600))
+	e.run("add", "h")
+	e.run("commit", "-q", "-m", "more other work")
+	e.run("checkout", "-q", "main")
+	out, code := e.push("origin", "main:main", "other:other")
+	if code == 0 || strings.Count(out, "hallpass: push refused:") != 1 || !strings.Contains(out, "refs/heads/main: cannot prove a fast-forward") {
+		t.Fatalf("push: %d %s", code, out)
+	}
+	ups, _ := e.lastEvent("git.push_refused")["updates"].([]any)
+	got := map[string]any{}
+	for _, u := range ups {
+		m := u.(map[string]any)
+		got[m["ref"].(string)] = m["fast_forward"]
+	}
+	if got["refs/heads/other"] != true || got["refs/heads/main"] != false {
+		t.Fatalf("updates = %v, want other proven and main not", ups)
+	}
+}
+
 // The global switch turns the feature off for profiles that opted in.
 func TestGatewayGitPushThinPackGloballyDisabled(t *testing.T) {
 	e := setupThinPush(t, thinPushOpts{optIn: true, tweaks: []func(*config.Config){func(c *config.Config) { c.Git.ThinPushBases.Enabled = false }}})
@@ -466,6 +490,67 @@ func TestGatewayGitPushThinPackRevalidation(t *testing.T) {
 			t.Fatalf("host ran git-upload-pack for an uncovered repository: %v", e.host.Commands())
 		}
 	})
+}
+
+// The role changes while a push waits for a fetch slot: the revalidation runs after the wait, so the fetch is never made
+// (F1 of the security review of the sshproxy integration).
+func TestGatewayGitPushThinPackRoleChangedWhileWaitingForSlot(t *testing.T) {
+	e := setupThinPush(t, thinPushOpts{optIn: true, tweaks: []func(*config.Config){func(c *config.Config) {
+		c.Git.ThinPushBases.MaxConcurrent, c.Git.ThinPushBases.MaxConcurrentPerAgent = 1, 1
+		c.Git.ThinPushBases.Timeout = config.Duration(30 * time.Second)
+	}}})
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	e.hooks.Store(&thinPushHooks{uploadPack: func(stdin io.Reader, stdout io.Writer) uint32 {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return 1 // the first push's fetch fails
+	}})
+	type res struct {
+		out  string
+		code int
+	}
+	first := make(chan res, 1)
+	go func() { o, c := e.push("origin", "HEAD:main"); first <- res{o, c} }()
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first push never fetched")
+	}
+	second := make(chan res, 1)
+	go func() { o, c := e.push("origin", "HEAD:main"); second <- res{o, c} }()
+	time.Sleep(time.Second) // the second push now waits for the slot the first holds
+	r, err := e.g.a.Inventory.GetRole(context.Background(), e.role.ID)
+	must(t, err)
+	_, err = e.g.a.Inventory.UpdateRole(context.Background(), admin, e.role.ID, inventory.RoleInput{Version: r.Version,
+		Capabilities: ptr([]string{inventory.CapGitWrite}),
+		Git:          &inventory.GitRules{Repos: []string{"acme/**"}, Push: gitproto.RefRules{Branches: []string{"**"}}}})
+	must(t, err)
+	close(release)
+	for _, ch := range []chan res{first, second} {
+		select {
+		case o := <-ch:
+			if o.code == 0 {
+				t.Fatalf("a push landed: %s", o.out)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("a push did not finish")
+		}
+	}
+	if n := e.uploadPacks(); n != 1 {
+		t.Fatalf("host ran %d git-upload-pack commands, want only the first push's: %v", n, e.host.Commands())
+	}
+	var n int
+	must(t, e.g.a.Store.ReadDB().QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM timeline_events WHERE type = 'git.push_refused' AND data_json LIKE '%\"result\":\"no_read\"%'").Scan(&n))
+	if n != 1 {
+		t.Fatalf("%d refusals with base_fetch result no_read, want 1", n)
+	}
+	if got := e.hostRef("main"); got != e.old {
+		t.Fatalf("host main = %q, want unchanged", got)
+	}
 }
 
 // Host upload-pack failures leave the push refused with the hint and the ref unchanged.
