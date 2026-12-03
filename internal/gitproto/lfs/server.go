@@ -46,6 +46,9 @@ type objState struct {
 	size     int64
 	action   Action
 	uploaded bool
+	// refusal is the backend's per-object refusal from the batch; get-object and put-object answer it without
+	// calling the backend.
+	refusal error
 }
 
 type session struct {
@@ -346,12 +349,9 @@ func (s *session) batch(ctx context.Context, req *request) error {
 		return err
 	}
 	for i, o := range objs {
-		act := res[i].Action
-		if res[i].Err != nil {
-			act = ActionNoop
-		}
-		if prev := s.objs[o.OID]; prev == nil || prev.size != o.Size || prev.action != act {
-			s.objs[o.OID] = &objState{size: o.Size, action: act}
+		act := batchAction(s.cfg.Operation, res[i])
+		if prev := s.objs[o.OID]; prev == nil || prev.size != o.Size || prev.action != act || prev.refusal != nil || res[i].Err != nil {
+			s.objs[o.OID] = &objState{size: o.Size, action: act, refusal: res[i].Err}
 		}
 		if err := s.w.line(o.OID + " " + strconv.FormatInt(o.Size, 10) + " " + string(act)); err != nil {
 			return err
@@ -362,6 +362,19 @@ func (s *session) batch(ctx context.Context, req *request) error {
 	}
 	s.batchEvent(objs, res, 200)
 	return s.w.w.Flush()
+}
+
+// batchAction is the action announced to the agent. A refused object is announced with the session's action, never
+// as noop: git-lfs treats noop as "nothing to do" and would report success without the object. The refusal is
+// answered on the object command instead.
+func batchAction(op Operation, r BatchResult) Action {
+	if r.Err == nil {
+		return r.Action
+	}
+	if op == Download {
+		return ActionDownload
+	}
+	return ActionUpload
 }
 
 // checkResults aligns the backend's answers with the request order and checks them against the operation.
@@ -409,11 +422,7 @@ func (s *session) batchEvent(objs []Object, res []BatchResult, status int) {
 		ev.TotalSize += o.Size
 	}
 	for _, r := range res {
-		act := r.Action
-		if r.Err != nil {
-			act = ActionNoop
-		}
-		switch act {
+		switch batchAction(s.cfg.Operation, r) {
 		case ActionDownload:
 			ev.Download++
 		case ActionUpload:
@@ -458,6 +467,9 @@ func (s *session) objectRequest(req *request, want Action) (oid string, size int
 	}
 	if (haveSize || want != ActionDownload) && size != st.size {
 		return oid, size, nil, NewStatusError(400, "size does not match the batch")
+	}
+	if st.refusal != nil {
+		return oid, st.size, st, st.refusal
 	}
 	return oid, st.size, st, nil
 }

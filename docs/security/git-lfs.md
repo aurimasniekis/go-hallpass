@@ -363,7 +363,7 @@ proposal does not state, and that the tests pin:
 - `get-object` and `verify-object` carry `size=` as well; the server checks it against the batch. `put-object` sends `size=`, delim-pkt, data, flush-pkt.
 - git-lfs sends `list-lock` (with `refname=`) before an upload even though `locking` is not advertised. The server answers it as an unknown
   command (`status 400`), keeps the session, and git-lfs prints "does not support the Git LFS locking API" and goes on.
-- A per-object backend error (for example a missing download) is answered as `noop`; `get-object`/`put-object` for it then answer 404.
+- `noop` means "nothing to do" to git-lfs: `fetch`, `pull` and `push` then exit 0 without the object. A per-object backend refusal (a missing download, a refused upload) is therefore **never** answered as `noop`: the batch offers the session's action and the refusal is returned as the `status` of `get-object`/`put-object` for that OID (without a call to the backend; `put-object` data is drained), which makes git-lfs fail. `TestRealGitLFS` pins both directions (`fetch`/`pull` of a missing object and `push` of a refused upload exit non-zero). `noop` is only for an upload of an object that is already stored.
 - Not covered: other git-lfs 3.x versions; the byte stream was captured with one client version.
 
 Behaviour of the server beyond the proposal: `get-object`/`put-object`/`verify-object` only for an OID of a batch of the same session, with the matching action

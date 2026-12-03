@@ -41,7 +41,8 @@ type BatchRequest struct {
 }
 
 // BatchResult is the backend's answer for one object. A non-nil Err is the object's refusal (for example a 404 for
-// a missing download); the agent sees the object as noop.
+// a missing download). The agent is offered the session's action for it (never noop, which git-lfs reads as success)
+// and gets the refusal as the answer of get-object or put-object, without a call to Get or Put.
 type BatchResult struct {
 	OID    string
 	Action Action
