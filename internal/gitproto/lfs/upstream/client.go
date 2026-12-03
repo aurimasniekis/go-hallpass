@@ -390,6 +390,18 @@ func (c *Client) rebatch(ctx context.Context, oid string) (*entry, error) {
 	return e, nil
 }
 
+// StorageHost returns the validated host name of the stored download or upload action of oid ("" when there is
+// none), so the caller can record where an object went (never the URL: it may be signed). A host that lfs.hosts
+// refused is named by RefusedHost of the object's error instead.
+func (c *Client) StorageHost(oid string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.objs[oid]; e != nil && e.action != nil {
+		return e.action.host
+	}
+	return ""
+}
+
 func (c *Client) lookup(oid string, size int64) *entry {
 	c.mu.Lock()
 	defer c.mu.Unlock()

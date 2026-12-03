@@ -97,6 +97,8 @@ type App struct {
 
 	notifyOpts func(*notify.Options)
 	apiOpts    func(*apiproxy.Options)
+	lfsOpts    func(*sshproxy.LFSOptions)
+	lfsGuard   *egress.Guard
 	auditFile  *os.File
 }
 
@@ -108,6 +110,9 @@ func WithNotifyOptions(f func(*notify.Options)) Option { return func(a *App) { a
 
 // WithAPIProxyOptions adjusts the API proxy's options (tests: a local fake API, its CA and resolver).
 func WithAPIProxyOptions(f func(*apiproxy.Options)) Option { return func(a *App) { a.apiOpts = f } }
+
+// WithLFSOptions adjusts the Git LFS options of the data plane (tests: a resolver, a test CA, a port).
+func WithLFSOptions(f func(*sshproxy.LFSOptions)) Option { return func(a *App) { a.lfsOpts = f } }
 
 // WithClock overrides the clock (tests).
 func WithClock(c clock.Clock) Option { return func(a *App) { a.Clock = c } }
@@ -183,6 +188,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	a.Agents.OnKeyRevoke(a.Access.KeyRevokedHook)
 	a.Inventory.OnDisable(a.Access.TargetDisabledHook)
 	a.Enforcer = access.NewEnforcer(a.Access, a.Bus, cfg.Access.EnforcementTick.D())
+	// Git LFS hosts are reached through their own public-only egress policy, like API hosts (ADR-0065 §3.2).
+	if a.lfsGuard, err = egress.NewPublic(cfg.Git.LFS.AllowCIDRs, cfg.Git.LFS.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D()); err != nil {
+		return nil, fmt.Errorf("git lfs egress: %w", err)
+	}
 	a.APIService = apiproxy.NewService(a.Store, a.Keyring, a.Audit, a.Bus, a.Inventory, a.Clock)
 	if cfg.APIProxy.Enabled {
 		apiGuard, err := egress.NewPublic(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D())
@@ -269,10 +278,20 @@ func (a *App) NewProxy() *sshproxy.Proxy {
 		Access: a.Access, Inventory: a.Inventory, Credentials: a.Credentials, Guard: a.Guard, Enforcer: a.Enforcer,
 		Recorders: a.Recorders, Audit: a.Audit, Store: a.Store, Logger: a.Log, DialTimeout: a.Cfg.SSH.DialTimeout.D(),
 		IdleTimeout: a.Cfg.SSH.IdleTimeout.D(), KeepaliveInterval: a.Cfg.SSH.KeepaliveInterval.D(),
-		KeepaliveMaxMissed: a.Cfg.SSH.KeepaliveMaxMissed, EnvAllow: a.Cfg.SSH.EnvAllow, Metrics: a.Metrics,
+		KeepaliveMaxMissed: a.Cfg.SSH.KeepaliveMaxMissed, EnvAllow: a.Cfg.SSH.EnvAllow, Metrics: a.Metrics, LFS: a.lfsOptions(),
 		ThinPushBases: thinPushBases(a.Cfg.Git.ThinPushBases),
 	})
 	return a.Proxy
+}
+
+func (a *App) lfsOptions() sshproxy.LFSOptions {
+	l := a.Cfg.Git.LFS
+	o := sshproxy.LFSOptions{Guard: a.lfsGuard, MaxObjectBytes: l.MaxObjectBytes, MaxBatchObjects: l.MaxBatchObjects, MaxBatches: l.MaxBatchesPerChannel,
+		MaxBytesPerChannel: l.MaxBytesPerChannel, RequestTimeout: l.RequestTimeout.D(), IdleTimeout: l.IdleTimeout.D()}
+	if a.lfsOpts != nil {
+		a.lfsOpts(&o)
+	}
+	return o
 }
 
 // thinPushBases maps the git.thin_push_bases section to the proxy's options (R-17, ADR-0064).

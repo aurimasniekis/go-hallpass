@@ -11,23 +11,40 @@ import (
 
 func TestParseLFS(t *testing.T) {
 	for _, c := range []struct {
-		in      string
-		service string
+		in       string
+		service  string
+		path, op string
+		bad      bool
 	}{
-		{"git-lfs-transfer 'github/acme/api.git' download", LFSTransfer},
-		{"git-lfs-transfer github/acme/api.git upload", LFSTransfer},
-		{"git-lfs-authenticate '/github/acme/api.git' download", LFSAuthenticate},
-		{"git lfs-transfer 'github/acme/api.git' download", LFSTransfer},
-		{"git-lfs-authenticate", LFSAuthenticate},
-		{"", ""},
-		{"git-upload-pack 'github/acme/api.git'", ""},
-		{"git-lfs-transfers 'x' download", ""},
-		{"exec git-lfs-transfer -- x", ""},
-		{"git lfs ls-files", ""},
+		{in: "git-lfs-transfer 'github/acme/api.git' download", service: LFSTransfer, path: "github/acme/api.git", op: LFSDownload},
+		{in: "git-lfs-transfer github/acme/api.git upload", service: LFSTransfer, path: "github/acme/api.git", op: LFSUpload},
+		{in: "git-lfs-authenticate '/github/acme/api.git' download", service: LFSAuthenticate, path: "/github/acme/api.git", op: LFSDownload},
+		{in: "git lfs-transfer 'github/acme/api.git' download", service: LFSTransfer, path: "github/acme/api.git", op: LFSDownload},
+		{in: "  git-lfs-transfer   'github/acme/it'\\''s.git'   upload ", service: LFSTransfer, path: "github/acme/it's.git", op: LFSUpload},
+		{in: "git-lfs-authenticate", service: LFSAuthenticate, bad: true},
+		{in: "git-lfs-transfer", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'github/acme/api.git'", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'github/acme/api.git' Upload", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'github/acme/api.git' push", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'github/acme/api.git' upload extra", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer upload", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'unterminated upload", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer github/acme/a b.git upload", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer 'github/acme/\x01.git' upload", service: LFSTransfer, bad: true},
+		{in: "git-lfs-transfer '" + strings.Repeat("a", MaxPathLen+1) + "' upload", service: LFSTransfer, bad: true},
+		{in: ""},
+		{in: "git-upload-pack 'github/acme/api.git'"},
+		{in: "git-lfs-transfers 'x' download"},
+		{in: "exec git-lfs-transfer -- x"},
+		{in: "git lfs ls-files"},
 	} {
-		got, ok := ParseLFS(c.in)
-		if got != c.service || ok != (c.service != "") {
-			t.Errorf("%q: got %q %v", c.in, got, ok)
+		got, ok, err := ParseLFS(c.in)
+		if ok != (c.service != "") || got.Service != c.service || (err != nil) != c.bad {
+			t.Errorf("%q: got %+v ok=%v err=%v", c.in, got, ok, err)
+			continue
+		}
+		if !c.bad && (got.Path != c.path || got.Operation != c.op || got.Write() != (c.op == LFSUpload)) {
+			t.Errorf("%q: got %+v", c.in, got)
 		}
 	}
 }

@@ -15,11 +15,17 @@ const (
 	UploadArchive = "git-upload-archive"
 )
 
-// Git LFS commands git-lfs runs over SSH. HallPass does not support them yet (ADR-0065); they are recognized only so the
-// gateway can refuse them clearly instead of treating them as gateway commands.
+// Git LFS commands git-lfs runs over SSH (ADR-0065). The gateway serves git-lfs-transfer itself (the pure SSH protocol,
+// internal/gitproto/lfs) and refuses git-lfs-authenticate from agents: it would hand out the host's LFS credential.
 const (
 	LFSTransfer     = "git-lfs-transfer"
 	LFSAuthenticate = "git-lfs-authenticate"
+)
+
+// The operations of a Git LFS command.
+const (
+	LFSDownload = "download"
+	LFSUpload   = "upload"
 )
 
 // MaxPathLen bounds the repository path in a git command.
@@ -72,20 +78,56 @@ func ParseCommand(cmd string) (c Command, ok bool, err error) {
 	return Command{Service: service, Path: path}, true, nil
 }
 
-// ParseLFS recognizes the Git LFS commands over SSH, `git-lfs-transfer <path> <op>` and
-// `git-lfs-authenticate <path> <op>` (also spelled `git lfs-transfer …`). It returns the service name only: the
-// arguments are never interpreted, because the gateway refuses the command before it looks at them.
-func ParseLFS(cmd string) (service string, ok bool) {
+// LFSCommand is a parsed Git LFS command, e.g. `git-lfs-transfer 'github/acme/api.git' upload`.
+type LFSCommand struct {
+	Service   string // LFSTransfer or LFSAuthenticate
+	Path      string // unquoted, exactly as the client sent it
+	Operation string // LFSDownload or LFSUpload
+}
+
+// Write reports whether the command uploads objects.
+func (c LFSCommand) Write() bool { return c.Operation == LFSUpload }
+
+// ParseLFS recognizes the Git LFS commands over SSH, `git-lfs-transfer <path> <operation>` and
+// `git-lfs-authenticate <path> <operation>` (also spelled `git lfs-transfer …`). ok is false when cmd is neither; err
+// is ErrInvalidCommand when the arguments are not a path (quoted like git's, or bare) followed by download or upload.
+// The service is set whenever ok is true, so a malformed git-lfs-authenticate can still be refused as such.
+func ParseLFS(cmd string) (c LFSCommand, ok bool, err error) {
 	rest := strings.TrimSpace(cmd)
 	for _, svc := range []string{LFSTransfer, LFSAuthenticate} {
 		spaced := "git " + strings.TrimPrefix(svc, "git-")
 		for _, name := range []string{svc, spaced} {
 			if rest == name || strings.HasPrefix(rest, name+" ") {
-				return svc, true
+				c.Service, rest, ok = svc, strings.TrimSpace(rest[len(name):]), true
+				break
 			}
 		}
+		if ok {
+			break
+		}
 	}
-	return "", false
+	if !ok {
+		return LFSCommand{}, false, nil
+	}
+	i := strings.LastIndexByte(rest, ' ')
+	if i < 0 {
+		return c, true, ErrInvalidCommand
+	}
+	op := rest[i+1:]
+	if op != LFSDownload && op != LFSUpload {
+		return c, true, ErrInvalidCommand
+	}
+	path, err := unquote(strings.TrimSpace(rest[:i]))
+	if err != nil || path == "" || len(path) > MaxPathLen {
+		return c, true, ErrInvalidCommand
+	}
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f {
+			return c, true, ErrInvalidCommand
+		}
+	}
+	c.Path, c.Operation = path, op
+	return c, true, nil
 }
 
 // unquote reverses git's sq_quote: 'abc' with '\” for embedded quotes, possibly concatenated. A bare word without

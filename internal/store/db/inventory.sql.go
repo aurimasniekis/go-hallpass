@@ -355,7 +355,7 @@ func (q *Queries) GetRoleByAlias(ctx context.Context, arg GetRoleByAliasParams) 
 }
 
 const getServer = `-- name: GetServer :one
-SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc FROM servers WHERE id = ?
+SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc, git_remote_json FROM servers WHERE id = ?
 `
 
 func (q *Queries) GetServer(ctx context.Context, id string) (Server, error) {
@@ -384,12 +384,13 @@ func (q *Queries) GetServer(ctx context.Context, id string) (Server, error) {
 		&i.ApiHostsJson,
 		&i.ApiCaCert,
 		&i.ApiCaKeyEnc,
+		&i.GitRemoteJson,
 	)
 	return i, err
 }
 
 const getServerByAlias = `-- name: GetServerByAlias :one
-SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc FROM servers WHERE alias = ?
+SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc, git_remote_json FROM servers WHERE alias = ?
 `
 
 func (q *Queries) GetServerByAlias(ctx context.Context, alias string) (Server, error) {
@@ -418,6 +419,7 @@ func (q *Queries) GetServerByAlias(ctx context.Context, alias string) (Server, e
 		&i.ApiHostsJson,
 		&i.ApiCaCert,
 		&i.ApiCaKeyEnc,
+		&i.GitRemoteJson,
 	)
 	return i, err
 }
@@ -945,7 +947,7 @@ func (q *Queries) ListServerGroupNames(ctx context.Context, serverID string) ([]
 }
 
 const listServers = `-- name: ListServers :many
-SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc FROM servers WHERE deleted_at IS NULL ORDER BY alias
+SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc, git_remote_json FROM servers WHERE deleted_at IS NULL ORDER BY alias
 `
 
 func (q *Queries) ListServers(ctx context.Context) ([]Server, error) {
@@ -980,6 +982,7 @@ func (q *Queries) ListServers(ctx context.Context) ([]Server, error) {
 			&i.ApiHostsJson,
 			&i.ApiCaCert,
 			&i.ApiCaKeyEnc,
+			&i.GitRemoteJson,
 		); err != nil {
 			return nil, err
 		}
@@ -995,7 +998,7 @@ func (q *Queries) ListServers(ctx context.Context) ([]Server, error) {
 }
 
 const listServersWithDeleted = `-- name: ListServersWithDeleted :many
-SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc FROM servers ORDER BY deleted_at IS NOT NULL, alias
+SELECT id, alias, display_name, description, environment, address, port, enabled, host_ca_id, metadata_json, version, created_at, created_by, updated_at, updated_by, kind, deleted_at, deleted_by, deleted_alias, api_hosts_json, api_ca_cert, api_ca_key_enc, git_remote_json FROM servers ORDER BY deleted_at IS NOT NULL, alias
 `
 
 func (q *Queries) ListServersWithDeleted(ctx context.Context) ([]Server, error) {
@@ -1030,6 +1033,7 @@ func (q *Queries) ListServersWithDeleted(ctx context.Context) ([]Server, error) 
 			&i.ApiHostsJson,
 			&i.ApiCaCert,
 			&i.ApiCaKeyEnc,
+			&i.GitRemoteJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1185,6 +1189,20 @@ func (q *Queries) SetServerEnabled(ctx context.Context, arg SetServerEnabledPara
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const setServerGitRemote = `-- name: SetServerGitRemote :exec
+UPDATE servers SET git_remote_json = ? WHERE id = ?
+`
+
+type SetServerGitRemoteParams struct {
+	GitRemoteJson sql.NullString
+	ID            string
+}
+
+func (q *Queries) SetServerGitRemote(ctx context.Context, arg SetServerGitRemoteParams) error {
+	_, err := q.db.ExecContext(ctx, setServerGitRemote, arg.GitRemoteJson, arg.ID)
+	return err
 }
 
 const setServerHostCA = `-- name: SetServerHostCA :exec

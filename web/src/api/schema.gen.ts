@@ -2492,6 +2492,7 @@ export interface components {
             created_at: components["schemas"]["Timestamp"];
             updated_at: components["schemas"]["Timestamp"];
             active_host_identities?: number;
+            git?: components["schemas"]["GitRemote"];
             /** @description Set when the server was deleted; alias is then the name it had. */
             deleted_at?: components["schemas"]["Timestamp"];
             api?: components["schemas"]["APITarget"];
@@ -2573,6 +2574,7 @@ export interface components {
                 [key: string]: string;
             };
             api?: components["schemas"]["APITarget"];
+            git?: components["schemas"]["GitRemote"];
         };
         Role: {
             id: string;
@@ -2623,6 +2625,26 @@ export interface components {
             };
             /** @description Opt this profile into thin-pack push bases (ADR-0064). Needs git-read and git-write. Absent means false. Stored for now; nothing reads it yet. */
             thin_push_bases?: boolean;
+            lfs?: components["schemas"]["GitLFSRules"];
+        };
+        /** @description Git LFS settings of an access profile (ADR-0065). Git LFS is off for a profile unless it sets enabled to true: an omitted block, an omitted enabled and enabled false all mean off, and a profile never gains LFS without this explicit opt-in. With it, git-read allows LFS downloads and git-write allows LFS uploads. The gateway's own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. Role edits apply to new channels; channels that are already open continue until their grant ends. */
+        GitLFSRules: {
+            /** @description Opt this profile into Git LFS. Absent means false. */
+            enabled?: boolean;
+            /**
+             * Format: int64
+             * @description Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it.
+             */
+            max_object_bytes?: number;
+            /** @description Lowers the gateway's limit of batch commands per channel (git.lfs.max_batches_per_channel) for this profile. 0 or absent uses the gateway's limit; a profile can never raise it. */
+            max_batches?: number;
+        };
+        /** @description Settings of a git remote (server kind git) that are not part of an access profile. */
+        GitRemote: {
+            lfs?: {
+                /** @description Host names the git host may use in its Git LFS batch, verify and storage URLs: exact names or *.domain patterns. IP addresses, ports and URLs are rejected. Empty allows any public host name; the gateway's LFS egress policy applies either way. */
+                hosts?: string[];
+            };
         };
         RoleInput: {
             version?: number;

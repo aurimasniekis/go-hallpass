@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs"
 )
 
 const (
@@ -38,6 +40,13 @@ func newURLPolicy(hosts []string) (urlPolicy, error) {
 		p.hosts = append(p.hosts, h)
 	}
 	return p, nil
+}
+
+// ValidateHosts checks lfs.hosts patterns (exact host names or "*.domain") the way a Client reads them, so a
+// configuration can be refused when it is saved rather than when a channel opens.
+func ValidateHosts(hosts []string) error {
+	_, err := newURLPolicy(hosts)
+	return err
 }
 
 // validHostname accepts a lower-case DNS name with at least two labels whose last label is not numeric (so no
@@ -108,7 +117,7 @@ func (p urlPolicy) check(u *url.URL) (string, error) {
 		return "", bad
 	}
 	if !p.allowed(host) {
-		return "", fail(403, nil, "LFS host %s is not in the git remote's lfs.hosts", host)
+		return "", &upstreamError{status: lfs.NewStatusError(403, "LFS host %s is not in the git remote's lfs.hosts", host), host: host}
 	}
 	return host, nil
 }

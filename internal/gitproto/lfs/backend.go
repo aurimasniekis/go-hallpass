@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Operation is the transfer direction a session was opened for (the second argument of git-lfs-transfer).
@@ -90,6 +91,11 @@ const (
 	ResultMismatch  = "mismatch"
 	ResultHostError = "host_error"
 	ResultLimit     = "limit"
+	// ResultTimeout is a transfer the host side ended for lack of progress (a 504 from the backend).
+	ResultTimeout = "timeout"
+	// ResultAborted is a transfer that ended because the agent's side of the stream failed or the session was ended
+	// (the agent disconnected, the gateway terminated the channel); the host is not at fault.
+	ResultAborted = "aborted"
 )
 
 // BatchEvent describes one batch command.
@@ -108,7 +114,10 @@ type ObjectEvent struct {
 	OID     string
 	Size    int64
 	// Bytes is the number of data bytes moved.
-	Bytes  int64
+	Bytes int64
+	// Status is the status sent to the agent (0 when the session ended before a status could be sent).
 	Status int
 	Result string
+	// Duration is the time from the command's arrival to its end.
+	Duration time.Duration
 }

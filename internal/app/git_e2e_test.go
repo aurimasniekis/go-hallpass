@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/aurimasniekis/go-hallpass/internal/config"
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto"
 	"github.com/aurimasniekis/go-hallpass/internal/inventory"
 	"github.com/aurimasniekis/go-hallpass/internal/testutil/sshtest"
@@ -132,13 +133,15 @@ func TestGatewayGitProfileFromSSHUser(t *testing.T) {
 	}
 }
 
-// ADR-0065 (T1): git-lfs-transfer and git-lfs-authenticate get a clear refusal (exit 81) instead of the server-alias
-// grammar's misleading hint, and nothing reaches the git host.
+// ADR-0065 (T1): with the gateway's Git LFS switch off (git.lfs.enabled: false), git-lfs-transfer and
+// git-lfs-authenticate get a clear refusal (exit 81) instead of the server-alias grammar's misleading hint, and nothing
+// reaches the git host, even for a profile that opted in. With the switch on, see TestGatewayGitLFSAccess.
 func TestGatewayGitLFSRefused(t *testing.T) {
-	g := startGateway(t)
+	g := startGateway(t, func(c *config.Config) { c.Git.LFS.Enabled = false })
 	host := g.gitRemote(map[string]inventory.RoleInput{
 		"alice": {Capabilities: ptr([]string{inventory.CapGitRead, inventory.CapGitWrite}),
-			Git: &inventory.GitRules{Repos: []string{"acme/**"}, Push: gitproto.RefRules{Branches: []string{"**"}}}},
+			Git: &inventory.GitRules{Repos: []string{"acme/**"}, Push: gitproto.RefRules{Branches: []string{"**"}},
+				LFS: &inventory.GitLFSRules{Enabled: true}}},
 	})
 	mark := len(host.Logins()) // the probe at enrollment logged in already
 	for _, cmd := range []string{

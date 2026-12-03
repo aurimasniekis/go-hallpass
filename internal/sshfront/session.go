@@ -46,6 +46,9 @@ type Handler struct {
 	API *apiproxy.Proxy
 	// APIService provides the CA bundle for "api ca" and "api env".
 	APIService *apiproxy.Service
+	// LFS serves git-lfs-transfer for access profiles that opted in (git.lfs.enabled, ADR-0065). False refuses Git
+	// LFS for every profile with the message of the release before it was supported.
+	LFS bool
 }
 
 // session is the per-channel state.
@@ -256,11 +259,24 @@ func (s *session) run(ctx context.Context, command string) int {
 		}
 		return s.gitOp(ctx, gc)
 	}
-	if _, ok := gitproto.ParseLFS(command); ok {
-		// Refused before any lookup: no policy, no grant request, no contact with the git host (ADR-0065). The error
-		// is a plain line, not JSON, so git-lfs prints it as is.
+	if lc, ok, err := gitproto.ParseLFS(command); ok {
+		// Errors are plain lines, not JSON, so git-lfs prints them as is. git-lfs-authenticate is refused before any
+		// lookup (no policy, no grant request, no contact with the git host): its answer would be the host's LFS
+		// credential (ADR-0065).
 		s.plain = true
-		return s.fail(grammar.Usage(msgLFSUnsupported))
+		switch {
+		case !s.h.LFS:
+			return s.fail(grammar.Usage(msgLFSUnsupported))
+		case lc.Service == gitproto.LFSAuthenticate:
+			return s.fail(grammar.Usage(msgLFSAuthenticate))
+		case err != nil:
+			return s.fail(grammar.Usage("invalid git-lfs-transfer command: use git-lfs-transfer <remote>/<owner>/<repository>.git download|upload"))
+		}
+		if s.snap, err = s.h.Engine.Current(ctx); err != nil {
+			s.h.Log.Error("policy snapshot unavailable", obs.Err(err))
+			return s.fail(grammar.Internal())
+		}
+		return s.gitLFS(ctx, lc)
 	}
 	if legacySCP(command) {
 		s.plain = true

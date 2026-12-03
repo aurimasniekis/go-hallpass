@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Defaults of Config.
@@ -17,6 +18,7 @@ const (
 	DefaultMaxObjectBytes  int64 = 2 << 30
 	DefaultMaxBatchObjects       = 100
 	DefaultMaxSessionOIDs        = 10000
+	DefaultMaxBatches            = 64
 
 	// drainSlack is added to the object limit when discarding the data of a refused request.
 	drainSlack = 1 << 20
@@ -37,6 +39,9 @@ type Config struct {
 	MaxBatchObjects int
 	// MaxSessionOIDs bounds the distinct OIDs one session may announce (default DefaultMaxSessionOIDs).
 	MaxSessionOIDs int
+	// MaxBatches bounds the batch commands of one session (default DefaultMaxBatches); each one is an authenticated
+	// call to the git host, so re-batching known objects must not be free. Further batches are answered with 429.
+	MaxBatches int
 	// OnBatch and OnObject, when set, are called after each batch and object command (for recording).
 	OnBatch  func(BatchEvent)
 	OnObject func(ObjectEvent)
@@ -56,6 +61,8 @@ type session struct {
 	r    *pktReader
 	w    pktWriter
 	objs map[string]*objState
+	// batches counts the batch commands received.
+	batches int
 }
 
 // Serve runs the protocol on r and w until the client sends quit (nil), the stream ends, the context is done or a
@@ -67,7 +74,7 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error {
 	if cfg.Operation != Download && cfg.Operation != Upload {
 		return fmt.Errorf("lfs: invalid operation %q", cfg.Operation)
 	}
-	if cfg.MaxObjectBytes < 0 || cfg.MaxBatchObjects < 0 || cfg.MaxSessionOIDs < 0 {
+	if cfg.MaxObjectBytes < 0 || cfg.MaxBatchObjects < 0 || cfg.MaxSessionOIDs < 0 || cfg.MaxBatches < 0 {
 		return errors.New("lfs: negative limit")
 	}
 	if cfg.MaxObjectBytes == 0 {
@@ -78,6 +85,9 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error {
 	}
 	if cfg.MaxSessionOIDs == 0 {
 		cfg.MaxSessionOIDs = DefaultMaxSessionOIDs
+	}
+	if cfg.MaxBatches == 0 {
+		cfg.MaxBatches = DefaultMaxBatches
 	}
 	s := &session{cfg: cfg, r: newPktReader(r), w: pktWriter{bufio.NewWriterSize(w, 64<<10)}, objs: map[string]*objState{}}
 	if err := s.negotiate(); err != nil {
@@ -249,6 +259,8 @@ func statusOf(err error) (code int, msg, result string) {
 		switch {
 		case se.Code == 413:
 			result = ResultLimit
+		case se.Code == 504:
+			result = ResultTimeout
 		case se.Code >= 500:
 			result = ResultHostError
 		default:
@@ -265,10 +277,30 @@ func (s *session) respondErr(err error) (int, string, error) {
 	return code, result, s.errorStatus(code, msg)
 }
 
-func (s *session) object(cmd, oid string, size, bytes int64, status int, result string) {
+func (s *session) object(cmd, oid string, size, bytes int64, status int, result string, start time.Time) {
 	if s.cfg.OnObject != nil {
-		s.cfg.OnObject(ObjectEvent{Command: cmd, OID: oid, Size: size, Bytes: bytes, Status: status, Result: result})
+		s.cfg.OnObject(ObjectEvent{Command: cmd, OID: oid, Size: size, Bytes: bytes, Status: status, Result: result,
+			Duration: time.Since(start)})
 	}
+}
+
+// agentWriteError is a failed write to the agent: the agent's side of the stream is gone, not the host's.
+type agentWriteError struct{ err error }
+
+func (e *agentWriteError) Error() string { return "lfs: writing to the client: " + e.err.Error() }
+func (e *agentWriteError) Unwrap() error { return e.err }
+
+// streamResult classifies an error that ended a get-object stream after its 200 header went out.
+func streamResult(ctx context.Context, err error) string {
+	var we *agentWriteError
+	switch {
+	case errors.Is(err, ErrMismatch):
+		return ResultMismatch
+	case errors.As(err, &we), ctx.Err() != nil:
+		return ResultAborted
+	}
+	_, _, result := statusOf(err)
+	return result
 }
 
 // --- batch ---
@@ -312,6 +344,10 @@ func (s *session) batch(ctx context.Context, req *request) error {
 			}
 			lines = append(lines, l)
 		}
+	}
+	if s.batches++; s.batches > s.cfg.MaxBatches {
+		s.batchEvent(nil, nil, 429)
+		return s.errorStatus(429, fmt.Sprintf("too many batch commands in this channel (limit %d)", s.cfg.MaxBatches))
 	}
 	if tooMany {
 		return s.errorStatus(413, fmt.Sprintf("too many objects in a batch (limit %d)", s.cfg.MaxBatchObjects))
@@ -482,6 +518,7 @@ func cmdOf(a Action) string {
 }
 
 func (s *session) get(ctx context.Context, req *request) error {
+	start := time.Now()
 	oid, size, _, refusal := s.objectRequest(req, ActionDownload)
 	if refusal == nil && req.end == pktDelim {
 		refusal = NewStatusError(400, "get-object takes no data")
@@ -491,27 +528,23 @@ func (s *session) get(ctx context.Context, req *request) error {
 			return err
 		}
 		code, result, werr := s.respondErr(refusal)
-		s.object("get-object", oid, 0, 0, code, result)
+		s.object("get-object", oid, 0, 0, code, result, start)
 		return werr
 	}
 	rc, err := s.cfg.Backend.Get(ctx, oid, size)
 	if err != nil {
 		code, result, werr := s.respondErr(err)
-		s.object("get-object", oid, size, 0, code, result)
+		s.object("get-object", oid, size, 0, code, result, start)
 		return werr
 	}
 	defer rc.Close()
 	n, err := s.stream(rc, oid, size)
 	if err != nil {
-		res := ResultHostError
-		if errors.Is(err, ErrMismatch) {
-			res = ResultMismatch
-		}
-		s.object("get-object", oid, size, n, 200, res)
+		s.object("get-object", oid, size, n, 200, streamResult(ctx, err), start)
 		_ = s.w.w.Flush() // what was sent stays sent; the stream is never terminated
 		return fmt.Errorf("lfs: get-object %s: %w", oid, err)
 	}
-	s.object("get-object", oid, size, n, 200, ResultOK)
+	s.object("get-object", oid, size, n, 200, ResultOK, start)
 	return nil
 }
 
@@ -543,7 +576,7 @@ func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
 			h.Write(cur[:n])
 			if prevN > 0 {
 				if werr := s.w.data(prev[:prevN]); werr != nil {
-					return total, werr
+					return total, &agentWriteError{werr}
 				}
 			}
 			cur, prev = prev, cur
@@ -561,16 +594,20 @@ func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
 	}
 	if prevN > 0 {
 		if err := s.w.data(prev[:prevN]); err != nil {
-			return total, err
+			return total, &agentWriteError{err}
 		}
 	}
 	if err := s.w.flush(); err != nil {
-		return total, err
+		return total, &agentWriteError{err}
 	}
-	return total, s.w.w.Flush()
+	if err := s.w.w.Flush(); err != nil {
+		return total, &agentWriteError{err}
+	}
+	return total, nil
 }
 
 func (s *session) put(ctx context.Context, req *request) error {
+	start := time.Now()
 	oid, size, st, refusal := s.objectRequest(req, ActionUpload)
 	if refusal == nil && req.end != pktDelim && size != 0 {
 		refusal = NewStatusError(400, "put-object needs object data")
@@ -580,7 +617,7 @@ func (s *session) put(ctx context.Context, req *request) error {
 			return err
 		}
 		code, result, werr := s.respondErr(refusal)
-		s.object("put-object", oid, 0, 0, code, result)
+		s.object("put-object", oid, 0, 0, code, result, start)
 		return werr
 	}
 	body := &bodyReader{p: s.r, done: req.end != pktDelim}
@@ -602,6 +639,8 @@ func (s *session) put(ctx context.Context, req *request) error {
 	// Resynchronise: discard the rest of the data (a body that is too long, or one the backend stopped reading).
 	if !body.done {
 		if body.err != nil {
+			// The agent's stream failed (or the session was ended) inside the data: no status can be sent.
+			s.object("put-object", oid, size, body.read, 0, ResultAborted, start)
 			return body.err
 		}
 		if err := s.r.drain(s.cfg.MaxObjectBytes + drainSlack); err != nil {
@@ -610,15 +649,16 @@ func (s *session) put(ctx context.Context, req *request) error {
 	}
 	if putErr != nil {
 		code, result, werr := s.respondErr(putErr)
-		s.object("put-object", oid, size, body.read, code, result)
+		s.object("put-object", oid, size, body.read, code, result, start)
 		return werr
 	}
 	st.uploaded = true
-	s.object("put-object", oid, size, body.read, 200, ResultOK)
+	s.object("put-object", oid, size, body.read, 200, ResultOK, start)
 	return s.ok()
 }
 
 func (s *session) verify(ctx context.Context, req *request) error {
+	start := time.Now()
 	oid, size, st, refusal := s.objectRequest(req, ActionUpload)
 	if refusal == nil && req.end == pktDelim {
 		refusal = NewStatusError(400, "verify-object takes no data")
@@ -631,14 +671,14 @@ func (s *session) verify(ctx context.Context, req *request) error {
 			return err
 		}
 		code, result, werr := s.respondErr(refusal)
-		s.object("verify-object", oid, 0, 0, code, result)
+		s.object("verify-object", oid, 0, 0, code, result, start)
 		return werr
 	}
 	if err := s.cfg.Backend.Verify(ctx, oid, size); err != nil {
 		code, result, werr := s.respondErr(err)
-		s.object("verify-object", oid, size, 0, code, result)
+		s.object("verify-object", oid, size, 0, code, result, start)
 		return werr
 	}
-	s.object("verify-object", oid, size, 0, 200, ResultOK)
+	s.object("verify-object", oid, size, 0, 200, ResultOK, start)
 	return s.ok()
 }

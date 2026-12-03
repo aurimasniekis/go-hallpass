@@ -1279,6 +1279,107 @@ func TestGitRemoteAPI(t *testing.T) {
 	}
 }
 
+// Git LFS settings through the REST API: a profile is off unless it opts in explicitly, and lfs.hosts of a git
+// remote is validated like the configuration (host names only).
+func TestGitLFSAPI(t *testing.T) {
+	h := newHarness(t)
+	c := h.bootstrapAdmin()
+	var srv struct {
+		ID      string
+		Version int64
+		Git     *struct{ LFS struct{ Hosts []string } }
+	}
+	c.ok("createServer", 201, "POST", "/api/v1/servers", map[string]any{"kind": "git", "alias": "github", "address": "10.1.2.40"}).json(t, &srv)
+	if srv.Git != nil {
+		t.Fatalf("server without settings must not report git: %+v", srv)
+	}
+	type roleOut struct {
+		ID      string
+		Version int64
+		Git     struct {
+			LFS *struct {
+				Enabled        bool
+				MaxObjectBytes int64 `json:"max_object_bytes"`
+				MaxBatches     int   `json:"max_batches"`
+			}
+		}
+	}
+	create := func(alias string, lfs any) roleOut {
+		g := map[string]any{"repos": []string{"acme/**"}}
+		if lfs != nil {
+			g["lfs"] = lfs
+		}
+		var r roleOut
+		c.ok("createRole", 201, "POST", "/api/v1/servers/"+srv.ID+"/roles", map[string]any{"alias": alias, "capabilities": []string{"git-read"}, "git": g}).json(t, &r)
+		return r
+	}
+	if r := create("no-lfs", nil); r.Git.LFS != nil {
+		t.Fatalf("omitted lfs block: %+v", r)
+	}
+	if r := create("empty-lfs", map[string]any{}); r.Git.LFS != nil && r.Git.LFS.Enabled {
+		t.Fatalf("omitted enabled must be false: %+v", r.Git.LFS)
+	}
+	if r := create("lfs-off", map[string]any{"enabled": false}); r.Git.LFS == nil || r.Git.LFS.Enabled {
+		t.Fatalf("explicit false: %+v", r.Git.LFS)
+	}
+	on := create("lfs-on", map[string]any{"enabled": true, "max_object_bytes": 1 << 20, "max_batches": 8})
+	if on.Git.LFS == nil || !on.Git.LFS.Enabled || on.Git.LFS.MaxObjectBytes != 1<<20 || on.Git.LFS.MaxBatches != 8 {
+		t.Fatalf("explicit true: %+v", on.Git.LFS)
+	}
+	// Read back, then update: an update that omits enabled turns it off, one that sets it keeps it.
+	var got roleOut
+	c.ok("getRole", 200, "GET", "/api/v1/roles/"+on.ID, nil).json(t, &got)
+	if got.Git.LFS == nil || !got.Git.LFS.Enabled {
+		t.Fatalf("read back: %+v", got.Git.LFS)
+	}
+	c.ok("updateRole", 200, "PATCH", "/api/v1/roles/"+on.ID, map[string]any{"git": map[string]any{"repos": []string{"acme/**"}, "lfs": map[string]any{"max_batches": 4}}},
+		"If-Match", fmt.Sprintf(`"%d"`, on.Version)).json(t, &got)
+	if got.Git.LFS == nil || got.Git.LFS.Enabled || got.Git.LFS.MaxBatches != 4 {
+		t.Fatalf("update without enabled must be off: %+v", got.Git.LFS)
+	}
+	bad := func(name string, lfs map[string]any) {
+		t.Helper()
+		if r := c.do("POST", "/api/v1/servers/"+srv.ID+"/roles", map[string]any{"alias": name, "capabilities": []string{"git-read"},
+			"git": map[string]any{"repos": []string{"x/y"}, "lfs": lfs}}); r.status != 422 {
+			t.Fatalf("%s: %d %s", name, r.status, r.body)
+		}
+	}
+	bad("small-object", map[string]any{"enabled": true, "max_object_bytes": 1})
+	bad("huge-object", map[string]any{"enabled": true, "max_object_bytes": int64(1) << 40})
+	bad("negative-batches", map[string]any{"enabled": true, "max_batches": -1})
+	bad("huge-batches", map[string]any{"enabled": true, "max_batches": 10001})
+
+	// lfs.hosts on a git remote.
+	patch := func(hosts []string) resp {
+		return c.do("PATCH", "/api/v1/servers/"+srv.ID, map[string]any{"git": map[string]any{"lfs": map[string]any{"hosts": hosts}}}, "If-Match", fmt.Sprintf(`"%d"`, srv.Version))
+	}
+	for _, hosts := range [][]string{{"10.0.0.1"}, {"https://lfs.example.com"}, {"lfs.example.com:443"}, {"*"}, {"*.com"}, {"lfs.example.com/x"}} {
+		if r := patch(hosts); r.status != 422 {
+			t.Fatalf("hosts %v: %d %s", hosts, r.status, r.body)
+		}
+	}
+	r := patch([]string{"LFS.example.com", "*.cdn.example.com", "lfs.example.com"})
+	if r.status != 200 {
+		t.Fatalf("valid hosts: %d %s", r.status, r.body)
+	}
+	srv.Git = nil
+	r.json(t, &srv)
+	if srv.Git == nil || len(srv.Git.LFS.Hosts) != 2 || srv.Git.LFS.Hosts[0] != "*.cdn.example.com" || srv.Git.LFS.Hosts[1] != "lfs.example.com" {
+		t.Fatalf("hosts not normalized: %s", r.body)
+	}
+	srv.Git = nil
+	c.ok("getServer", 200, "GET", "/api/v1/servers/"+srv.ID, nil).json(t, &srv)
+	if srv.Git == nil || len(srv.Git.LFS.Hosts) != 2 {
+		t.Fatalf("read back: %+v", srv.Git)
+	}
+	// Host settings are only for git remotes.
+	var ssh struct{ ID string }
+	c.ok("createServer", 201, "POST", "/api/v1/servers", map[string]any{"alias": "box", "address": "10.1.2.41"}).json(t, &ssh)
+	if r := c.do("PATCH", "/api/v1/servers/"+ssh.ID, map[string]any{"git": map[string]any{"lfs": map[string]any{"hosts": []string{"lfs.example.com"}}}}, "If-Match", `"1"`); r.status != 422 {
+		t.Fatalf("git settings on an ssh server: %d %s", r.status, r.body)
+	}
+}
+
 // Disabling, enabling and deleting roles and servers through the API. PATCH honors enabled; deleted servers are
 // listed only with include_deleted, under their former alias.
 func TestDisableAndDeleteAPI(t *testing.T) {

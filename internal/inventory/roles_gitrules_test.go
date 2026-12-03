@@ -6,6 +6,33 @@ import (
 	"testing"
 )
 
+// A profile never gains Git LFS without an explicit opt-in: absent block, absent enabled and false all read as off.
+func TestGitRulesLFSOptInJSON(t *testing.T) {
+	for name, in := range map[string]string{
+		"legacy row":        `{"repos":["acme/api"],"push":{"branches":["agent/**"]}}`,
+		"empty block":       `{"repos":["acme/api"],"lfs":{}}`,
+		"limits only":       `{"repos":["acme/api"],"lfs":{"max_object_bytes":1048576}}`,
+		"null block":        `{"repos":["acme/api"],"lfs":null}`,
+		"explicit disabled": `{"repos":["acme/api"],"lfs":{"enabled":false}}`,
+	} {
+		var g GitRules
+		if err := json.Unmarshal([]byte(in), &g); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if g.LFSEnabled() {
+			t.Errorf("%s must read as LFS off", name)
+		}
+	}
+	var on GitRules
+	if err := json.Unmarshal([]byte(`{"repos":["acme/api"],"lfs":{"enabled":true}}`), &on); err != nil || !on.LFSEnabled() {
+		t.Fatalf("explicit true: %v %+v", err, on)
+	}
+	var nilRules *GitRules
+	if nilRules.LFSEnabled() {
+		t.Fatal("nil rules must be off")
+	}
+}
+
 func TestGitRulesThinPushBasesJSON(t *testing.T) {
 	// A row stored before the field existed reads as false.
 	var legacy GitRules

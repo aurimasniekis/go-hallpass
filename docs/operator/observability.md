@@ -92,6 +92,15 @@ Declared for R-17 (ADR-0064). They are recorded only once the thin-push base fet
 | `hallpass_git_base_fetch_duration_seconds` | histogram | – | Time from the decision to fetch until the fetch ends. Buckets 50 ms–120 s. |
 | `hallpass_git_base_fetch_bytes` | histogram | – | Bytes received per fetch (whole upload-pack response). |
 
+### Git LFS
+
+R-18 (ADR-0065). Recorded for `git-lfs-transfer` channels; `verify-object` commands are not counted.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `hallpass_git_lfs_objects_total` | counter | `operation` = `download`, `upload`, `other`; `result` = `ok`, `refused`, `mismatch`, `host_error`, `limit`, `timeout`, `aborted`, `other` | LFS object transfers by result. |
+| `hallpass_git_lfs_bytes_total` | counter | `operation`, `result` as above | Object bytes moved on the agent's side. |
+
 ### Access lifecycle and enforcement
 
 | Metric | Type | Labels | Meaning |
