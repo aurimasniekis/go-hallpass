@@ -2636,8 +2636,9 @@ components:
         thin_push_bases:
           type: boolean
           description: >-
-            Opt this profile into thin-pack push bases (ADR-0064). Needs git-read and git-write. Absent means false.
-            Stored for now; nothing reads it yet.
+            Opt this profile into thin-pack push bases (ADR-0064): when a thin push cannot otherwise be proven, HallPass
+            fetches its missing commit bases from the git host. Needs git-read and git-write. Off unless the operator's
+            git.thin_push_bases.enabled switch is on. Absent means false.
         lfs: {$ref: "#/components/schemas/GitLFSRules"}
     GitLFSRules:
       type: object

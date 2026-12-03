@@ -116,7 +116,37 @@ batch commands of one channel, since each is an authenticated call to the host; 
 
 ## Thin-push base fetch (R-17)
 
-The `git.thin_push_bases` limits are validated at load, and the per-access-profile opt-in (`thin_push_bases`, default
-off; needs git-read and git-write) is stored and editable in the REST API and the web UI, but **nothing reads either
-yet**. No push fetches delta bases from the host, whatever `git.thin_push_bases.enabled` or a profile says. This
-section will say how the feature behaves once it is implemented.
+A thin push (git's default after a repack with bitmaps) can hide new commits behind deltas against commits that only the host
+has. With this feature HallPass fetches those commits from the host and proves the push, instead of refusing it with the
+`--no-thin` hint (ADR-0064, [security/thin-push-bases.md](../security/thin-push-bases.md)). It is **off by default**.
+
+To allow it for one access profile:
+
+1. Keep `git.thin_push_bases.enabled` at its default `true`. It is the operator switch: `false` turns the feature off for every
+   profile, whatever the profiles say.
+2. Set `thin_push_bases: true` on the git rules of the role (REST API, or the git profile fields of the web console). The role
+   must also have `git-read` and `git-write`; otherwise the role is rejected with a `git.thin_push_bases` problem.
+
+Rollback: set the profile's `thin_push_bases` back to `false`, or set `git.thin_push_bases.enabled` to `false`. A thin push is
+then refused as in earlier versions, with the hint.
+
+What a push of an opted-in profile does:
+
+- It waits while HallPass asks the host for the missing commits, through a second session on the connection HallPass already
+  has to the host (same credential and repository path). The host therefore logs one extra `git-upload-pack` under that
+  credential. The request uses protocol v2 with `filter tree:0` and `deepen 1`, and asks for at most `max_bases` commits.
+- The whole attempt, including revalidation and any wait for a slot, has `timeout` (20 s by default). After it the push is
+  refused, and the pack checksum is withheld for no longer than that.
+- Fetches are limited per agent (`max_concurrent_per_agent`) and gateway-wide (`max_concurrent`). A push that gets no slot
+  within `timeout` is refused with result `busy`.
+- Its outcome is recorded as `base_fetch` on the push event, with a result class (see
+  [observability.md](observability.md#git-thin-push-base-fetches)). Bytes read from the host are added as `bytes_fetched` on
+  `git.transferred`.
+- Any failure leaves the push refused, with the hint.
+
+Environment overrides: `HALLPASS_GIT_THIN_PUSH_BASES_ENABLED`, `HALLPASS_GIT_THIN_PUSH_BASES_MAX_BASES`,
+`HALLPASS_GIT_THIN_PUSH_BASES_MAX_FETCH_BYTES`, `HALLPASS_GIT_THIN_PUSH_BASES_TIMEOUT`,
+`HALLPASS_GIT_THIN_PUSH_BASES_MAX_CONCURRENT` and `HALLPASS_GIT_THIN_PUSH_BASES_MAX_CONCURRENT_PER_AGENT`.
+
+Fixed limits, not configurable: a candidate delta's source and result must each be at most 1 MiB; retained candidate deltas
+are capped at 16 MiB and 4096 entries, inside the 64 MiB commit-data budget.

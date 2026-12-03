@@ -121,7 +121,7 @@ By default git sends a *thin* pack, which may hold objects as deltas against obj
 repack with reachability bitmaps (`git gc` or `git maintenance` in a repository that writes bitmaps), git can reuse
 a stored delta of a new commit against a commit on the host. HallPass cannot read such a commit, so it cannot prove
 the update and refuses it. The message then ends with `push again with git push --no-thin`: `--no-thin` makes git
-send every new commit whole, and the push goes through. The check is not relaxed for thin packs.
+send every new commit whole, and the push goes through. The check is not relaxed for thin packs. A profile can also be allowed to fetch the missing commits from the host while the push waits, and prove the push as usual; then the plain push goes through without `--no-thin`. This needs `thin_push_bases` on the profile, with git-read and git-write. The fetch is one extra read from the host under the profile's credential, bounded in time and size. If it fails for any reason, the push is refused with the same hint.
 
 Branch protection on the host itself remains a good second layer.
 
@@ -182,6 +182,7 @@ Git operations are recorded as metadata, not as byte streams:
 - the repository, the operation and the bytes transferred;
 - for every push, each ref update with the old and new commit IDs and whether it was a fast-forward;
 - every refused push, with the reason;
+- for a thin push that needed the fetch of missing commits, its result, the commit IDs requested and the bytes read from the host (IDs and counts only, never content).
 - for Git LFS, one `git.lfs.batch` per batch (operation, object count, declared size, status) and one
   `git.lfs.object` per object (OID, size, bytes moved, duration, result: `ok`, `refused`, `mismatch`, `host_error`,
   `limit`, `timeout` or `aborted`, and the storage host name). No object content, URL or token is stored.

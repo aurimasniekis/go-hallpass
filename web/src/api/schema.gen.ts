@@ -2623,7 +2623,7 @@ export interface components {
                 /** @description Allow moving a branch to a commit that does not descend from its current tip. When false (the default), every branch update must be provable as a fast-forward from the pushed commits. */
                 allow_force_push?: boolean;
             };
-            /** @description Opt this profile into thin-pack push bases (ADR-0064). Needs git-read and git-write. Absent means false. Stored for now; nothing reads it yet. */
+            /** @description Opt this profile into thin-pack push bases (ADR-0064): when a thin push cannot otherwise be proven, HallPass fetches its missing commit bases from the git host. Needs git-read and git-write. Off unless the operator's git.thin_push_bases.enabled switch is on. Absent means false. */
             thin_push_bases?: boolean;
             lfs?: components["schemas"]["GitLFSRules"];
         };

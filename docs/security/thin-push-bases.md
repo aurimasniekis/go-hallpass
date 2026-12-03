@@ -1,10 +1,7 @@
 # Thin pushes: proving fast-forwards with delta bases fetched from the host (R-17)
 
-> **Status: accepted (operator decision, 2026-11-20); T1 and T3 implemented, T5 and T6 pending.** Security-relevant: T0 (the spike) runs before implementation (§6.4).
-> T1 (the `gitproto` proof core, §6.4) is implemented, tested and merged. T3 (the gateway integration, §6.4) is
-> implemented and tested in process (end-to-end against real git-receive-pack and git-upload-pack), pending its
-> independent security review; T5 and T6 are open. Implementation notes and recorded deviations: ADR-0064
-> "Implementation (T3)".
+> **Status: accepted (operator decision, 2026-11-20); implemented (T-pre to T6, 2026-12-03), opt-in and off by default.** Security-relevant: T0 (the spike) ran before implementation (§6.4).
+> Implemented and tested: the `gitproto` proof core (T1), the fetch client (T2), the gateway integration (T3), the configuration section and metrics (T4), the negative end-to-end cases (T5, PR #33), and these docs (T6). The gateway integration (T3, PR #30) includes the OpenSSH interop case. T1 and T3 were independently security-reviewed and re-reviewed before merge ([PR #27](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6172600380), [PR #30](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6174647590)); see R-17 in DECISIONS.md. Recorded deviations and implementation notes: ADR-0064 "Implementation (T3)". External verification against a hosted git service is not recorded in `docs/evidence/` yet (§6.2).
 > Decision record: [DECISIONS.md ADR-0064](../DECISIONS.md#adr-0064--git-fetch-missing-delta-bases-to-prove-thin-pushes-security-relevant-change)
 > (review item R-17). Background: ADR-0047 (force-push rule) and ADR-0063 (root cause and the `--no-thin` hint).
 
@@ -179,10 +176,10 @@ dial was used). Object IDs only, never object content.
 
 ### 6.2 Test plan
 
-The test that fails today: **`TestGatewayGitPushThinPackAfterBitmapRepack`** (`internal/app/git_push_e2e_test.go`)
+The test that failed before T3: **`TestGatewayGitPushThinPackAfterBitmapRepack`** (`internal/app/git_push_e2e_test.go`)
 changes so that the default thin push after `git repack -a -d -f -b` succeeds, `main` on the host equals the merge
 commit, and the `git.push` event has `base_fetch.result = proven`. The `--no-thin` push stays as a second case on
-another branch. Today it fails because the thin push is refused.
+another branch. Before T3 it failed because the thin push was refused.
 
 End-to-end (`internal/app`, real `git` and `git-receive-pack`/`git-upload-pack` behind `host.Exec`):
 
