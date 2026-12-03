@@ -12,9 +12,24 @@ agent JSON schemas, the recording format and the database schema).
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
 > [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
 
+### Added
+
+- Thin-push base fetch, **groundwork only. Stored and validated, nothing reads it yet, and no push fetches bases.**
+  It prepares the design in ADR-0064 (accepted 2026-11-20, not implemented):
+  - The `git.thin_push_bases` config section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`,
+    `max_concurrent`, `max_concurrent_per_agent`), validated at load (#16–#18).
+  - The per-profile `thin_push_bases` field in the REST API and the web UI (off by default; it needs git-read and
+    git-write).
+  - The metrics `git_base_fetch_total`, `git_base_fetch_duration_seconds` and `git_base_fetch_bytes` (registered, not
+    emitted yet).
+
 ### Changed
 
-- Git LFS: `git-lfs-transfer` and `git-lfs-authenticate` now get a clear `Git LFS is not supported through this gateway yet` refusal (exit 81, usage) with no access request and no contact with the git host, instead of the server-alias error with a misleading `use: exec git-lfs-transfer -- …` hint. git-lfs 3 shows the message instead of failing obscurely. Work that does not touch LFS content can use `GIT_LFS_SKIP_SMUDGE=1` and `lfs.locksverify=false`. Real support is designed in ADR-0065.
+- Git LFS: `git-lfs-transfer` and `git-lfs-authenticate` now get a clear `Git LFS is not supported through this gateway
+  yet` refusal (exit 81, usage) with no access request and no contact with the git host, instead of the server-alias
+  error with a misleading `use: exec git-lfs-transfer -- …` hint. git-lfs 3 shows the message instead of failing
+  obscurely. Work that does not touch LFS content can use `GIT_LFS_SKIP_SMUDGE=1` and `lfs.locksverify=false`. Real
+  support is designed in ADR-0065 (accepted, not yet implemented).
 
 ### Fixed
 
@@ -26,11 +41,15 @@ agent JSON schemas, the recording format and the database schema).
   case git sends new commits as deltas against commits already on the host (a thin pack), and HallPass cannot read
   them. Such updates are still refused, but the message now tells the agent to push again with
   `git push --no-thin`, which is proven and goes through. On 0.7.4, `git push --no-thin` works the same way. The
-  agent guide, the operator git docs and ADR-0063 describe the case; reading the missing commits from the host is
-  proposed as review item R-17.
+  agent guide, the operator git docs and ADR-0063 describe the case; reading the missing commits from the host
+  is designed in ADR-0064 (accepted, not implemented); see Added.
 
 ### Security
 
+- Dependabot alert #11 (critical, npm `cross-spawn` before 7.1.0: command injection when spawning batch files on
+  Windows): the web UI's lockfile now resolves `cross-spawn` 7.1.2 through a pnpm override. It is a development-time
+  dependency (of eslint) only. It is not in the HallPass binary or the embedded web UI, and the documentation site does
+  not use it.
 - Go 1.27.4 (GO-2026-6859, net/http): an HTTP/1 server could crash from a race in `MaxBytesReader` header handling.
   HallPass now builds and tests with Go 1.27.4 (`go.mod`, `tools/go.mod`, the container build image and the helper
   images in the smoke and recovery scripts). govulncheck reported the vulnerability on Go 1.27.3.

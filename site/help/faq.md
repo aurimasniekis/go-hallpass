@@ -2,7 +2,7 @@
 
 ### Is HallPass ready for production?
 
-Version 0.1.0 is the first release. It has not had a 24-hour soak test, benchmarks on reference hardware or an
+HallPass is young. It has not had a 24-hour soak test, benchmarks on reference hardware or an
 external review of its recording format and keyring. Decide against the [known limitations](/security/#release-status)
 and the [security model](/security/), and run it like a bastion host.
 
