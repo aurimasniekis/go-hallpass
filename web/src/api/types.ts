@@ -55,6 +55,7 @@ export type Server = S['Server'];
 export type ServerInput = S['ServerInput'];
 export type Role = S['Role'];
 export type GitRules = S['GitRules'];
+export type GitLFSRules = S['GitLFSRules'];
 export type APIRule = S['APIRule'];
 export type APICredential = S['APICredential'];
 export type APICredentialInput = S['APICredentialInput'];

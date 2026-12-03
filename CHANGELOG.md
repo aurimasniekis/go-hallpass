@@ -9,7 +9,7 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Added
 
-- Git LFS through git remotes, **the opt-in is available through the REST API and inventory; the web UI, Terraform and operator docs follow**
+- Git LFS through git remotes, **the opt-in is available in the web console and through the REST API; the Terraform provider follows**
   (ADR-0065, R-18; tested with git-lfs 3 against a local LFS server, not yet against a hosted service):
   - The gateway serves `git-lfs-transfer <remote>/<owner>/<repo>.git download|upload` and acts as the LFS client
     towards the host: it runs `git-lfs-authenticate` there over the profile's SSH connection and calls the host's
@@ -21,6 +21,8 @@ agent JSON schemas, the recording format and the database schema).
   - The `git.lfs` config section: `enabled` (default true), `max_object_bytes` (2 GiB), `max_batch_objects`
     (100), `max_batches_per_channel` (64; a profile may lower it with `git.lfs.max_batches`), `max_bytes_per_channel` (10 GiB), `request_timeout` and `idle_timeout` (1m), `allow_cidrs` and
     `allow_special_cidrs`.
+  - `git.lfs.batch` is also published to Pulse as `evt.hallpass.session.git.lfs.batch` (counts, sizes and status only; no URLs,
+    headers or tokens). `git.lfs.object` stays in the timeline, like `file.operation`.
   - Timeline events `git.lfs.batch` and `git.lfs.object` (OIDs, sizes, results, storage host names) and the metrics
     `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total`.
 

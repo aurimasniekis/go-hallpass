@@ -39,8 +39,8 @@ Git and file transfers use the standard tools, waiting for approval like connect
   git clone <remote>+<profile>@<gateway>:<path>      "+<profile>" picks the access profile
   scp <file> <server>@<gateway>:<path>              roles with the file-transfer capability
   sftp <server>+<role>@<gateway>                    "+<role>" picks the role
-Git LFS is not supported yet (refused, exit 81). Without LFS content use GIT_LFS_SKIP_SMUDGE=1 and
-git config lfs.locksverify false.
+Git LFS needs git-lfs 3.0 or newer and a profile that allows it (exit 82 otherwise; exit 81 when the
+gateway has LFS off: then use GIT_LFS_SKIP_SMUDGE=1 and git config lfs.locksverify false).
 
 APIs (marked (api) in list) are called with their usual tools through the API proxy; see help api.
 `,

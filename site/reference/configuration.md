@@ -136,6 +136,22 @@ egress:
 | `access.enforcement_tick` | `1s` | How often the enforcer checks for ended access (the termination bound is 5 s). |
 | `access.min_remaining_to_connect` | `2s` | Grants closer to expiry than this don't start new channels. |
 
+## Git LFS (`git.lfs`)
+
+Git LFS through git remotes (ADR-0065). An access profile must also opt in (`git.lfs.enabled` on the profile); see
+[Git remotes](/operators/git#git-lfs).
+
+| Key | Default | Description |
+|---|---|---|
+| `git.lfs.enabled` | `true` | Global switch for Git LFS through git remotes (R-18, ADR-0065). `true`: access profiles that opt in (`git.lfs.enabled` on the profile, default off) may use `git-lfs-transfer`. `false`: off for every profile; agents get "Git LFS is not supported through this gateway yet". See [Git remotes](/operators/git#git-lfs). |
+| `git.lfs.max_object_bytes` | `2 GiB` | Largest LFS object (1 MiB–64 GiB). A profile may only lower it. |
+| `git.lfs.max_batch_objects` | `100` | Objects per batch command (1–1000). |
+| `git.lfs.max_batches_per_channel` | `64` | Batch commands per `git-lfs-transfer` channel (1–10000); each is an authenticated call to the host. Further batches are answered with status 429. A profile may only lower it. |
+| `git.lfs.max_bytes_per_channel` | `10 GiB` | Bytes one `git-lfs-transfer` channel may move in both directions, including discarded data of refused uploads (0 = unlimited, otherwise 1 MiB–1 TiB). A transfer that would exceed it is refused per object; a channel that overruns it by more than one object and 2 MiB is ended (exit 89). |
+| `git.lfs.request_timeout` | `1m` | `git-lfs-authenticate` on the host and each batch and verify call (1s–10m). |
+| `git.lfs.idle_timeout` | `1m` | Ends a channel while the gateway waits for the agent and nothing moves, and a storage transfer that makes no progress (5s–1h). |
+| `git.lfs.allow_cidrs` / `git.lfs.allow_special_cidrs` | `0.0.0.0/0, ::/0` / `[]` | Ranges LFS and storage hosts may resolve into. These are separate from `egress.*`: the LFS guard is public-only, so private, loopback, link-local and metadata ranges stay denied unless re-allowed in `allow_special_cidrs`. |
+
 ## Operator sessions (`auth`)
 
 | Key | Default | Description |

@@ -317,6 +317,7 @@ type channelDTO struct {
 	ExitSignal   string     `json:"exit_signal,omitempty"`
 	GitService   string     `json:"git_service,omitempty"`
 	GitRepo      string     `json:"git_repo,omitempty"`
+	GitLFSOp     string     `json:"git_lfs_operation,omitempty"`
 	Subsystem    string     `json:"subsystem,omitempty"`
 	APIHost      string     `json:"api_host,omitempty"`
 }
@@ -326,7 +327,7 @@ func channel(ch db.SshChannel) channelDTO {
 		RoleID: ch.RoleID, Kind: ch.Kind, PTY: ch.Pty == 1, State: ch.State, OpenedAt: micros(ch.OpenedAt), ClosedAt: nullTime(ch.ClosedAt),
 		CloseReason: ch.CloseReason.String, CloseDetail: ch.CloseDetail.String, GatewayCode: nullInt(ch.GatewayExitCode),
 		ExitStatus: nullInt(ch.ExitStatus), ExitSignal: ch.ExitSignal.String, GitService: ch.GitService.String, GitRepo: ch.GitRepo.String,
-		Subsystem: ch.Subsystem.String, APIHost: ch.ApiHost.String}
+		GitLFSOp: ch.GitLfsOperation.String, Subsystem: ch.Subsystem.String, APIHost: ch.ApiHost.String}
 }
 
 type timelineDTO struct {

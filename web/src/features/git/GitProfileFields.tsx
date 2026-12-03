@@ -1,4 +1,4 @@
-import { Checkbox, Form, Input, Switch } from 'antd';
+import { Checkbox, Form, Input, InputNumber, Switch } from 'antd';
 
 import { DurationInput } from '../../ds/DurationInput';
 import { TagsInput } from '../../ds/TagsInput';
@@ -19,6 +19,7 @@ const PATTERN_HELP = (
 /** Create/edit fields of a git access profile. */
 export function GitProfileFields() {
   const write = Form.useWatch<boolean | undefined>('write');
+  const lfs = Form.useWatch<boolean | undefined>('lfs_enabled');
   return (
     <>
       <Form.Item
@@ -105,6 +106,36 @@ export function GitProfileFields() {
             extra="Opt in to thin-pack push bases (ADR-0064). Off by default. Not active yet."
           >
             <Switch aria-label="Allow thin push bases" />
+          </Form.Item>
+        </>
+      ) : null}
+      <Form.Item
+        label="Git LFS"
+        name="lfs_enabled"
+        valuePropName="checked"
+        extra={
+          write
+            ? 'Off by default. On: clone and fetch may download LFS objects and pushes may upload them. The gateway can still turn LFS off for every profile.'
+            : 'Off by default. On: clone and fetch may download LFS objects. The gateway can still turn LFS off for every profile.'
+        }
+      >
+        <Switch aria-label="Allow Git LFS" />
+      </Form.Item>
+      {lfs ? (
+        <>
+          <Form.Item
+            label="Largest LFS object (MiB)"
+            name="lfs_max_object_mib"
+            extra="1 to 65536. Empty uses the gateway's limit; a profile can only lower it."
+          >
+            <InputNumber aria-label="Largest LFS object in MiB" min={1} max={65536} style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item
+            label="LFS batches per channel"
+            name="lfs_max_batches"
+            extra="1 to 10000. Empty uses the gateway's limit; a profile can only lower it."
+          >
+            <InputNumber aria-label="LFS batches per channel" min={1} max={10000} style={{ width: 160 }} />
           </Form.Item>
         </>
       ) : null}

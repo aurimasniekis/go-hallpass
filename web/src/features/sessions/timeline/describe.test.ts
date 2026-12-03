@@ -20,8 +20,66 @@ const channels = new Map<string, ChannelInfo>([
   ['chn_pty', { kind: 'shell', pty: true, connection_id: 'con_2' }],
   ['chn_sftp', { kind: 'exec', pty: false, connection_id: 'con_3', subsystem: 'sftp' }],
   ['chn_git', { kind: 'exec', pty: false, connection_id: 'con_3', git_service: 'git-receive-pack' }],
+  [
+    'chn_lfs',
+    {
+      kind: 'exec',
+      pty: false,
+      connection_id: 'con_5',
+      git_service: 'git-lfs-transfer',
+      git_lfs_operation: 'upload',
+    },
+  ],
   ['chn_api', { kind: 'exec', pty: false, connection_id: 'con_4', api_host: 'api.github.com' }],
 ]);
+
+describe('describeTimeline Git LFS', () => {
+  it('describes LFS channels, batches and objects', () => {
+    const out = describeTimeline(
+      [
+        ev('channel.opened', { kind: 'exec', credential_kind: 'key' }, { channel_id: 'chn_lfs' }),
+        ev('git.lfs.batch', {
+          repo: 'acme/api',
+          operation: 'upload',
+          objects: 2,
+          total_size: 3072,
+          status: 200,
+        }),
+        ev('git.lfs.batch', {
+          repo: 'acme/api',
+          operation: 'upload',
+          objects: 1,
+          total_size: 10,
+          status: 429,
+        }),
+        ev('git.lfs.object', {
+          operation: 'upload',
+          command: 'put-object',
+          oid: 'a'.repeat(64),
+          bytes: 2048,
+          result: 'ok',
+        }),
+        ev('git.lfs.object', {
+          operation: 'download',
+          command: 'get-object',
+          oid: 'b'.repeat(64),
+          bytes: 0,
+          result: 'refused',
+        }),
+      ],
+      { channels },
+    );
+    expect(out.map((e) => e.text)).toEqual([
+      'Git LFS upload started with the login key',
+      'Git LFS upload batch for acme/api: 2 objects, 3.0 KiB',
+      'Git LFS upload batch for acme/api: 1 object, 10 B (refused, status 429)',
+      'Git LFS object aaaaaaaaaaaa uploaded (2.0 KiB)',
+      'Git LFS object bbbbbbbbbbbb not downloaded (refused)',
+    ]);
+    expect(out.map((e) => e.tone)).toEqual(['success', 'info', 'error', 'success', 'error']);
+    expect(out[1]?.category).toBe('git');
+  });
+});
 
 describe('describeTimeline', () => {
   it('writes one human sentence per event with names resolved from page data', () => {

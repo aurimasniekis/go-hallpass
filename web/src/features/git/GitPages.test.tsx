@@ -7,6 +7,7 @@ import { renderWithProviders } from '../../test/utils';
 import { mockApi } from '../policy/mockApi';
 import { renderInventory } from '../servers/testApp';
 import { GitProfiles } from './GitProfiles';
+import { GitRemoteSettings } from './GitRemoteSettings';
 
 const base = {
   enabled: true,
@@ -145,6 +146,95 @@ describe('Git pages', () => {
       'team-{a,b}/infra',
     ]);
     expect((patch?.body as { capabilities: string[] }).capabilities).toEqual(['git-read', 'git-write']);
+  });
+
+  it('keeps git.lfs and unknown git fields when a profile is edited', async () => {
+    const user = userEvent.setup();
+    const lfsProfile = {
+      ...profile,
+      git: {
+        ...profile.git,
+        lfs: { enabled: true, max_object_bytes: 512 * 1048576, max_batches: 8 },
+        future_field: { keep: 'me' },
+      },
+    };
+    const { calls } = mockApi({
+      'GET /api/v1/me': makeMe({ permissions: ['inventory.read', 'inventory.write'] }),
+      'GET /api/v1/servers/srv_git/roles': { items: [lfsProfile] },
+      'PATCH /api/v1/roles/rol_1': (c) =>
+        jsonResponse(200, { ...lfsProfile, ...(c.body as object), version: 5 }),
+    });
+    renderWithProviders(<GitProfiles serverId="srv_git" canWrite keyHint="Add it as a deploy key." />);
+    expect(await screen.findByText('Download and upload')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit acme-push' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('switch', { name: 'Allow Git LFS' })).toBeChecked();
+    await user.click(within(dialog).getByRole('button', { name: 'Save profile' }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'PATCH')).toBe(true);
+    });
+    const git = (calls.find((c) => c.method === 'PATCH')?.body as { git: Record<string, unknown> }).git;
+    expect(git.lfs).toEqual({ enabled: true, max_object_bytes: 512 * 1048576, max_batches: 8 });
+    expect(git.future_field).toEqual({ keep: 'me' });
+    expect(git.repos).toEqual(['acme/{api,web}']);
+  });
+
+  it('opts a profile into Git LFS and lowers the object limit', async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi({
+      'GET /api/v1/me': makeMe({ permissions: ['inventory.read', 'inventory.write'] }),
+      'GET /api/v1/servers/srv_git/roles': { items: [profile] },
+      'PATCH /api/v1/roles/rol_1': (c) =>
+        jsonResponse(200, { ...profile, ...(c.body as object), version: 5 }),
+    });
+    renderWithProviders(<GitProfiles serverId="srv_git" canWrite keyHint="Add it as a deploy key." />);
+    await user.click(await screen.findByRole('button', { name: 'Edit acme-push' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('switch', { name: 'Allow Git LFS' })).not.toBeChecked();
+    await user.click(within(dialog).getByRole('switch', { name: 'Allow Git LFS' }));
+    await user.type(within(dialog).getByRole('spinbutton', { name: 'Largest LFS object in MiB' }), '256');
+    await user.click(within(dialog).getByRole('button', { name: 'Save profile' }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'PATCH')).toBe(true);
+    });
+    const git = (calls.find((c) => c.method === 'PATCH')?.body as { git: { lfs: unknown } }).git;
+    expect(git.lfs).toEqual({ enabled: true, max_object_bytes: 256 * 1048576 });
+  });
+
+  it('edits the Git LFS hosts of a remote', async () => {
+    const user = userEvent.setup();
+    const remote = {
+      ...base,
+      id: 'srv_git',
+      kind: 'git',
+      alias: 'github',
+      display_name: 'github',
+      address: 'github.com',
+      git: { lfs: { hosts: ['lfs.example.com'] } },
+    };
+    const { calls } = mockApi({
+      'GET /api/v1/me': makeMe({ permissions: ['inventory.read', 'inventory.write'] }),
+      'PATCH /api/v1/servers/srv_git': (c) =>
+        jsonResponse(200, { ...remote, ...(c.body as object), version: 2 }),
+    });
+    renderWithProviders(<GitRemoteSettings server={remote as never} canWrite />);
+    expect(screen.getByText('lfs.example.com')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit Git LFS hosts' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(
+      within(dialog).getByRole('combobox', { name: 'Allowed LFS host names' }),
+      '*.example.net{Enter}',
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Save hosts' }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'PATCH')).toBe(true);
+    });
+    const patch = calls.find((c) => c.method === 'PATCH');
+    expect(patch?.headers.get('If-Match')).toBe('"1"');
+    expect(patch?.body).toEqual({
+      version: 1,
+      git: { lfs: { hosts: ['lfs.example.com', '*.example.net'] } },
+    });
   });
 
   it('disables and deletes an access profile after confirmation', async () => {
