@@ -1,6 +1,6 @@
 # Git LFS through the git gateway (R-18)
 
-> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1; T2 (the agent-facing protocol server, `internal/gitproto/lfs`) is implemented and tested, not wired in (T4). Security-relevant: HallPass would move repository content
+> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1; T2 (the agent-facing protocol server, `internal/gitproto/lfs`) and T3 (the upstream LFS client, `internal/gitproto/lfs/upstream`) are implemented and tested against local reference servers, not wired in (T4). Security-relevant: HallPass would move repository content
 > outside git packs and make HTTPS requests to URLs the git host chooses.
 > Decision record: [DECISIONS.md ADR-0065](../DECISIONS.md#adr-0065--git-lfs-through-the-git-gateway-security-relevant-change)
 > (review item R-18). Background: ADR-0047 (git remotes), ADR-0060 (API targets), ADR-0062 (profile in the SSH user).
@@ -277,7 +277,7 @@ advertised in the first version.
 | T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Recorded in git-lfs.md 'T0 findings'; the raw output stays outside the repository (it contains repository identifiers). | — | **done** for GitHub (2026-12-01, T0 findings); other hosts when they are added |
 | T1 (**done**, #23, released in 0.8.1) | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
 | T2 (**implemented and tested**, unreleased, not wired) | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. See "T2 notes" below. | — | minor release |
-| T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
+| T3 (**implemented and tested**, unreleased, not wired) | `internal/gitproto/lfs/upstream`. LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). See "T3 notes" below. | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |
 | T5 | End-to-end tests: real git-lfs through the in-process gateway against a local LFS server (upload, download, read-only refusal, other repository, size limit, mismatch, revocation mid-transfer, SSRF hrefs). External verification against a hosted service (a fresh disposable repository with write and read-only deploy keys (as in T0)), including that the read-only key downloads objects the write key uploaded. | T4 | minor release |
 | T6 | Docs and records: THREAT_MODEL entry, security-guarantees, TEST_STRATEGY rows, operator and agent docs, CHANGELOG, `ParseCommand` package comment; ADR-0065 status to implemented once T5 passes. | T5 | minor release |
@@ -372,3 +372,48 @@ size and SHA-256 match; `get-object` withholds the last packet until they match 
 ends without the final flush-pkt (the status line cannot be taken back); framing violations (bad or oversize pkt-line, too many arguments, control characters)
 end the session; the object count, object size, argument and distinct-OID counts are bounded; only `StatusError` text from the backend reaches the agent.
 The per-channel byte limit, idle timeouts, recording and metrics belong to T4 (the server offers `OnBatch`/`OnObject` callbacks for the recorder).
+
+## T3 notes (`internal/gitproto/lfs/upstream`)
+
+`upstream.Client` implements T2's `lfs.Backend` for one channel (one repository, one operation). The SSH side is the `Runner`
+interface (run a command line on the host, bounded stdout/stderr, exit status), so T4 can plug in a session on the profile's existing
+connection; the HTTPS side has its own transport (no environment proxy, certificates verified, dials through an `egress.Guard`).
+Configuration keys (`git.lfs.*`, `lfs.hosts` on the remote) are T4: the client takes the guard, the host list and the timeouts as options.
+
+Tested against a local reference server (TLS, HTTP/1.1 and HTTP/2; batch API and verify on one host name, an object store on another
+with signed download URLs and an S3-like upload that checks the OID, as observed in T0) and through T2's server: download and upload
+sessions, token renewal at the 30 s margin and once after a 401/403, re-batch of one OID near expiry and once after a storage 403,
+redirects (host change drops the host-issued headers, same host keeps them, too many, to http, to an IP literal, to another port, outside
+`lfs.hosts`, to private and metadata addresses), the egress guard on the batch href, DNS rebinding (public at check time, metadata address
+at dial time), size and SHA-256 mismatches in both directions, bounded authenticate and batch output, idle storage transfers, and that no
+URL, token or signature appears in an error. Fuzz targets: the batch response parser and the authenticate answer.
+
+How the design was read where it leaves room (no requirement relaxed):
+
+- **Errors.** The agent only sees fixed texts (and, for a policy refusal, the validated host name so the operator can update
+  `lfs.hosts` or the egress ranges). The host's messages (authenticate stderr, per-object `error.message`, HTTP bodies) are never passed
+  on. Causes kept for the caller's logs have URLs removed. Result classes follow T2's mapping: policy and host refusals are 4xx (`refused`),
+  host failures 502 (`host_error`), size or SHA-256 mismatches `mismatch`, an idle transfer 504.
+- **Token renewal.** On first use within 30 s of `expires_at`/`expires_in` (the earlier of the two; lifetimes are capped at a year),
+  and once after a 401/403 from the batch call. A token without a stated expiry is used until the host refuses it. The verify action
+  carries its own header (on GitHub the `git-lfs-authenticate` token), so a 401/403 from verify renews the token **and** repeats the
+  batch for that OID to get a fresh verify action, then retries once.
+- **Storage 403 on upload.** The upload is retried after a repeated batch only when the storage refused it before HallPass read any
+  byte of the agent's data (the request sends `Expect: 100-continue`): a streamed object cannot be sent twice. A 403 after data was
+  sent fails the `put-object`; git-lfs retries it as a new command, which then re-batches if the action is close to expiry.
+- **Redirects.** At most 3, each checked like the original URL; on a change of host the host-issued headers, `Authorization` and
+  `Cookie` are removed, and `Referer` (the previous, possibly signed URL) is never sent. Uploads stream their body, so a 307/308 on an
+  upload is not followed (Go cannot replay the body) and fails the command.
+- **`lfs.hosts` patterns.** Exact names or `*.domain`, where `*.` matches one or more labels in front of the domain but not the domain
+  itself, and the domain needs at least two labels (`*.com` is refused). Host names whose last label is numeric are refused as IP spellings.
+- **Host-issued headers.** Validated (count, size, syntax); framing, hop-by-hop and proxy headers (`Host`, `Content-Length`,
+  `Transfer-Encoding`, `Connection`, `Expect`, `Referer`, …) are dropped. HallPass adds only its own `Accept`/`Content-Type`,
+  `User-Agent` and, on uploads, `Expect`.
+- **Integrity.** Downloads are checked again in the client (length, Content-Length, no content encoding, SHA-256 at EOF). Uploads count
+  and hash what is sent; T2's reader withholds the last byte on a mismatch so the storage request never completes. `Verify` is only
+  called after a matching `Put` of the same client; an upload batch that answers "already there" on re-batch counts as uploaded.
+- **Timeouts.** `RequestTimeout` (60 s) bounds `git-lfs-authenticate`, batch and verify calls and response headers; `IdleTimeout`
+  (60 s) ends a transfer only while the storage side makes no progress. Time spent waiting for the agent is T4's idle timeout.
+
+Not covered yet: a real host (T5 runs against a hosted service), hosts other than the GitHub shapes seen in T0, and the wiring, limits per
+channel and recording (T4).
