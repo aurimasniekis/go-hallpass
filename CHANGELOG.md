@@ -7,6 +7,11 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
 ### Changed
 
 - Git LFS: `git-lfs-transfer` and `git-lfs-authenticate` now get a clear `Git LFS is not supported through this gateway yet` refusal (exit 81, usage) with no access request and no contact with the git host, instead of the server-alias error with a misleading `use: exec git-lfs-transfer -- …` hint. git-lfs 3 shows the message instead of failing obscurely. Work that does not touch LFS content can use `GIT_LFS_SKIP_SMUDGE=1` and `lfs.locksverify=false`. Real support is designed in ADR-0065.
@@ -355,7 +360,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.1...v0.7.2
