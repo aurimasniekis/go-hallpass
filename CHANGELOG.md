@@ -18,6 +18,9 @@ agent JSON schemas, the recording format and the database schema).
 
 - Dependency `golang.org/x/net` is bumped from v0.61.0 to v0.62.0, fixing CVE-2026-78661 (HIGH): a denial of service
   through crafted HTML in `golang.org/x/net/html`.
+- Dependency `github.com/klauspost/compress` is bumped from v1.20.1 to v1.20.2, fixing GO-2026-6865 /
+  GHSA-fpmh-frq8-7rj8 (a zstd panic on two-block frames). It is linked in through the NATS client; HallPass does not call
+  the affected code.
 
 ## [0.8.0] - 2026-12-03
 
