@@ -95,6 +95,7 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 
 ## Thin-push base fetch (R-17)
 
-The `git.thin_push_bases` limits are validated at load, but **nothing reads them yet**. The per-access-profile opt-in
-(`thin_push_bases`, default off) is not available either. Until both ship, no push fetches delta bases from the host,
-whatever `git.thin_push_bases.enabled` says. This section will say how to opt a profile in once that is available.
+The `git.thin_push_bases` limits are validated at load, and the per-access-profile opt-in (`thin_push_bases`, default
+off; needs git-read and git-write) is stored and editable in the REST API and the web UI, but **nothing reads either
+yet**. No push fetches delta bases from the host, whatever `git.thin_push_bases.enabled` or a profile says. This
+section will say how the feature behaves once it is implemented.
