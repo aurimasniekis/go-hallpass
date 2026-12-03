@@ -200,6 +200,7 @@ func (c *Config) validateGit(v *validator) {
 	l := c.Git.LFS
 	v.int64Range("git.lfs.max_object_bytes", l.MaxObjectBytes, 1<<20, 64<<30)
 	v.intRange("git.lfs.max_batch_objects", l.MaxBatchObjects, 1, 1000)
+	v.intRange("git.lfs.max_batches_per_channel", l.MaxBatchesPerChannel, 1, 10000)
 	if l.MaxBytesPerChannel != 0 {
 		v.int64Range("git.lfs.max_bytes_per_channel", l.MaxBytesPerChannel, 1<<20, 1<<40)
 	}

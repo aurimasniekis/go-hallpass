@@ -33,6 +33,8 @@ type LFSOptions struct {
 	MaxObjectBytes int64
 	// MaxBatchObjects bounds the objects of one batch command (git.lfs.max_batch_objects).
 	MaxBatchObjects int
+	// MaxBatches bounds the batch commands of one channel (git.lfs.max_batches_per_channel); a profile may only lower it.
+	MaxBatches int
 	// MaxBytesPerChannel bounds the bytes a channel moves in both directions, including data discarded from refused
 	// uploads (git.lfs.max_bytes_per_channel); 0 is unlimited.
 	MaxBytesPerChannel int64
@@ -52,6 +54,8 @@ type LFSOp struct {
 	Operation string
 	// MaxObjectBytes is the access profile's own object limit (0: the gateway's).
 	MaxObjectBytes int64
+	// MaxBatches is the access profile's own batch-command limit (0: the gateway's).
+	MaxBatches int
 	// Hosts is the git remote's lfs.hosts (empty: any public host name).
 	Hosts []string
 }
@@ -275,6 +279,13 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	if maxObj <= 0 {
 		maxObj = lfs.DefaultMaxObjectBytes
 	}
+	maxBatches := o.MaxBatches
+	if lim := s.Git.LFS.MaxBatches; lim > 0 && (maxBatches <= 0 || lim < maxBatches) {
+		maxBatches = lim
+	}
+	if maxBatches <= 0 {
+		maxBatches = lfs.DefaultMaxBatches
+	}
 	up, err := upstream.New(upstream.Options{Runner: sshRunner{client}, Path: s.Git.Forward, Operation: op, Guard: o.Guard,
 		Hosts: s.Git.LFS.Hosts, RootCAs: o.RootCAs, RequestTimeout: o.RequestTimeout, IdleTimeout: o.IdleTimeout, DialPort: o.DialPort})
 	if err != nil {
@@ -343,7 +354,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	var objects atomic.Int64
 	bg := context.WithoutCancel(ctx)
 	serveErr := lfs.Serve(lctx, lfsReader{pr, idle}, lfsWriter{s.Agent, &bytesOut, idle}, lfs.Config{
-		Operation: op, Backend: be, MaxObjectBytes: maxObj, MaxBatchObjects: o.MaxBatchObjects,
+		Operation: op, Backend: be, MaxObjectBytes: maxObj, MaxBatchObjects: o.MaxBatchObjects, MaxBatches: maxBatches,
 		OnBatch: func(e lfs.BatchEvent) {
 			_ = p.o.Access.AppendSessionEvent(bg, reg, access.EvGitLFSBatch, "", map[string]any{"repo": s.Git.Repo, "operation": string(op),
 				"objects": e.Objects, "total_size": e.TotalSize, "status": e.Status, "download": e.Download, "upload": e.Upload, "noop": e.Noop})

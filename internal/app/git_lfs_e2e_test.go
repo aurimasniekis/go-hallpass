@@ -168,6 +168,10 @@ func (f *lfsFx) query(q string, row func(*sql.Rows)) {
 func TestGatewayGitLFSEndToEnd(t *testing.T) {
 	for _, bin := range []string{"git", "git-lfs", "ssh"} {
 		if _, err := exec.LookPath(bin); err != nil {
+			// CI must really run this test: a missing tool is a failure there, not a silent skip.
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s not available in CI (the workflow installs git-lfs): %v", bin, err)
+			}
 			t.Skip(bin + " not available")
 		}
 	}

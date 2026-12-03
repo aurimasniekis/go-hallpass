@@ -285,7 +285,7 @@ func (a *App) NewProxy() *sshproxy.Proxy {
 
 func (a *App) lfsOptions() sshproxy.LFSOptions {
 	l := a.Cfg.Git.LFS
-	o := sshproxy.LFSOptions{Guard: a.lfsGuard, MaxObjectBytes: l.MaxObjectBytes, MaxBatchObjects: l.MaxBatchObjects,
+	o := sshproxy.LFSOptions{Guard: a.lfsGuard, MaxObjectBytes: l.MaxObjectBytes, MaxBatchObjects: l.MaxBatchObjects, MaxBatches: l.MaxBatchesPerChannel,
 		MaxBytesPerChannel: l.MaxBytesPerChannel, RequestTimeout: l.RequestTimeout.D(), IdleTimeout: l.IdleTimeout.D()}
 	if a.lfsOpts != nil {
 		a.lfsOpts(&o)

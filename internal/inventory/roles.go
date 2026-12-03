@@ -71,6 +71,8 @@ type GitLFSRules struct {
 	Enabled bool `json:"enabled"`
 	// MaxObjectBytes lowers the gateway's git.lfs.max_object_bytes for this profile; 0 uses the gateway's limit.
 	MaxObjectBytes int64 `json:"max_object_bytes,omitempty"`
+	// MaxBatches lowers the gateway's git.lfs.max_batches_per_channel for this profile; 0 uses the gateway's limit.
+	MaxBatches int `json:"max_batches,omitempty"`
 }
 
 // Bounds of GitLFSRules.MaxObjectBytes (the gateway-wide limit's bounds; the effective limit is the lower of the two).
@@ -78,6 +80,9 @@ const (
 	MinLFSObjectBytes int64 = 1 << 20
 	MaxLFSObjectBytes int64 = 64 << 30
 )
+
+// MaxLFSBatches bounds GitLFSRules.MaxBatches (the gateway-wide limit's bound).
+const MaxLFSBatches = 10000
 
 // LFSEnabled reports whether the profile opted into Git LFS.
 func (g *GitRules) LFSEnabled() bool { return g != nil && g.LFS != nil && g.LFS.Enabled }
@@ -125,6 +130,9 @@ func validateGitRules(v *apperr.Validation, r *Role) {
 	}
 	if r.Has(CapGitWrite) && !pushRules {
 		v.Add("git.push", "git-write needs at least one branch or tag pattern")
+	}
+	if l := r.Git.LFS; l != nil && (l.MaxBatches < 0 || l.MaxBatches > MaxLFSBatches) {
+		v.Add("git.lfs.max_batches", "must be 0 (the gateway's limit) or within 1..%d", MaxLFSBatches)
 	}
 	if l := r.Git.LFS; l != nil && l.MaxObjectBytes != 0 && (l.MaxObjectBytes < MinLFSObjectBytes || l.MaxObjectBytes > MaxLFSObjectBytes) {
 		v.Add("git.lfs.max_object_bytes", "must be 0 (the gateway's limit) or within %d..%d", MinLFSObjectBytes, MaxLFSObjectBytes)

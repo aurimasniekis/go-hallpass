@@ -158,7 +158,7 @@ func (s *session) gitRemoteOp(ctx context.Context, gc gitRequest) int {
 		if err != nil {
 			return s.fail(errRepoNotFound())
 		}
-		op.LFS = &sshproxy.LFSOp{Operation: gc.lfsOp, MaxObjectBytes: c.role.Git.LFS.MaxObjectBytes, Hosts: srv.Git.LFSHosts()}
+		op.LFS = &sshproxy.LFSOp{Operation: gc.lfsOp, MaxObjectBytes: c.role.Git.LFS.MaxObjectBytes, MaxBatches: c.role.Git.LFS.MaxBatches, Hosts: srv.Git.LFSHosts()}
 	case gc.write:
 		op.Push = c.push
 	}

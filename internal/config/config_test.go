@@ -336,7 +336,7 @@ func TestGitLFSDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := cfg.Git.LFS
-	if !l.Enabled || l.MaxObjectBytes != 2<<30 || l.MaxBatchObjects != 100 || l.MaxBytesPerChannel != 10<<30 ||
+	if !l.Enabled || l.MaxObjectBytes != 2<<30 || l.MaxBatchObjects != 100 || l.MaxBatchesPerChannel != 64 || l.MaxBytesPerChannel != 10<<30 ||
 		l.RequestTimeout.D() != time.Minute || l.IdleTimeout.D() != time.Minute ||
 		!slices.Equal(l.AllowCIDRs, []string{"0.0.0.0/0", "::/0"}) || len(l.AllowSpecialCIDRs) != 0 {
 		t.Fatalf("defaults = %+v", l)
@@ -380,6 +380,9 @@ func TestGitLFSBounds(t *testing.T) {
 		{"max_object_bytes above", ok("max_object_bytes", "68719476737"), "git.lfs.max_object_bytes must be within", false},
 		{"max_object_bytes min", ok("max_object_bytes", "1048576"), "", true},
 		{"max_object_bytes max", ok("max_object_bytes", "68719476736"), "", true},
+		{"max_batches_per_channel 0", ok("max_batches_per_channel", "0"), "git.lfs.max_batches_per_channel must be within 1..10000, got 0", false},
+		{"max_batches_per_channel above", ok("max_batches_per_channel", "10001"), "git.lfs.max_batches_per_channel must be within 1..10000", false},
+		{"max_batches_per_channel ok", ok("max_batches_per_channel", "10000"), "", true},
 		{"max_batch_objects 0", ok("max_batch_objects", "0"), "git.lfs.max_batch_objects must be within 1..1000, got 0", false},
 		{"max_batch_objects 1001", ok("max_batch_objects", "1001"), "git.lfs.max_batch_objects must be within 1..1000", false},
 		{"max_batch_objects 1", ok("max_batch_objects", "1"), "", true},

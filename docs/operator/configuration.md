@@ -78,6 +78,7 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 | `git.lfs.enabled` | `true` | Global switch for Git LFS through git remotes (R-18, ADR-0065). `true`: access profiles that opt in (`git.lfs.enabled` on the profile, default off) may use `git-lfs-transfer`. `false`: off for every profile; agents get "Git LFS is not supported through this gateway yet". See [Git LFS](#git-lfs-r-18). |
 | `git.lfs.max_object_bytes` | `2 GiB` | Largest LFS object (1 MiB–64 GiB). A profile may only lower it. |
 | `git.lfs.max_batch_objects` | `100` | Objects per batch command (1–1000). |
+| `git.lfs.max_batches_per_channel` | `64` | Batch commands per `git-lfs-transfer` channel (1–10000); each is an authenticated call to the host. Further batches are answered with status 429. A profile may only lower it. |
 | `git.lfs.max_bytes_per_channel` | `10 GiB` | Bytes one `git-lfs-transfer` channel may move in both directions, including discarded data of refused uploads (0 = unlimited, otherwise 1 MiB–1 TiB). A transfer that would exceed it is refused per object; a channel that overruns it by more than one object and 2 MiB is ended (exit 89). |
 | `git.lfs.request_timeout` | `1m` | `git-lfs-authenticate` on the host and each batch and verify call (1s–10m). |
 | `git.lfs.idle_timeout` | `1m` | Ends a channel while the gateway waits for the agent and nothing moves, and a storage transfer that makes no progress (5s–1h). |
@@ -104,9 +105,12 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 
 The gateway wiring, limits and recording are implemented (unreleased, not externally verified). An access profile uses
 Git LFS only when its `git.lfs.enabled` is true (`download` needs git-read, `upload` git-write); a git remote may list
-the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`). **Neither can be set through the
-REST API or the web UI yet**, so for now no profile can opt in and agents get exit 82 for `git-lfs-transfer`. Set
-`git.lfs.enabled: false` to keep the clearer "not supported" answer until then. Design and limits:
+the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`). Both are set through the REST API
+and inventory (the fields are in the OpenAPI schema; the web UI, Terraform and operator how-to follow in T4b). A profile
+is off unless it sets `git.lfs.enabled: true` explicitly, so agents get exit 82 for `git-lfs-transfer` on every
+profile that has not opted in. Set `git.lfs.enabled: false` to keep the clearer "not supported" answer.
+`git.lfs.max_batches_per_channel` (default 64, 1–10000; a profile may only lower it with `git.lfs.max_batches`) bounds the
+batch commands of one channel, since each is an authenticated call to the host; further batches get status 429. Design and limits:
 [security/git-lfs.md](../security/git-lfs.md).
 
 ## Thin-push base fetch (R-17)

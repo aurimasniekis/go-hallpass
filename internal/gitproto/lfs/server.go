@@ -18,6 +18,7 @@ const (
 	DefaultMaxObjectBytes  int64 = 2 << 30
 	DefaultMaxBatchObjects       = 100
 	DefaultMaxSessionOIDs        = 10000
+	DefaultMaxBatches            = 64
 
 	// drainSlack is added to the object limit when discarding the data of a refused request.
 	drainSlack = 1 << 20
@@ -38,6 +39,9 @@ type Config struct {
 	MaxBatchObjects int
 	// MaxSessionOIDs bounds the distinct OIDs one session may announce (default DefaultMaxSessionOIDs).
 	MaxSessionOIDs int
+	// MaxBatches bounds the batch commands of one session (default DefaultMaxBatches); each one is an authenticated
+	// call to the git host, so re-batching known objects must not be free. Further batches are answered with 429.
+	MaxBatches int
 	// OnBatch and OnObject, when set, are called after each batch and object command (for recording).
 	OnBatch  func(BatchEvent)
 	OnObject func(ObjectEvent)
@@ -57,6 +61,8 @@ type session struct {
 	r    *pktReader
 	w    pktWriter
 	objs map[string]*objState
+	// batches counts the batch commands received.
+	batches int
 }
 
 // Serve runs the protocol on r and w until the client sends quit (nil), the stream ends, the context is done or a
@@ -68,7 +74,7 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error {
 	if cfg.Operation != Download && cfg.Operation != Upload {
 		return fmt.Errorf("lfs: invalid operation %q", cfg.Operation)
 	}
-	if cfg.MaxObjectBytes < 0 || cfg.MaxBatchObjects < 0 || cfg.MaxSessionOIDs < 0 {
+	if cfg.MaxObjectBytes < 0 || cfg.MaxBatchObjects < 0 || cfg.MaxSessionOIDs < 0 || cfg.MaxBatches < 0 {
 		return errors.New("lfs: negative limit")
 	}
 	if cfg.MaxObjectBytes == 0 {
@@ -79,6 +85,9 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error {
 	}
 	if cfg.MaxSessionOIDs == 0 {
 		cfg.MaxSessionOIDs = DefaultMaxSessionOIDs
+	}
+	if cfg.MaxBatches == 0 {
+		cfg.MaxBatches = DefaultMaxBatches
 	}
 	s := &session{cfg: cfg, r: newPktReader(r), w: pktWriter{bufio.NewWriterSize(w, 64<<10)}, objs: map[string]*objState{}}
 	if err := s.negotiate(); err != nil {
@@ -335,6 +344,10 @@ func (s *session) batch(ctx context.Context, req *request) error {
 			}
 			lines = append(lines, l)
 		}
+	}
+	if s.batches++; s.batches > s.cfg.MaxBatches {
+		s.batchEvent(nil, nil, 429)
+		return s.errorStatus(429, fmt.Sprintf("too many batch commands in this channel (limit %d)", s.cfg.MaxBatches))
 	}
 	if tooMany {
 		return s.errorStatus(413, fmt.Sprintf("too many objects in a batch (limit %d)", s.cfg.MaxBatchObjects))

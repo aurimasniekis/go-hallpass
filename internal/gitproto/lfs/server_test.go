@@ -342,6 +342,22 @@ func TestBatchReordersBackendAnswers(t *testing.T) {
 	}
 }
 
+func TestBatchCommandLimit(t *testing.T) {
+	a := oidOf([]byte("a"))
+	be := newFake()
+	req := batchReq(stdArgs, a+" 1")
+	out, err := run(t, Upload, be, cliHello+req+req+req+quitReq, func(c *Config) { c.MaxBatches = 2 })
+	if err != nil {
+		t.Fatalf("err=%v out=%q", err, out)
+	}
+	if !strings.Contains(out, errResp("429", "too many batch commands in this channel (limit 2)")) {
+		t.Fatalf("third batch not refused: %q", out)
+	}
+	if n := strings.Count(out, a+" 1 upload"); n != 2 {
+		t.Fatalf("want 2 answered batches, got %d: %q", n, out)
+	}
+}
+
 func TestBatchSessionOIDLimit(t *testing.T) {
 	a, b := oidOf([]byte("a")), oidOf([]byte("b"))
 	out, err := run(t, Upload, newFake(), cliHello+batchReq(stdArgs, a+" 1")+batchReq(stdArgs, b+" 1")+quitReq, func(c *Config) { c.MaxSessionOIDs = 1 })

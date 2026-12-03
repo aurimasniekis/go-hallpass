@@ -237,6 +237,9 @@ type GitLFSConfig struct {
 	MaxObjectBytes int64 `yaml:"max_object_bytes"`
 	// MaxBatchObjects bounds the objects of one batch command (1..1000; git-lfs sends at most 100).
 	MaxBatchObjects int `yaml:"max_batch_objects"`
+	// MaxBatchesPerChannel bounds the batch commands of one git-lfs-transfer channel (1..10000); each is an
+	// authenticated call to the git host. A profile may only lower it.
+	MaxBatchesPerChannel int `yaml:"max_batches_per_channel"`
 	// MaxBytesPerChannel bounds the object bytes one git-lfs-transfer channel moves in both directions, including
 	// data the gateway discards from refused uploads. 0 means unlimited and must be set explicitly; otherwise at
 	// least 1 MiB.
