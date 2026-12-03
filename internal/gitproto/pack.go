@@ -295,13 +295,15 @@ func scanObjects(t *byteTee, hashLen int, lim scanLimits, onCommit func(string, 
 			if !baseKnown {
 				continue // an offset delta whose base is not a commit of the pack
 			}
-			var ok bool
-			if data, ok, err = g.applyBudgeted(base, data); err != nil {
-				return nil, err
-			} else if !ok {
-				continue // the commit-data budget is spent: nothing is applied any more
+			if data == nil {
+				data = []byte{} // a delta job needs a non-nil delta; an empty one is malformed
 			}
-		} else if typ != objCommit {
+			if _, err := g.run([]job{{off: start, base: base, delta: data}}); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if typ != objCommit {
 			continue
 		}
 		if _, err := g.addCommit(start, data); err != nil {
@@ -363,9 +365,10 @@ type job struct {
 }
 
 // applyBudgeted applies delta to base unless the result, as the delta declares it, no longer fits the commit-data
-// budget; ok is false then and the graph is incomplete. The check comes before any allocation, so the memory and CPU
-// spent on deltas stay within maxTotalCommitData however many candidates wait for one base. The caller charges the
-// result when it adds the commit.
+// budget; ok is false then and the graph is incomplete. The check comes before any allocation, and the declared size is
+// charged to the budget before the delta is applied, whether or not it applies: a delta that fails still spends its
+// budget, so the memory and CPU spent on deltas stay within maxTotalCommitData however many candidates wait for one
+// base. On success the result has exactly the declared size, so the caller must not charge it again.
 func (g *CommitGraph) applyBudgeted(base, delta []byte) (out []byte, ok bool, err error) {
 	_, dst, valid := deltaHeader(delta)
 	if !valid || dst > maxCommitBytes {
@@ -375,8 +378,12 @@ func (g *CommitGraph) applyBudgeted(base, delta []byte) (out []byte, ok bool, er
 		g.complete = false
 		return nil, false, nil
 	}
+	g.res.total += int(dst)
 	out, err = applyDeltaCap(base, delta, dst)
-	return out, err == nil, err
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 // run adds the commits of jobs and, in turn, those rebuilt from them. Waiting candidates are queued, not their results:
@@ -390,7 +397,7 @@ func (g *CommitGraph) run(queue []job) (int, error) {
 		queue[0] = job{}
 		queue = queue[1:]
 		if j.delta != nil {
-			out, ok, err := g.applyBudgeted(j.base, j.delta)
+			out, ok, err := g.applyBudgeted(j.base, j.delta) // charges the declared size
 			if err != nil {
 				firstErr = cmp.Or(firstErr, err)
 			}
@@ -398,12 +405,13 @@ func (g *CommitGraph) run(queue []job) (int, error) {
 				continue
 			}
 			j.data = out
+		} else {
+			if res.total+len(j.data) > maxTotalCommitData {
+				g.complete = false
+				continue
+			}
+			res.total += len(j.data)
 		}
-		if res.total+len(j.data) > maxTotalCommitData {
-			g.complete = false
-			continue
-		}
-		res.total += len(j.data)
 		added++
 		id := objectID(res.hashLen, j.data)
 		res.byOffset[j.off] = j.data

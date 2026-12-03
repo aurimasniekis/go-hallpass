@@ -899,6 +899,12 @@ func bigCommit(h int) []byte {
 	return append(c[:len(c)-1], bytes.Repeat([]byte("x"), maxCommitBytes-len(c))...)
 }
 
+// overDeclared is a delta on base that declares a maxCommitBytes result but produces only 64 KiB of it.
+func overDeclared(base []byte) []byte {
+	d := appendDeltaSize(appendDeltaSize(nil, len(base)), maxCommitBytes)
+	return appendCopy(d, 0, 0xffff)
+}
+
 // copyAll is a delta that rebuilds base unchanged: a few bytes that make the scanner allocate len(base).
 func copyAll(base []byte) []byte {
 	d := appendDeltaSize(appendDeltaSize(nil, len(base)), len(base))
@@ -950,6 +956,29 @@ func TestDeltaBudget(t *testing.T) {
 		}
 		if g.complete {
 			t.Error("graph complete although candidates were left unresolved")
+		}
+	})
+	t.Run("ResolveWith failing deltas", func(t *testing.T) {
+		// Each delta declares a 1 MiB result, applies to the right base, and then fails (its result is shorter than it
+		// declares). Its declared size is charged before it is applied, so the failures stop at the budget.
+		bad := overDeclared(base)
+		objs := make([]pobj, n)
+		for i := range objs {
+			objs[i] = refDelta(baseID, bad)
+		}
+		g := scan(t, buildPack(h, objs...))
+		var err error
+		alloc := allocated(func() {
+			_, err = g.ResolveWith(map[string]Object{baseID: {Type: "commit", Data: base}})
+		})
+		if err == nil {
+			t.Error("failing deltas were not reported")
+		}
+		if alloc > maxTotalCommitData+slack {
+			t.Errorf("allocated %d MiB for %d failing deltas", alloc>>20, n)
+		}
+		if g.complete {
+			t.Error("graph complete although the deltas failed")
 		}
 	})
 	t.Run("ScanPack known base", func(t *testing.T) {
