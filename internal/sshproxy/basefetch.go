@@ -96,6 +96,11 @@ func (f *fetchSlots) acquire(ctx context.Context, agentID string) (release func(
 	}, nil
 }
 
+// SlotHeldTestHook is a test seam: when set, it runs right after a base fetch took its slots, and the slots stay held
+// until it returns, so a test can keep them past a waiter's deadline (a real holder is bounded by the same timeout
+// and always ends first). Never set in production.
+var SlotHeldTestHook atomic.Pointer[func()]
+
 // baseFetch is the outcome of one attempt to prove a thin push with bases fetched from the host. It is recorded as
 // base_fetch on git.push or git.push_refused: object IDs and counts only, never object content or host text.
 type baseFetch struct {
@@ -166,6 +171,9 @@ func (p *Proxy) proveThin(ctx context.Context, s *Session, reg *access.ChannelRe
 		return bf
 	}
 	defer release()
+	if h := SlotHeldTestHook.Load(); h != nil {
+		(*h)()
+	}
 
 	role, err := p.o.Access.RevalidateGit(fctx, reg, up.in, inventory.CapGitRead)
 	switch {
