@@ -761,3 +761,51 @@ func TestGatewayGitLFSDownloadFailures(t *testing.T) {
 	}
 	f.noSecrets()
 }
+
+// The batch-command cap of a channel is the gateway's git.lfs.max_batches_per_channel, which a profile's
+// git.lfs.max_batches may only lower; the refusal (429) is recorded as a batch event.
+func TestGatewayGitLFSBatchCap(t *testing.T) {
+	prof := func(n int) map[string]inventory.RoleInput {
+		return map[string]inventory.RoleInput{
+			"alice": {Capabilities: ptr([]string{inventory.CapGitRead, inventory.CapGitWrite}),
+				Git: &inventory.GitRules{Repos: []string{"acme/**"}, Push: gitproto.RefRules{Branches: []string{"**"}}, LFS: &inventory.GitLFSRules{Enabled: true, MaxBatches: n}}},
+		}
+	}
+	gatewayCap := func(n int) func(*config.Config) {
+		return func(c *config.Config) { c.Git.LFS.MaxBatchesPerChannel = n }
+	}
+	for _, tc := range []struct {
+		name    string
+		profile int
+		gateway int // 0: the default
+		allowed int // batches answered before the 429
+	}{
+		{"profile lowers the gateway default", 1, 0, 1},
+		{"profile cannot raise the gateway cap", 5, 1, 1},
+		{"profile lowers the gateway cap", 2, 3, 2},
+		{"gateway cap without a profile value", 0, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tweaks []func(*config.Config)
+			if tc.gateway > 0 {
+				tweaks = append(tweaks, gatewayCap(tc.gateway))
+			}
+			f := newLFSFx(t, prof(tc.profile), nil, tweaks...)
+			c := f.open("agent", "git-lfs-transfer 'github/acme/api.git' upload")
+			data := blob(1 << 10)
+			for i := 0; i < tc.allowed; i++ {
+				c.batch(200, data)
+			}
+			if msg := c.batch(429, data); len(msg) < 2 || !strings.Contains(msg[1], "too many batch commands") {
+				t.Fatalf("429 message %q", msg)
+			}
+			ev := f.timeline("git.lfs.batch")
+			if len(ev) != tc.allowed+1 {
+				t.Fatalf("batch events %v, want %d", ev, tc.allowed+1)
+			}
+			if last := ev[len(ev)-1]; last["status"] != float64(429) || last["operation"] != "upload" || last["repo"] != "acme/api" {
+				t.Fatalf("refused batch event %v", last)
+			}
+		})
+	}
+}

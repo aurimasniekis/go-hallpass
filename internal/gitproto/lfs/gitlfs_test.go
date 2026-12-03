@@ -79,6 +79,10 @@ func TestRealGitLFS(t *testing.T) {
 	}
 	for _, tool := range []string{"git", "git-lfs"} {
 		if _, err := exec.LookPath(tool); err != nil {
+			// CI must really run this test: a missing tool is a failure there, not a silent skip.
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s is not installed in CI (the workflow installs git-lfs): %v", tool, err)
+			}
 			t.Skipf("%s is not installed", tool)
 		}
 	}

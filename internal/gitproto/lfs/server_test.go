@@ -346,7 +346,11 @@ func TestBatchCommandLimit(t *testing.T) {
 	a := oidOf([]byte("a"))
 	be := newFake()
 	req := batchReq(stdArgs, a+" 1")
-	out, err := run(t, Upload, be, cliHello+req+req+req+quitReq, func(c *Config) { c.MaxBatches = 2 })
+	var events []BatchEvent
+	out, err := run(t, Upload, be, cliHello+req+req+req+quitReq, func(c *Config) {
+		c.MaxBatches = 2
+		c.OnBatch = func(e BatchEvent) { events = append(events, e) }
+	})
 	if err != nil {
 		t.Fatalf("err=%v out=%q", err, out)
 	}
@@ -355,6 +359,10 @@ func TestBatchCommandLimit(t *testing.T) {
 	}
 	if n := strings.Count(out, a+" 1 upload"); n != 2 {
 		t.Fatalf("want 2 answered batches, got %d: %q", n, out)
+	}
+	// The refusal is recorded like any other batch outcome.
+	if len(events) != 3 || events[0].Status != 200 || events[1].Status != 200 || events[2].Status != 429 {
+		t.Fatalf("batch events %+v, want statuses 200, 200, 429", events)
 	}
 }
 
