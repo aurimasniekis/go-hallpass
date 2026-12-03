@@ -149,12 +149,17 @@ type binding struct {
 	keys []string
 }
 
-// checkRedirect follows at most maxRedirects redirects whose targets pass the URL policy (the dial applies the
+// checkRedirect refuses any redirect of a PUT and follows at most maxRedirects redirects whose targets pass the URL policy (the dial applies the
 // egress guard). On any change of host the host-issued headers, Authorization and Cookie are removed; Referer
 // (the previous, possibly signed, URL) is never sent.
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > maxRedirects {
 		return fail(502, nil, "the LFS host redirected too often")
+	}
+	// An upload is never redirected: Go would turn a 301/302/303 into a body-less GET (so a size 0 Put would
+	// "succeed" with nothing stored) and cannot replay a streamed body for a 307/308.
+	if last := via[len(via)-1]; last.Method == http.MethodPut {
+		return fail(502, nil, "the LFS host redirected an upload")
 	}
 	req.Header.Del("Referer")
 	host, err := c.policy.check(req.URL)

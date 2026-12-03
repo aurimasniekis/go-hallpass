@@ -34,6 +34,9 @@ type fakeBackend struct {
 	putReadAll bool // consume the body before returning
 	verifyErr  error
 	putCalls   int
+	getCalls   int
+	// refuseUpload, when set, refuses every object of an upload batch that is not stored.
+	refuseUpload error
 }
 
 func newFake() *fakeBackend { return &fakeBackend{objs: map[string][]byte{}, putReadAll: true} }
@@ -76,6 +79,8 @@ func (f *fakeBackend) Batch(_ context.Context, req BatchRequest) ([]BatchResult,
 			out = append(out, BatchResult{OID: o.OID, Action: ActionNoop, Err: NewStatusError(404, "not found")})
 		case have:
 			out = append(out, BatchResult{OID: o.OID, Action: ActionNoop})
+		case f.refuseUpload != nil:
+			out = append(out, BatchResult{OID: o.OID, Action: ActionNoop, Err: f.refuseUpload})
 		default:
 			out = append(out, BatchResult{OID: o.OID, Action: ActionUpload})
 		}
@@ -84,6 +89,9 @@ func (f *fakeBackend) Batch(_ context.Context, req BatchRequest) ([]BatchResult,
 }
 
 func (f *fakeBackend) Get(_ context.Context, oid string, size int64) (io.ReadCloser, error) {
+	f.mu.Lock()
+	f.getCalls++
+	f.mu.Unlock()
 	if f.getHook != nil {
 		return f.getHook(oid)
 	}

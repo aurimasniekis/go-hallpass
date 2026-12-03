@@ -1,6 +1,7 @@
 package lfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -100,7 +101,7 @@ func TestDownloadTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := srvHello + ok200 +
-		pktl("status 200") + delimPkt + lines(oid+" 16 download", missing+" 7 noop") + flushPkt +
+		pktl("status 200") + delimPkt + lines(oid+" 16 download", missing+" 7 download") + flushPkt +
 		pktl("status 200") + lines("size=16") + delimPkt + pkt(string(data)) + flushPkt +
 		ok200
 	if out != want {
@@ -109,10 +110,12 @@ func TestDownloadTranscript(t *testing.T) {
 	if got := f.batches[0]; got.Operation != Download || got.Ref != "refs/heads/main" || len(got.Objects) != 2 {
 		t.Fatalf("backend saw %+v", got)
 	}
-	// The object the backend refused is not downloadable.
+	// The object the backend refused is announced with the session's action (never noop) and refused on get-object,
+	// without a call to the backend.
+	f.getCalls = 0
 	out, err = run(t, Download, f, cliHello+batchReq(stdArgs, missing+" 7")+getReq(missing, 7)+quitReq)
-	if err != nil || !strings.Contains(out, errResp("404", "object was not offered for download by a batch in this session")) {
-		t.Fatalf("err=%v out=%q", err, out)
+	if err != nil || !strings.Contains(out, errResp("404", "not found")) || strings.Contains(out, "noop") || f.getCalls != 0 {
+		t.Fatalf("err=%v calls=%d out=%q", err, f.getCalls, out)
 	}
 }
 
@@ -157,6 +160,25 @@ func TestUploadTranscript(t *testing.T) {
 	}
 	if len(batches) != 1 || batches[0].Upload != 1 || batches[0].TotalSize != 500 || batches[0].Status != 200 {
 		t.Fatalf("batches %+v", batches)
+	}
+}
+
+func TestUploadRefusalIsNotNoop(t *testing.T) {
+	f := newFake()
+	f.refuseUpload = NewStatusError(403, "read-only")
+	data := []byte("refused")
+	oid := oidOf(data)
+	out, err := run(t, Upload, f, cliHello+batchReq(stdArgs, oid+" 7")+putReq(oid, 7, data, 3)+verifyReq(oid, 7)+quitReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := srvHello + ok200 + pktl("status 200") + delimPkt + lines(oid+" 7 upload") + flushPkt +
+		errResp("403", "read-only") + errResp("403", "read-only") + ok200
+	if out != want {
+		t.Fatalf("got\n%q\nwant\n%q", out, want)
+	}
+	if f.putCalls != 0 || len(f.verified) != 0 {
+		t.Fatal("backend called for a refused object")
 	}
 }
 
@@ -542,6 +564,54 @@ func TestGetBackendFailures(t *testing.T) {
 			}
 			if len(ev) != 1 || ev[0].Result != ResultMismatch {
 				t.Fatalf("events %+v", ev)
+			}
+		})
+	}
+}
+
+// A multi-packet object whose stream is bad: the last packet is never delivered and no flush-pkt follows.
+func TestGetMultiPacketWithholdsLastPacket(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 5000) // 80000 bytes: one full packet and a 14484-byte last one
+	size := int64(len(data))
+	oid := oidOf(data)
+	lastPkt := len(data) - maxPktData
+	bad := append([]byte{}, data...)
+	bad[len(bad)-1] ^= 1
+	for name, tc := range map[string][]byte{
+		"corrupt":      bad,
+		"short by one": data[:len(data)-1],
+		"long by one":  append(append([]byte{}, data...), 'x'),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake()
+			f.store(oid, data)
+			f.getHook = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(tc)), nil }
+			out, err := run(t, Download, f, cliHello+batchReq(stdArgs, oid+" "+itoa(size))+getReq(oid, size)+quitReq)
+			if !errors.Is(err, ErrMismatch) {
+				t.Fatalf("err = %v", err)
+			}
+			i := strings.Index(out, "size="+itoa(size)+"\n")
+			if i < 0 {
+				t.Fatalf("no header: %q", out)
+			}
+			rest := out[i+len("size="+itoa(size)+"\n"):]
+			if !strings.HasPrefix(rest, delimPkt) {
+				t.Fatal("no delim")
+			}
+			r := newPktReader(strings.NewReader(rest[4:]))
+			delivered := 0
+			for {
+				kind, b, err := r.next(maxPktData)
+				if err != nil {
+					break // the stream is cut: expected
+				}
+				if kind == pktFlush {
+					t.Fatal("stream was terminated with a flush-pkt")
+				}
+				delivered += len(b)
+			}
+			if delivered > len(data)-lastPkt {
+				t.Fatalf("delivered %d bytes, at most %d allowed", delivered, len(data)-lastPkt)
 			}
 		})
 	}

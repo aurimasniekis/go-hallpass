@@ -28,6 +28,9 @@ func TestHelperServe(t *testing.T) {
 			in = io.TeeReader(os.Stdin, cf)
 		}
 	}
+	if os.Getenv("HP_LFS_REFUSE_UPLOAD") == "1" {
+		f.refuseUpload = NewStatusError(403, "read-only")
+	}
 	err := Serve(context.Background(), in, os.Stdout, Config{Operation: Operation(os.Getenv("HP_LFS_OP")), Backend: f})
 	if err != nil {
 		os.Stderr.WriteString("serve: " + err.Error() + "\n")
@@ -45,6 +48,20 @@ func runIn(t *testing.T, dir string, env []string, name string, args ...string) 
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("%s %v: %v\n%s", name, args, err, out.String())
+	}
+	return out.String()
+}
+
+// runFail runs a command that is expected to fail and returns its output.
+func runFail(t *testing.T, dir string, env []string, name string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("%s %v unexpectedly succeeded\n%s", name, args, out.String())
 	}
 	return out.String()
 }
@@ -128,5 +145,35 @@ func TestRealGitLFS(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(repo, ".git", "lfs", "objects", oid[:2], oid[2:4], oid))
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("object was not downloaded intact: %v\n%s", err, out)
+	}
+
+	// A download the backend refuses (the object is missing from the store) must make fetch and pull fail: it is
+	// not answered as noop, which git-lfs would take for success.
+	if err := os.RemoveAll(filepath.Join(repo, ".git", "lfs", "objects")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(store, oid)); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"lfs", "fetch", "origin", "main"}, {"lfs", "pull", "origin"}} {
+		out = runFail(t, repo, env, "git", args...)
+		t.Logf("%v: %s", args, out)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "lfs", "objects", oid[:2], oid[2:4], oid)); err == nil {
+		t.Fatal("a refused object was downloaded")
+	}
+
+	// An upload the backend refuses must make git lfs push fail and store nothing.
+	payload2 := bytes.Repeat([]byte("refused-upload-"), 1000)
+	if err := os.WriteFile(filepath.Join(repo, "b.bin"), payload2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", "y")
+	refuseEnv := append(append([]string{}, env...), "HP_LFS_REFUSE_UPLOAD=1")
+	out = runFail(t, repo, refuseEnv, "git", "lfs", "push", "origin", "main")
+	t.Logf("refused push: %s", out)
+	if _, err := os.Stat(filepath.Join(store, oidOf(payload2))); err == nil {
+		t.Fatal("a refused object was stored")
 	}
 }

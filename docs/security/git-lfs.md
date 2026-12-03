@@ -363,7 +363,7 @@ proposal does not state, and that the tests pin:
 - `get-object` and `verify-object` carry `size=` as well; the server checks it against the batch. `put-object` sends `size=`, delim-pkt, data, flush-pkt.
 - git-lfs sends `list-lock` (with `refname=`) before an upload even though `locking` is not advertised. The server answers it as an unknown
   command (`status 400`), keeps the session, and git-lfs prints "does not support the Git LFS locking API" and goes on.
-- A per-object backend error (for example a missing download) is answered as `noop`; `get-object`/`put-object` for it then answer 404.
+- `noop` means "nothing to do" to git-lfs: `fetch`, `pull` and `push` then exit 0 without the object. A per-object backend refusal (a missing download, a refused upload) is therefore **never** answered as `noop`: the batch offers the session's action and the refusal is returned as the `status` of `get-object`/`put-object` for that OID (without a call to the backend; `put-object` data is drained), which makes git-lfs fail. `TestRealGitLFS` pins both directions (`fetch`/`pull` of a missing object and `push` of a refused upload exit non-zero). `noop` is only for an upload of an object that is already stored.
 - Not covered: other git-lfs 3.x versions; the byte stream was captured with one client version.
 
 Behaviour of the server beyond the proposal: `get-object`/`put-object`/`verify-object` only for an OID of a batch of the same session, with the matching action
@@ -402,10 +402,16 @@ How the design was read where it leaves room (no requirement relaxed):
   byte of the agent's data (the request sends `Expect: 100-continue`): a streamed object cannot be sent twice. A 403 after data was
   sent fails the `put-object`; git-lfs retries it as a new command, which then re-batches if the action is close to expiry.
 - **Redirects.** At most 3, each checked like the original URL; on a change of host the host-issued headers, `Authorization` and
-  `Cookie` are removed, and `Referer` (the previous, possibly signed URL) is never sent. Uploads stream their body, so a 307/308 on an
-  upload is not followed (Go cannot replay the body) and fails the command.
+  `Cookie` are removed, and `Referer` (the previous, possibly signed URL) is never sent. A redirect of an upload (PUT) is never followed,
+  whatever its status: Go would turn a 301/302/303 into a body-less GET (a size 0 `put-object` would then "succeed" with nothing
+  stored) and cannot replay a streamed body for a 307/308. It fails the command as a host error (tests for 301, 302, 303, 307 and 308,
+  with sizes 0 and more, check that the target is never contacted and that `Verify` is not allowed afterwards).
 - **`lfs.hosts` patterns.** Exact names or `*.domain`, where `*.` matches one or more labels in front of the domain but not the domain
   itself, and the domain needs at least two labels (`*.com` is refused). Host names whose last label is numeric are refused as IP spellings.
+- **The agent's ref.** The `ref` of the agent's batch request is passed on to the host's batch body after validation (§3.2 says the
+  agent controls only OIDs, sizes and bytes: the validated ref is the one further agent-chosen value that reaches the host). It is
+  sent only when it is a full `refs/…` name of at most 1024 bytes without control characters, spaces or a trailing slash (otherwise it is
+  left out); nothing else of the agent's request is forwarded.
 - **Host-issued headers.** Validated (count, size, syntax); framing, hop-by-hop and proxy headers (`Host`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `Expect`, `Referer`, …) are dropped. HallPass adds only its own `Accept`/`Content-Type`,
   `User-Agent` and, on uploads, `Expect`.
