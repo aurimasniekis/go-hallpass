@@ -270,8 +270,15 @@ func (a *App) NewProxy() *sshproxy.Proxy {
 		Recorders: a.Recorders, Audit: a.Audit, Store: a.Store, Logger: a.Log, DialTimeout: a.Cfg.SSH.DialTimeout.D(),
 		IdleTimeout: a.Cfg.SSH.IdleTimeout.D(), KeepaliveInterval: a.Cfg.SSH.KeepaliveInterval.D(),
 		KeepaliveMaxMissed: a.Cfg.SSH.KeepaliveMaxMissed, EnvAllow: a.Cfg.SSH.EnvAllow, Metrics: a.Metrics,
+		ThinPushBases: thinPushBases(a.Cfg.Git.ThinPushBases),
 	})
 	return a.Proxy
+}
+
+// thinPushBases maps the git.thin_push_bases section to the proxy's options (R-17, ADR-0064).
+func thinPushBases(c config.ThinPushBasesConfig) sshproxy.ThinPushBases {
+	return sshproxy.ThinPushBases{Enabled: c.Enabled, MaxBases: c.MaxBases, MaxFetchBytes: c.MaxFetchBytes, Timeout: c.Timeout.D(),
+		MaxConcurrent: c.MaxConcurrent, MaxConcurrentPerAgent: c.MaxConcurrentPerAgent}
 }
 
 // RunBackground starts background workers and returns a function that waits for them after ctx is canceled.

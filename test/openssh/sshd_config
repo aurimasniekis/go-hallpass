@@ -9,7 +9,7 @@ PermitRootLogin no
 AuthorizedKeysFile .ssh/authorized_keys
 TrustedUserCAKeys /etc/ssh/user_ca.pub
 AuthorizedPrincipalsFile /etc/ssh/principals/%u
-AcceptEnv LANG LC_* HALLPASS_TEST_*
+AcceptEnv LANG LC_* HALLPASS_TEST_* GIT_PROTOCOL
 AllowTcpForwarding no
 X11Forwarding no
 ClientAliveInterval 30

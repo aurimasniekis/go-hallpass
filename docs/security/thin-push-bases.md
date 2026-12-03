@@ -1,7 +1,10 @@
 # Thin pushes: proving fast-forwards with delta bases fetched from the host (R-17)
 
 > **Status: accepted (operator decision, 2026-11-20), not implemented.** Security-relevant: T0 (the spike) runs before implementation (§6.4).
-> T1 (the `gitproto` proof core, §6.4) is implemented and unit-, differential- and fuzz-tested, pending its independent security review; it is not wired into the gateway until T3.
+> T1 (the `gitproto` proof core, §6.4) is implemented, tested and merged. T3 (the gateway integration, §6.4) is
+> implemented and tested in process (end-to-end against real git-receive-pack and git-upload-pack), pending its
+> independent security review; T5 and T6 are open. Implementation notes and recorded deviations: ADR-0064
+> "Implementation (T3)".
 > Decision record: [DECISIONS.md ADR-0064](../DECISIONS.md#adr-0064--git-fetch-missing-delta-bases-to-prove-thin-pushes-security-relevant-change)
 > (review item R-17). Background: ADR-0047 (force-push rule) and ADR-0063 (root cause and the `--no-thin` hint).
 

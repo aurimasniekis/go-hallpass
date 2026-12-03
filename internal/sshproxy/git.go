@@ -11,6 +11,7 @@ import (
 
 	"github.com/aurimasniekis/go-hallpass/internal/access"
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto"
+	"github.com/aurimasniekis/go-hallpass/internal/obs/metrics"
 )
 
 // gitProtocolRE accepts the values git sends in GIT_PROTOCOL ("version=2", optionally more ":key=value" fields).
@@ -34,7 +35,11 @@ func gitEnv(env [][2]string) [][2]string {
 // When force-pushes are blocked and a branch is moved, the pack that follows is read as it streams to the host and
 // its final checksum is withheld until every such update is proven a fast-forward. If one is not, the session ends:
 // the host gets a truncated pack, rejects it and changes no ref.
-func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, stdin io.WriteCloser, bytesIn *atomic.Int64) (io.Reader, bool) {
+//
+// A thin pack can hide the new commits behind deltas against commits only the host has. When the access profile opted
+// in (ThinPushBases), the missing bases are fetched from the host and the proof is run again (proveThin, R-17).
+func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, up *upstream, stdin io.WriteCloser,
+	bytesIn, bytesFetched *atomic.Int64) (io.Reader, bool) {
 	pc, err := gitproto.ReadPushCommands(s.Agent)
 	switch {
 	case errors.Is(err, io.EOF):
@@ -90,17 +95,37 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	counted := countingWriter{w: stdin, n: bytesIn}
 	if slices.Contains(pc.Capabilities, "push-options") {
 		if err := gitproto.CopyPktSection(br, counted); err != nil {
-			return p.refusePush(ctx, s, reg, t, updates, nil, "malformed push options")
+			return p.refusePush(ctx, s, reg, t, updates, nil, "malformed push options", nil)
 		}
 	}
-	graph, trailer, err := gitproto.ScanPack(br, counted, len(pc.Updates[checks[0]].Old)/2)
+	hashLen := len(pc.Updates[checks[0]].Old) / 2
+	graph, trailer, err := gitproto.ScanPack(br, counted, hashLen)
 	if err != nil {
-		return p.refusePush(ctx, s, reg, t, updates, nil, "the pushed pack could not be read")
+		return p.refusePush(ctx, s, reg, t, updates, nil, "the pushed pack could not be read", nil)
+	}
+	allFastForward := func() bool {
+		for _, i := range checks {
+			if graph.AncestryOf(pc.Updates[i].Old, pc.Updates[i].New) != gitproto.FastForward {
+				return false
+			}
+		}
+		return true
+	}
+	// A thin pack whose proof is Unknown: with the profile opted in, fetch the missing delta bases from the host and
+	// try again. Only a "proven" result may let the push through; anything else refuses it as before.
+	var bf *baseFetch
+	if graph.Thin() && !allFastForward() && !p.anyNotFastForward(graph, pc.Updates, checks) {
+		bf = p.proveThin(ctx, s, reg, t, up, graph, hashLen, allFastForward)
+		bytesFetched.Add(bf.bytes)
 	}
 	var refused []map[string]any
 	for _, i := range checks {
 		u := pc.Updates[i]
 		ff := graph.AncestryOf(u.Old, u.New)
+		if bf != nil && bf.result != metrics.BaseFetchProven && ff == gitproto.FastForward {
+			// Resolved commits prove nothing unless the whole fetch was proven (an error after partial resolution).
+			ff = gitproto.Unknown
+		}
 		updates[i]["fast_forward"] = ff == gitproto.FastForward
 		if ff != gitproto.FastForward {
 			reason := "not a fast-forward; force-push is blocked for this access profile"
@@ -116,9 +141,17 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 		}
 	}
 	if len(refused) > 0 {
-		return p.refusePush(ctx, s, reg, t, updates, refused, "")
+		return p.refusePush(ctx, s, reg, t, updates, refused, "", bf)
 	}
-	_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvGitPush, "", map[string]any{"repo": s.Git.Repo, "updates": updates})
+	data := map[string]any{"repo": s.Git.Repo, "updates": updates}
+	if bf != nil {
+		data["base_fetch"] = bf.data()
+	}
+	_ = p.o.Access.AppendSessionEvent(context.WithoutCancel(ctx), reg, access.EvGitPush, "", data)
+	// The checksum goes out only while the channel is live (a terminated channel has closed its destination anyway).
+	if t.reason() != "" {
+		return nil, false
+	}
 	if _, err := counted.Write(trailer); err != nil {
 		return nil, false
 	}
@@ -126,7 +159,8 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 }
 
 // refusePush tells the agent why, records the refusal and ends the session without letting the push complete.
-func (p *Proxy) refusePush(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, updates, refused []map[string]any, msg string) (io.Reader, bool) {
+func (p *Proxy) refusePush(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, updates, refused []map[string]any, msg string,
+	bf *baseFetch) (io.Reader, bool) {
 	for _, r := range refused {
 		s.Notify("push refused: " + r["ref"].(string) + ": " + r["reason"].(string))
 	}
@@ -138,7 +172,11 @@ func (p *Proxy) refusePush(ctx context.Context, s *Session, reg *access.ChannelR
 	if refused != nil {
 		data["refused"] = refused
 	}
-	_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvGitPushRefused, "", data)
+	if bf != nil {
+		data["base_fetch"] = bf.data()
+	}
+	// The channel may already be ending (a base fetch can outlast the destination): record the refusal regardless.
+	_ = p.o.Access.AppendSessionEvent(context.WithoutCancel(ctx), reg, access.EvGitPushRefused, "", data)
 	t.refuse("git_push_refused")
 	return nil, false
 }
@@ -153,4 +191,15 @@ func (c countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n.Add(int64(n))
 	return n, err
+}
+
+// anyNotFastForward reports whether some checked update is already proven not to be a fast-forward: then no base
+// fetch can change the refusal.
+func (p *Proxy) anyNotFastForward(graph *gitproto.CommitGraph, updates []gitproto.RefUpdate, checks []int) bool {
+	for _, i := range checks {
+		if graph.AncestryOf(updates[i].Old, updates[i].New) == gitproto.NotFastForward {
+			return true
+		}
+	}
+	return false
 }

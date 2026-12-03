@@ -96,13 +96,18 @@ type Options struct {
 	KeepaliveInterval  time.Duration
 	KeepaliveMaxMissed int
 	EnvAllow           []string // global allowlist; roles may add more
+	// ThinPushBases configures proving thin pushes with delta bases fetched from the host (R-17). Zero: disabled.
+	ThinPushBases ThinPushBases
 	// Metrics records channel results, active channels, dial latency and rejected environment variables
 	// (HP-OBS-004). Nil disables.
 	Metrics *metrics.Metrics
 }
 
 // Proxy runs destination sessions.
-type Proxy struct{ o Options }
+type Proxy struct {
+	o     Options
+	slots *fetchSlots // thin-push base fetches (ThinPushBases)
+}
 
 // New returns a proxy.
 func New(o Options) *Proxy {
@@ -113,7 +118,7 @@ func New(o Options) *Proxy {
 	if o.DialTimeout <= 0 {
 		o.DialTimeout = 10 * time.Second
 	}
-	return &Proxy{o: o}
+	return &Proxy{o: o, slots: newFetchSlots(o.ThinPushBases.MaxConcurrent, o.ThinPushBases.MaxConcurrentPerAgent)}
 }
 
 // Session is one agent session to proxy.
@@ -186,7 +191,7 @@ func (p *Proxy) Run(ctx context.Context, s *Session) Result {
 		return registerFailure(err)
 	}
 	ctx = obs.WithIDs(ctx, obs.GrantID(reg.Grant.ID), obs.SessionID(reg.SessionID), obs.ChannelID(reg.ChannelID))
-	res := p.run(ctx, s, reg)
+	res := p.run(ctx, s, reg, in)
 	if res.Reason == "failed_before_start" {
 		r := metrics.ChannelFailed
 		if res.GatewayCode == CodeAccessEnded {
@@ -251,7 +256,7 @@ func registerFailure(err error) Result {
 	}
 }
 
-func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Result {
+func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in access.RegisterInput) Result {
 	fail := func(code int, stage string, err error) Result {
 		return Result{GatewayCode: code, Reason: "failed_before_start", Detail: failureDetail(stage, err), Err: fmt.Errorf("%s: %w", stage, err)}
 	}
@@ -299,8 +304,8 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Res
 	}
 	dctx, dspan := tracing.StartKind(ctx, tracing.SpanDial, trace.SpanKindClient, tracing.ServerID(srv.ID), tracing.RoleID(reg.Role.ID))
 	dialStart := time.Now()
-	client, err := destssh.Dial(dctx, p.o.Guard, destssh.Target{Host: srv.Address, Port: srv.Port, User: reg.Role.RemoteUser,
-		Verifier: ver, Signers: auth.Signers}, p.o.DialTimeout)
+	target := destssh.Target{Host: srv.Address, Port: srv.Port, User: reg.Role.RemoteUser, Verifier: ver, Signers: auth.Signers}
+	client, err := destssh.Dial(dctx, p.o.Guard, target, p.o.DialTimeout)
 	p.o.Metrics.Dial(dialResult(err), time.Since(dialStart))
 	tracing.End(dspan, err)
 	if err != nil {
@@ -439,7 +444,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Res
 		return !mandatory
 	}
 	var outputs sync.WaitGroup
-	var bytesIn, bytesOut atomic.Int64
+	var bytesIn, bytesOut, bytesFetched atomic.Int64
 	agentOut := io.Writer(s.Agent)
 	if s.Git != nil {
 		agentOut = countingWriter{w: s.Agent, n: &bytesOut}
@@ -467,7 +472,8 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Res
 		}
 		var src io.Reader = s.Agent
 		if s.Git != nil && s.Git.Service == gitproto.ReceivePack {
-			r, ok := p.gitPushGate(ctx, s, reg, t, stdin, &bytesIn)
+			up := &upstream{client: client, target: target, auth: auth, in: in}
+			r, ok := p.gitPushGate(ctx, s, reg, t, up, stdin, &bytesIn, &bytesFetched)
 			if !ok {
 				return
 			}
@@ -515,8 +521,11 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg) Res
 			"files": sum.Files, "bytes_read": sum.BytesRead, "bytes_written": sum.BytesWritten, "suppressed_events": sum.Suppressed})
 	}
 	if s.Git != nil {
-		_ = p.o.Access.AppendSessionEvent(context.WithoutCancel(ctx), reg, access.EvGitTransferred, "",
-			map[string]any{"service": s.Git.Service, "repo": s.Git.Repo, "bytes_in": bytesIn.Load(), "bytes_out": bytesOut.Load()})
+		data := map[string]any{"service": s.Git.Service, "repo": s.Git.Repo, "bytes_in": bytesIn.Load(), "bytes_out": bytesOut.Load()}
+		if n := bytesFetched.Load(); n > 0 {
+			data["bytes_fetched"] = n // a thin-push base fetch read this much from the host (R-17)
+		}
+		_ = p.o.Access.AppendSessionEvent(context.WithoutCancel(ctx), reg, access.EvGitTransferred, "", data)
 	}
 
 	res := Result{Reason: "exit"}
@@ -641,7 +650,31 @@ type terminator struct {
 	mu       sync.Mutex
 	why      string
 	done     bool
-	notified chan struct{} // closed when the termination notice has been written
+	notified chan struct{}          // closed when the termination notice has been written
+	extra    map[io.Closer]struct{} // more destination connections of this channel (a thin-push fallback dial)
+}
+
+// attach makes c end with the channel. It reports false, and closes c, when the channel has already ended.
+func (t *terminator) attach(c io.Closer) bool {
+	t.mu.Lock()
+	if t.why != "" {
+		t.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	if t.extra == nil {
+		t.extra = map[io.Closer]struct{}{}
+	}
+	t.extra[c] = struct{}{}
+	t.mu.Unlock()
+	return true
+}
+
+// detach undoes attach; the caller closes c.
+func (t *terminator) detach(c io.Closer) {
+	t.mu.Lock()
+	delete(t.extra, c)
+	t.mu.Unlock()
 }
 
 func (t *terminator) terminate(reason string) { t.end(reason, "access ended ("+reason+")") }
@@ -657,7 +690,12 @@ func (t *terminator) end(reason, notice string) {
 	}
 	t.why = reason
 	t.notified = make(chan struct{})
+	extra := t.extra
+	t.extra = nil
 	t.mu.Unlock()
+	for c := range extra {
+		_ = c.Close()
+	}
 	go func() {
 		defer close(t.notified)
 		if t.notify != nil && notice != "" {
