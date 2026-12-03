@@ -12,6 +12,19 @@ agent JSON schemas, the recording format and the database schema).
 - Git push gate: the fast-forward proof reads commit headers exactly as git does. A pushed commit whose headers git
   would read differently, or not at all, no longer counts toward the proof, so with force-push off a branch update
   that depends on it is refused.
+- Git: when force-push is blocked, a real fast-forward pushed after a repack with reachability bitmaps (`git gc`,
+  `git maintenance`) was refused with `cannot prove a fast-forward from the pushed commits` and no hint. In that
+  case git sends new commits as deltas against commits already on the host (a thin pack), and HallPass cannot read
+  them. Such updates are still refused, but the message now tells the agent to push again with
+  `git push --no-thin`, which is proven and goes through. On 0.7.4, `git push --no-thin` works the same way. The
+  agent guide, the operator git docs and ADR-0063 describe the case; reading the missing commits from the host is
+  proposed as review item R-17.
+
+### Security
+
+- Go 1.27.4 (GO-2026-6859, net/http): an HTTP/1 server could crash from a race in `MaxBytesReader` header handling.
+  HallPass now builds and tests with Go 1.27.4 (`go.mod`, `tools/go.mod`, the container build image and the helper
+  images in the smoke and recovery scripts). govulncheck reported the vulnerability on Go 1.27.3.
 
 ## [0.7.4] - 2026-10-29
 
