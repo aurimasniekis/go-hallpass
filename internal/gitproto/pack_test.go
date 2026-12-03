@@ -272,6 +272,12 @@ func FuzzScanPack(f *testing.F) {
 	}
 	f.Add(commitPack([]byte(sha1Fixture.expand("tree {T}\n"+who+"\n\nroot\n")),
 		[]byte(sha1Fixture.expand("tree {T}\nparent {A}\n"+who+"\n\nchild\n"))))
+	// Thin packs: commits sent as deltas against objects outside the pack, or later in it.
+	old := commitObj(20, "old")
+	next := commitObj(20, "next", objectID(20, old))
+	f.Add(buildPack(20, refDelta(objectID(20, old), makeDelta(old, next))))
+	f.Add(buildPack(20, refDelta(objectID(20, old), makeDelta(old, next)), ofsDelta(0, makeDelta(next, old))))
+	f.Add(buildPack(20, refDelta(objectID(20, old), makeDelta(old, next)), plain(objCommit, old)))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		var fwd bytes.Buffer
 		g, trailer, err := ScanPack(bufio.NewReader(bytes.NewReader(b)), &fwd, 20)
@@ -282,6 +288,19 @@ func FuzzScanPack(f *testing.F) {
 			t.Fatal("forwarded bytes are not the consumed prefix")
 		}
 		_ = g.AncestryOf(strings.Repeat("1", 40), strings.Repeat("2", 40))
+		// ThinBases lists only objects the pack did not provide, within the caps, and only for a thin pack.
+		ids, ok := g.ThinBases(maxWants)
+		if (ok && len(ids) > maxWants) || (!ok && ids != nil) || !slices.IsSorted(ids) || (len(ids) > 0 && !g.Thin()) {
+			t.Fatalf("ThinBases = %d ids, %v; thin %v", len(ids), ok, g.Thin())
+		}
+		for i, id := range ids {
+			if _, inPack := g.parents[id]; inPack || len(id) != 40 || !validObjectID(id) || (i > 0 && ids[i-1] == id) {
+				t.Fatalf("ThinBases lists %q", id)
+			}
+		}
+		if res := g.res; res != nil && (res.cands > maxCandidates || res.candData > maxCandidateData || res.total > maxTotalCommitData || res.pending > res.cands) {
+			t.Fatalf("caps: %d candidates, %d bytes, %d total", res.cands, res.candData, res.total)
+		}
 	})
 }
 

@@ -3,6 +3,7 @@ package gitproto
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"crypto/sha1" //nolint:gosec // git object IDs: identification, not a security boundary (SHA-1 repositories)
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"strconv"
 )
 
@@ -22,6 +24,14 @@ const (
 	maxObjectSize      = 4 << 30 // larger objects (huge blobs) make the push refused rather than inspected
 	maxCommitBytes     = 1 << 20
 	maxTotalCommitData = 64 << 20
+	// Candidate deltas (REF_DELTAs of commit size whose base is missing, ADR-0064) are kept for ResolveWith within
+	// these caps, inside maxTotalCommitData.
+	maxCandidates    = 4096
+	maxCandidateData = 16 << 20
+	// A pack fetched from the host (FetchedBases) is read within these limits: the objects' declared sizes in total,
+	// and the object count. With "deepen 1" and "filter tree:0" the host sends one object per wanted ID.
+	maxFetchedInflate = 64 << 20
+	maxFetchedObjects = 4096
 )
 
 // Pack object types.
@@ -46,6 +56,39 @@ type CommitGraph struct {
 	// thin is true when some object was sent as a delta whose base is not a commit in the pack (normally an object
 	// only the host has): a thin pack.
 	thin bool
+	// res holds the retained candidate deltas still waiting for a base, for ResolveWith. It is nil when nothing waits.
+	res *resolver
+}
+
+// Object is an object fetched from the git host, offered to ResolveWith as a delta base. Type is the git object type
+// ("commit", "tree", "blob" or "tag"); Data is the object's content without the "&lt;type&gt; &lt;size&gt;\x00" header.
+type Object struct {
+	Type string
+	Data []byte
+}
+
+// candidate is a retained delta whose base was not available when it was read: a REF_DELTA whose base is not (yet) a
+// commit of the pack, or an OFS_DELTA whose base is such a candidate. off is its offset in the pack, so OFS_DELTAs
+// can chain on it once it is resolved.
+type candidate struct {
+	off   int64
+	delta []byte
+}
+
+// resolver rebuilds commits from deltas. Keys of waiting are "r&lt;hex id&gt;" for a REF_DELTA waiting for the object
+// with that ID and "o&lt;offset&gt;" for an OFS_DELTA waiting for the candidate at that pack offset.
+type resolver struct {
+	hashLen  int
+	byOffset map[int64][]byte  // resolved commits by pack offset, for offset deltas
+	byID     map[string][]byte // resolved commits by object ID, for ref deltas
+	waiting  map[string][]candidate
+	candOff  map[int64]bool // offsets of retained candidates
+	pending  int            // retained candidates not resolved yet
+	cands    int            // candidates ever retained (at most maxCandidates)
+	candData int            // their delta bytes (at most maxCandidateData)
+	total    int            // commit and candidate bytes kept (at most maxTotalCommitData)
+	// onCommit, when set (tests), sees every commit added to the graph with its content.
+	onCommit func(id string, data []byte)
 }
 
 // Thin reports whether the pack holds deltas whose base is not a commit in the pack (normally an object only the
@@ -132,10 +175,19 @@ func (t *byteTee) Read(p []byte) (int, error) {
 // ScanPack reads a pack from r and forwards every byte to w except the trailing checksum, which it returns: the caller
 // writes it only once it has decided to let the push through. Without the checksum the host refuses the pack and
 // applies no ref update. hashLen is 20 (SHA-1) or 32 (SHA-256).
+//
+// A REF_DELTA whose base is not a commit of the pack is kept as a candidate when its delta header says source and
+// result are commit-sized (within maxCandidates and maxCandidateData): ThinBases lists the bases they wait for, and
+// ResolveWith rebuilds them once those bases were fetched from the host. A REF_DELTA whose base comes later in the
+// pack is resolved when the base is read.
 func ScanPack(r *bufio.Reader, w io.Writer, hashLen int) (*CommitGraph, []byte, error) {
+	return scanPack(r, w, hashLen, nil)
+}
+
+func scanPack(r *bufio.Reader, w io.Writer, hashLen int, onCommit func(string, []byte)) (*CommitGraph, []byte, error) {
 	bw := bufio.NewWriterSize(w, 64<<10)
 	t := &byteTee{r: r, w: bw}
-	g, err := scanObjects(t, hashLen)
+	g, err := scanObjects(t, hashLen, scanLimits{maxObjects: maxPackObjects}, onCommit)
 	if ferr := bw.Flush(); err == nil {
 		err = ferr
 	}
@@ -149,6 +201,7 @@ func ScanPack(r *bufio.Reader, w io.Writer, hashLen int) (*CommitGraph, []byte, 
 	if _, err := io.ReadFull(r, trailer); err != nil {
 		return nil, nil, fmt.Errorf("%w: missing checksum", ErrPack)
 	}
+	g.endScan()
 	return g, trailer, nil
 }
 
@@ -159,12 +212,15 @@ func newHash(hashLen int) hash.Hash {
 	return sha1.New() //nolint:gosec // see import
 }
 
-type stored struct {
-	typ  int
-	data []byte
+// scanLimits bound a scan. maxObjects is the object count beyond which the graph is incomplete (pushed packs) or the
+// pack is refused (strict, fetched packs); maxInflate, when positive, bounds the declared sizes of all objects.
+type scanLimits struct {
+	maxObjects uint32
+	maxInflate uint64
+	strict     bool
 }
 
-func scanObjects(t *byteTee, hashLen int) (*CommitGraph, error) {
+func scanObjects(t *byteTee, hashLen int, lim scanLimits, onCommit func(string, []byte)) (*CommitGraph, error) {
 	var hdr [12]byte
 	if _, err := io.ReadFull(t, hdr[:]); err != nil {
 		return nil, fmt.Errorf("%w: header", ErrPack)
@@ -176,36 +232,59 @@ func scanObjects(t *byteTee, hashLen int) (*CommitGraph, error) {
 		return nil, fmt.Errorf("%w: version %d", ErrPack, v)
 	}
 	count := binary.BigEndian.Uint32(hdr[8:12])
-	g := &CommitGraph{parents: map[string][]string{}, complete: count <= maxPackObjects}
-	byOffset := map[int64]stored{} // resolved commits by pack offset, for offset deltas
-	byID := map[string][]byte{}    // resolved commits by object ID, for ref deltas
-	total := 0
+	if lim.strict && count > lim.maxObjects {
+		return nil, fmt.Errorf("%w: too many objects", ErrPack)
+	}
+	g := &CommitGraph{parents: map[string][]string{}, complete: count <= lim.maxObjects, res: &resolver{
+		hashLen: hashLen, byOffset: map[int64][]byte{}, byID: map[string][]byte{}, waiting: map[string][]candidate{},
+		candOff: map[int64]bool{}, onCommit: onCommit,
+	}}
+	res := g.res
+	var inflated uint64
 	for i := uint32(0); i < count; i++ {
 		start := t.off
 		typ, size, err := readObjectHeader(t)
 		if err != nil {
 			return nil, err
 		}
+		if lim.maxInflate > 0 {
+			if inflated += size; size > lim.maxInflate || inflated > lim.maxInflate {
+				return nil, fmt.Errorf("%w: objects too large", ErrPack)
+			}
+		}
 		var base []byte
 		baseKnown := false
+		waitKey := "" // for a delta whose base is not known yet but may become known: what it waits for
 		switch typ {
 		case objOfsDelta:
 			rel, err := readOfsDelta(t)
 			if err != nil {
 				return nil, err
 			}
-			if b, ok := byOffset[start-rel]; ok {
-				base, baseKnown = b.data, true
+			if b, ok := res.byOffset[start-rel]; ok {
+				base, baseKnown = b, true
+			} else if res.candOff[start-rel] {
+				waitKey = "o" + strconv.FormatInt(start-rel, 10)
 			}
 		case objRefDelta:
 			id := make([]byte, hashLen)
 			if _, err := io.ReadFull(t, id); err != nil {
 				return nil, fmt.Errorf("%w: delta base", ErrPack)
 			}
-			base, baseKnown = byID[hex.EncodeToString(id)]
+			hexID := hex.EncodeToString(id)
+			base, baseKnown = res.byID[hexID]
+			if !baseKnown {
+				waitKey = "r" + hexID
+			}
 		case objCommit, objTree, objBlob, objTag:
 		default:
 			return nil, fmt.Errorf("%w: object type %d", ErrPack, typ)
+		}
+		if waitKey != "" {
+			if err := res.retain(g, t, start, size, waitKey); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		keep := typ == objCommit || baseKnown
 		data, err := inflate(t, size, keep)
@@ -214,12 +293,7 @@ func scanObjects(t *byteTee, hashLen int) (*CommitGraph, error) {
 		}
 		if typ == objOfsDelta || typ == objRefDelta {
 			if !baseKnown {
-				// The base is not a pack commit: either not a commit at all, or a commit only the host has (thin
-				// pack). In the second case a pushed commit is missing from the graph.
-				if typ == objRefDelta {
-					g.complete, g.thin = false, true
-				}
-				continue
+				continue // an offset delta whose base is not a commit of the pack
 			}
 			if data, err = applyDelta(base, data); err != nil {
 				return nil, err
@@ -227,23 +301,220 @@ func scanObjects(t *byteTee, hashLen int) (*CommitGraph, error) {
 		} else if typ != objCommit {
 			continue
 		}
-		if total += len(data); total > maxTotalCommitData {
+		if _, err := g.addCommit(start, data); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+
+// retain reads a delta whose base is not available (yet) and keeps it as a candidate when it is commit-sized and the
+// caps allow; otherwise it is dropped and the commit it may hold is missing from the graph (a dropped REF_DELTA makes
+// the pack thin).
+func (res *resolver) retain(g *CommitGraph, t *byteTee, start int64, size uint64, key string) error {
+	drop := func() {
+		g.complete = false
+		if key[0] == 'r' {
+			g.thin = true
+		}
+	}
+	if size > maxCommitBytes {
+		_, err := inflate(t, size, false)
+		drop()
+		return err
+	}
+	delta, err := inflate(t, size, true)
+	if err != nil {
+		return err
+	}
+	src, dst, ok := deltaHeader(delta)
+	if !ok || src > maxCommitBytes || dst > maxCommitBytes || res.cands >= maxCandidates ||
+		res.candData+len(delta) > maxCandidateData || res.total+len(delta) > maxTotalCommitData {
+		drop() // not a commit, or beyond the caps: never resolved
+		return nil
+	}
+	res.cands++
+	res.pending++
+	res.candData += len(delta)
+	res.total += len(delta)
+	res.candOff[start] = true
+	res.waiting[key] = append(res.waiting[key], candidate{off: start, delta: delta})
+	return nil
+}
+
+// addCommit adds a commit read or rebuilt from the pack at offset off: its ID is computed from data, its parents are
+// read as git reads them, and the candidates waiting for it are resolved in turn. It returns the number of commits
+// added (this one and those rebuilt from it; a commit beyond maxTotalCommitData is not added), and an error wrapping
+// ErrPack when a waiting delta does not apply to its base: the pack is malformed and the host refuses it too. The other
+// deltas are still resolved.
+func (g *CommitGraph) addCommit(off int64, data []byte) (int, error) {
+	res := g.res
+	type job struct {
+		off  int64
+		data []byte // a commit to add
+	}
+	queue := []job{{off, data}}
+	added := 0
+	var firstErr error
+	for len(queue) > 0 {
+		j := queue[0]
+		queue = queue[1:]
+		if res.total+len(j.data) > maxTotalCommitData {
 			g.complete = false
 			continue
 		}
-		id := objectID(hashLen, data)
-		byOffset[start] = stored{typ: objCommit, data: data}
-		byID[id] = data
-		ps, ok := commitParents(data, hashLen)
-		if !ok {
+		res.total += len(j.data)
+		added++
+		id := objectID(res.hashLen, j.data)
+		res.byOffset[j.off] = j.data
+		res.byID[id] = j.data
+		if res.onCommit != nil {
+			res.onCommit(id, j.data)
+		}
+		if ps, ok := commitParents(j.data, res.hashLen); ok {
+			g.parents[id] = ps
+		} else {
 			// git would read this commit's parents differently, or not at all: leave it out of the graph, so any
 			// proof through it is Unknown and the update is refused.
 			g.complete = false
+		}
+		for _, key := range []string{"o" + strconv.FormatInt(j.off, 10), "r" + id} {
+			for _, c := range res.waiting[key] {
+				res.pending--
+				out, err := applyDelta(j.data, c.delta)
+				if err != nil {
+					firstErr = cmp.Or(firstErr, err)
+					continue
+				}
+				queue = append(queue, job{c.off, out})
+			}
+			delete(res.waiting, key)
+		}
+	}
+	return added, firstErr
+}
+
+// endScan records what the scan could not resolve. A REF_DELTA still waiting for its base makes the pack thin and the
+// graph incomplete. The commits read so far are not needed any more: candidates still waiting can only resolve
+// against fetched bases or against each other.
+func (g *CommitGraph) endScan() {
+	res := g.res
+	for key := range res.waiting {
+		if key[0] == 'r' {
+			g.thin = true
+		}
+	}
+	if res.pending > 0 {
+		g.complete = false
+	}
+	if res.pending == 0 {
+		g.res = nil
+		return
+	}
+	res.byOffset, res.byID = map[int64][]byte{}, map[string][]byte{}
+}
+
+// ThinBases returns the IDs (lower-case hex, sorted) of the objects that retained candidate deltas wait for: objects
+// that are neither in the pack nor rebuilt from it, normally commits only the host has. ok is false, and ids nil, when
+// there are more than max of them (at most 256): then none should be fetched. Tree and blob bases are listed too,
+// since a delta does not name its type; ResolveWith only uses commits. A candidate based on another candidate that
+// itself waits for a fetched base is listed with an ID the host does not have.
+func (g *CommitGraph) ThinBases(max int) (ids []string, ok bool) {
+	if max <= 0 || max > maxWants {
+		max = maxWants
+	}
+	if g.res == nil {
+		return nil, true
+	}
+	for key := range g.res.waiting {
+		if key[0] == 'r' {
+			ids = append(ids, key[1:])
+		}
+	}
+	if len(ids) > max {
+		return nil, false
+	}
+	slices.Sort(ids)
+	return ids, true
+}
+
+// ResolveWith rebuilds retained candidate deltas with bases fetched from the git host and adds the commits to the
+// graph. bases maps an object ID (lower-case hex) to the object; each one is used only if it is one of the IDs
+// ThinBases lists, its type is commit, it is at most maxCommitBytes and its content hashes to its ID (SHA-1 or
+// SHA-256, as the pack). Anything else is ignored: a host can make the proof fail, never make it succeed wrongly.
+//
+// Resolution runs to a fixed point: deltas on a fetched base, then deltas whose base is a commit rebuilt from them
+// (REF_DELTA by ID or OFS_DELTA by offset). The rebuilt commits get IDs computed from their content and parents read
+// with the git-equivalent parser; fetched bases themselves never become graph nodes, so AncestryOf still proves a
+// parent chain of pushed commits. It returns the number of commits rebuilt, and an error (wrapping ErrPack) when a
+// delta does not apply to its verified base: the host would refuse such a pack too. Not safe for concurrent use.
+func (g *CommitGraph) ResolveWith(bases map[string]Object) (int, error) {
+	if g.res == nil {
+		return 0, nil
+	}
+	res := g.res
+	ids := make([]string, 0, len(bases))
+	for id := range bases {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids) // deterministic order, so the same input gives the same graph and budget use
+	resolved := 0
+	var firstErr error
+	for _, id := range ids {
+		obj := bases[id]
+		waiting, ok := res.waiting["r"+id]
+		if !ok || obj.Type != "commit" || len(obj.Data) > maxCommitBytes || len(id) != 2*res.hashLen ||
+			objectID(res.hashLen, obj.Data) != id {
 			continue
 		}
-		g.parents[id] = ps
+		delete(res.waiting, "r"+id)
+		for _, c := range waiting {
+			res.pending--
+			out, err := applyDelta(obj.Data, c.delta)
+			if err != nil {
+				firstErr = cmp.Or(firstErr, err)
+				continue
+			}
+			n, err := g.addCommit(c.off, out)
+			resolved += n
+			if err != nil {
+				firstErr = cmp.Or(firstErr, err)
+			}
+		}
 	}
-	return g, nil
+	return resolved, firstErr
+}
+
+// FetchedBases reads a pack fetched from the git host (gitproto.FetchCommits) and returns the commits among wants,
+// keyed by their ID computed from content. The pack must be self-contained: its deltas are resolved against objects
+// of the same pack only, in any order. Its checksum is verified, objects are bounded (maxCommitBytes for kept data,
+// maxFetchedInflate for all declared sizes, maxFetchedObjects), and anything that is not a wanted commit is dropped.
+// ResolveWith verifies the returned objects again.
+func FetchedBases(pack []byte, hashLen int, wants []string) (map[string]Object, error) {
+	if len(pack) < 12+hashLen {
+		return nil, fmt.Errorf("%w: truncated", ErrPack)
+	}
+	body := pack[:len(pack)-hashLen]
+	h := newHash(hashLen)
+	_, _ = h.Write(body)
+	if !bytes.Equal(h.Sum(nil), pack[len(body):]) {
+		return nil, fmt.Errorf("%w: checksum", ErrPack)
+	}
+	t := &byteTee{r: bufio.NewReader(bytes.NewReader(body)), w: bufio.NewWriter(io.Discard)}
+	g, err := scanObjects(t, hashLen, scanLimits{maxObjects: maxFetchedObjects, maxInflate: maxFetchedInflate, strict: true}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if t.off != int64(len(body)) {
+		return nil, fmt.Errorf("%w: trailing data", ErrPack)
+	}
+	out := map[string]Object{}
+	for _, id := range wants {
+		if data, ok := g.res.byID[id]; ok {
+			out[id] = Object{Type: "commit", Data: data}
+		}
+	}
+	return out, nil
 }
 
 func objectID(hashLen int, commit []byte) string {
@@ -346,7 +617,8 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 	if err != nil || dstSize > maxCommitBytes {
 		return nil, fmt.Errorf("%w: delta size", ErrPack)
 	}
-	out := make([]byte, 0, dstSize)
+	// Grow with the output rather than trusting the declared size: a delta of a few bytes may declare 1 MiB.
+	out := make([]byte, 0, min(dstSize, 64<<10))
 	for r.Len() > 0 {
 		cmd, _ := r.ReadByte()
 		if cmd&0x80 != 0 {
@@ -392,6 +664,17 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: delta result size", ErrPack)
 	}
 	return out, nil
+}
+
+// deltaHeader reads the source and result sizes a delta declares.
+func deltaHeader(delta []byte) (src, dst uint64, ok bool) {
+	r := bytes.NewReader(delta)
+	src, err := deltaSize(r)
+	if err != nil {
+		return 0, 0, false
+	}
+	dst, err = deltaSize(r)
+	return src, dst, err == nil
 }
 
 func deltaSize(r io.ByteReader) (uint64, error) {
