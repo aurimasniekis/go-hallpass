@@ -57,20 +57,23 @@ export function toGitProfileInput(v: GitProfileFormValues, base?: GitRules) {
   delete git.lfs;
   delete git.push;
   delete git.thin_push_bases;
+  // Like the git block, the lfs block starts from the stored one so its unknown subfields survive a save.
   const maxObject = Math.round((v.lfs_max_object_mib ?? 0) * MIB);
   const maxBatches = v.lfs_max_batches ?? 0;
-  if (v.lfs_enabled || maxObject > 0 || maxBatches > 0) {
-    const lfs: GitLFSRules = { ...base?.lfs, enabled: v.lfs_enabled };
-    if (maxObject > 0) {
-      lfs.max_object_bytes = maxObject;
-    } else {
-      delete lfs.max_object_bytes;
-    }
-    if (maxBatches > 0) {
-      lfs.max_batches = maxBatches;
-    } else {
-      delete lfs.max_batches;
-    }
+  const lfs: GitLFSRules = { ...base?.lfs, enabled: v.lfs_enabled };
+  if (maxObject > 0) {
+    lfs.max_object_bytes = maxObject;
+  } else {
+    delete lfs.max_object_bytes;
+  }
+  if (maxBatches > 0) {
+    lfs.max_batches = maxBatches;
+  } else {
+    delete lfs.max_batches;
+  }
+  // Only enabled is left in lfs when the form sets nothing and the stored block has no other subfields:
+  // then the block is omitted, as before.
+  if (Object.keys(lfs).length > 1 || v.lfs_enabled) {
     git.lfs = lfs;
   }
   if (v.write) {

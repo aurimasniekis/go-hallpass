@@ -116,6 +116,18 @@ describe('git profile form', () => {
     expect(kept.git.lfs).toEqual({ enabled: false, max_batches: 4 });
   });
 
+  it('keeps unknown git.lfs subfields when LFS is off and no limits are set', () => {
+    const base = {
+      repos: ['a/b'],
+      lfs: { enabled: true, future_lfs_field: { keep: 'me' } },
+    } as unknown as Role['git'];
+    const body = toGitProfileInput(
+      { ...GIT_PROFILE_DEFAULTS, alias: 'a', repos: ['a/b'], lfs_enabled: false },
+      base,
+    );
+    expect(body.git.lfs).toEqual({ enabled: false, future_lfs_field: { keep: 'me' } });
+  });
+
   it('preserves git fields the form does not edit when saving', () => {
     const base = {
       repos: ['a/b'],
