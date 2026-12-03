@@ -1,6 +1,6 @@
 # Git LFS through the git gateway (R-18)
 
-> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.0. Security-relevant: HallPass would move repository content
+> **Status: accepted (2026-11-30, operator review), not yet implemented.** T0 (GitHub) is done, 2026-12-01; T1 (the clear refusal) is done, released in 0.8.1. Security-relevant: HallPass would move repository content
 > outside git packs and make HTTPS requests to URLs the git host chooses.
 > Decision record: [DECISIONS.md ADR-0065](../DECISIONS.md#adr-0065--git-lfs-through-the-git-gateway-security-relevant-change)
 > (review item R-18). Background: ADR-0047 (git remotes), ADR-0060 (API targets), ADR-0062 (profile in the SSH user).
@@ -275,7 +275,7 @@ advertised in the first version.
 | Task | Content | Depends on | Ships in |
 |---|---|---|---|
 | T0 | Spike (also: what `transfer` git-lfs 3.x sends over SSH): against a disposable repository on each target host, capture the `git-lfs-authenticate` answer, batch response shape, storage host names, redirect behaviour, whether a deploy key works for upload/download, and server-side OID verification. Recorded in git-lfs.md 'T0 findings'; the raw output stays outside the repository (it contains repository identifiers). | — | **done** for GitHub (2026-12-01, T0 findings); other hosts when they are added |
-| T1 (**done**, #23, released in 0.8.0) | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
+| T1 (**done**, #23, released in 0.8.1) | Clear refusal: `ParseCommand` recognizes `git-lfs-transfer`/`git-lfs-authenticate` and answers `Git LFS is not supported through this gateway yet` (exit 81, no host contact) instead of the grammar's `exec` hint. Unit and e2e tests. Docs: agent guide, operators' git page (with the `GIT_LFS_SKIP_SMUDGE` note). | — | patch release |
 | T2 | `internal/gitproto/lfs`: pkt-line protocol server for the agent side (negotiation without the `locking` capability, batch, get/put/verify, quit), bounded parsers, fuzz targets; require `transfer=ssh` and `hash-algo=sha256` (answered by T0, git-lfs 3.8.0; re-check on other 3.x versions). No network. | — | minor release |
 | T3 | LFS client: upstream `git-lfs-authenticate` over the profile's SSH connection, batch client, streaming transfers with hashing, URL checks and the egress guard (§3.2), token renewal. Tests against a local LFS reference server, including: a redirect to another host drops the host-issued headers and re-checks `lfs.hosts` and the egress guard; a name that resolves public at check time and internal at dial time is refused (DNS rebinding, check on the resolved IP). | T0 | minor release |
 | T4 | Wiring in `internal/sshproxy`: profile choice and capability per operation, `git.lfs` profile rules (inventory, migration, REST API, web UI), config keys, limits, enforcer termination, recording events and metrics. | T1–T3 | minor release |

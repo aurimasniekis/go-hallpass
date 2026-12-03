@@ -12,15 +12,16 @@ agent JSON schemas, the recording format and the database schema).
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
 > [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
 
-0.8.0 was tagged but never published: the release image scan stopped it on the golang.org/x/net vulnerability below. Its changes ship in this release; see the 0.8.0 section.
+0.8.0 was tagged but never published: the release image scan stopped it on the golang.org/x/net vulnerability below. Its
+changes ship in this release; see the 0.8.0 section.
 
 ### Security
 
 - Dependency `golang.org/x/net` is bumped from v0.61.0 to v0.62.0, fixing CVE-2026-78661 (HIGH): a denial of service
   through crafted HTML in `golang.org/x/net/html`.
 - Dependency `github.com/klauspost/compress` is bumped from v1.20.1 to v1.20.2, fixing GO-2026-6865 /
-  GHSA-fpmh-frq8-7rj8 (a zstd panic on two-block frames). It is linked in through the NATS client; HallPass does not call
-  the affected code.
+  GHSA-fpmh-frq8-7rj8 (a zstd panic on two-block frames). It is linked in through the NATS client; HallPass does not
+  call the affected code.
 
 ## [0.8.0] - 2026-12-03
 
