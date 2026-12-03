@@ -122,6 +122,9 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	if graph.Thin() && !allFastForward() && !p.anyNotFastForward(graph, pc.Updates, checks) {
 		bf = p.proveThin(ctx, s, reg, t, up, graph, hashLen, allFastForward)
 		bytesFetched.Add(bf.bytes)
+		if h := AfterBaseFetchTestHook.Load(); h != nil {
+			(*h)()
+		}
 		// The trailer is withheld for at most one timeout: a proof that arrived after the deadline is not used. This is
 		// the last deadline check before the checksum is written (only the event append follows).
 		if bf.result == metrics.BaseFetchProven && !bf.deadline.IsZero() && time.Now().After(bf.deadline) {
@@ -168,6 +171,10 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	}
 	return br, true
 }
+
+// AfterBaseFetchTestHook is a test seam: when set, it runs after a base fetch returned and before the result is
+// decided on, so a test can let the fetch deadline pass after the bases resolved. Never set in production.
+var AfterBaseFetchTestHook atomic.Pointer[func()]
 
 // refusePush tells the agent why, records the refusal and ends the session without letting the push complete.
 func (p *Proxy) refusePush(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, updates, refused []map[string]any, msg string,
