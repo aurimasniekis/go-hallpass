@@ -568,6 +568,10 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		res.Reason, res.Err, res.Detail = "destination_error", waitErr, "destination connection lost"
 	}
 	_ = rec.Exit(res.ExitStatus, res.ExitSignal)
+	if !t.quiesce() { // a push refusal may still be written (the destination can end during a base fetch)
+		res.Delivered = true
+		return res
+	}
 	_ = s.Agent.CloseWrite()
 	if res.ExitSignal != "" {
 		_, _ = s.Agent.SendRequest("exit-signal", false, ExitSignalPayload(res.ExitSignal, false, ""))
@@ -652,6 +656,50 @@ type terminator struct {
 	done     bool
 	notified chan struct{}          // closed when the termination notice has been written
 	extra    map[io.Closer]struct{} // more destination connections of this channel (a thin-push fallback dial)
+	writers  sync.WaitGroup         // gateway messages being written to the agent (say)
+}
+
+// say writes a gateway message to the agent unless the channel is being finished. x/crypto channels do not allow a
+// write concurrent with CloseWrite, so quiesce waits for messages in flight before the channel is closed.
+func (t *terminator) say(msg string) {
+	t.mu.Lock()
+	if t.done || t.notify == nil {
+		t.mu.Unlock()
+		return
+	}
+	t.writers.Add(1)
+	t.mu.Unlock()
+	defer t.writers.Done()
+	t.notify(msg)
+}
+
+// quiesce marks the channel finished, so no new message is written, and waits for messages in flight and the
+// termination notice. It reports false, after closing the agent channel, when they did not end within 2 s (a stalled
+// agent window must not hold the session open), and also when the channel was already finished.
+func (t *terminator) quiesce() bool {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		return false
+	}
+	t.done = true
+	notified := t.notified
+	t.mu.Unlock()
+	idle := make(chan struct{})
+	go func() {
+		t.writers.Wait()
+		if notified != nil {
+			<-notified
+		}
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return true
+	case <-time.After(2 * time.Second):
+		_ = t.agent.Close()
+		return false
+	}
 }
 
 // attach makes c end with the channel. It reports false, and closes c, when the channel has already ended.
@@ -728,23 +776,10 @@ func (t *terminator) reason() string {
 
 // finish sends the gateway exit code to the agent and closes its channel.
 func (t *terminator) finish(code int) {
-	t.mu.Lock()
-	if t.done {
-		t.mu.Unlock()
+	// The notice and push refusals are written to the agent channel from other goroutines; x/crypto channels do not
+	// allow a concurrent write and CloseWrite, so wait for them (bounded).
+	if !t.quiesce() {
 		return
-	}
-	t.done = true
-	notified := t.notified
-	t.mu.Unlock()
-	// The notice is written to the agent channel from another goroutine; x/crypto channels do not allow a concurrent
-	// write and CloseWrite, so wait for it (bounded: a stalled agent window must not hold the session open).
-	if notified != nil {
-		select {
-		case <-notified:
-		case <-time.After(2 * time.Second):
-			_ = t.agent.Close()
-			return
-		}
 	}
 	_ = t.agent.CloseWrite()
 	_, _ = t.agent.SendRequest("exit-status", false, ExitStatusPayload(uint32(code))) //nolint:gosec // small constant

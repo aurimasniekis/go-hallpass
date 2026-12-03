@@ -50,7 +50,7 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 		if errors.Is(err, gitproto.ErrSignedPush) {
 			msg = err.Error()
 		}
-		s.Notify("push refused: " + msg)
+		t.say("push refused: " + msg)
 		_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvGitPushRefused, "", map[string]any{"repo": s.Git.Repo, "error": msg})
 		t.refuse("git_push_refused")
 		return nil, false
@@ -69,7 +69,7 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	if denied := s.Git.Push.CheckAll(pc.Updates); len(denied) > 0 {
 		refused := make([]map[string]any, 0, len(denied))
 		for _, d := range denied {
-			s.Notify("push refused: " + d.Ref + ": " + d.Reason)
+			t.say("push refused: " + d.Ref + ": " + d.Reason)
 			refused = append(refused, map[string]any{"ref": d.Ref, "reason": d.Reason})
 		}
 		_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvGitPushRefused, "", map[string]any{"repo": s.Git.Repo, "updates": updates, "refused": refused})
@@ -162,11 +162,11 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 func (p *Proxy) refusePush(ctx context.Context, s *Session, reg *access.ChannelReg, t *terminator, updates, refused []map[string]any, msg string,
 	bf *baseFetch) (io.Reader, bool) {
 	for _, r := range refused {
-		s.Notify("push refused: " + r["ref"].(string) + ": " + r["reason"].(string))
+		t.say("push refused: " + r["ref"].(string) + ": " + r["reason"].(string))
 	}
 	data := map[string]any{"repo": s.Git.Repo, "updates": updates}
 	if msg != "" {
-		s.Notify("push refused: " + msg)
+		t.say("push refused: " + msg)
 		data["error"] = msg
 	}
 	if refused != nil {
