@@ -147,6 +147,30 @@ func TestRevalidateGit(t *testing.T) {
 			t.Fatalf("RevalidateGit = %v, want ErrStorageUnavailable", err)
 		}
 	})
+	// An LFS channel is never revalidated (the LFS path does not fetch bases); the entry guard refuses it even when
+	// every other check would pass, so the input is made valid first (LFS opted in, capabilities held).
+	t.Run("LFS service or operation", func(t *testing.T) {
+		f := newFx(t)
+		reg, in := f.gitPush(readWrite)
+		f.updateRole(inventory.RoleInput{Git: &inventory.GitRules{Repos: []string{"acme/*"}, Push: gitproto.RefRules{Branches: []string{"**"}},
+			LFS: &inventory.GitLFSRules{Enabled: true}}})
+		if _, err := f.svc.RevalidateGit(f.ctx, reg, in, inventory.CapGitRead); err != nil {
+			t.Fatalf("control: RevalidateGit = %v", err)
+		}
+		for _, c := range []struct{ name, svc, op string }{
+			{"lfs service", gitproto.LFSTransfer, gitproto.LFSDownload},
+			{"lfs service upload", gitproto.LFSTransfer, gitproto.LFSUpload},
+			{"lfs service without operation", gitproto.LFSTransfer, ""},
+			{"lfs operation on upload-pack", gitproto.UploadPack, gitproto.LFSDownload},
+			{"lfs operation on receive-pack", gitproto.ReceivePack, gitproto.LFSUpload},
+		} {
+			lin := in
+			lin.GitService, lin.GitLFSOperation = c.svc, c.op
+			if _, err := f.svc.RevalidateGit(f.ctx, reg, lin, inventory.CapGitRead); !errors.Is(err, ErrNotFoundOrForbidden) {
+				t.Fatalf("%s: RevalidateGit = %v, want ErrNotFoundOrForbidden", c.name, err)
+			}
+		}
+	})
 	t.Run("another channel's input", func(t *testing.T) {
 		f := newFx(t)
 		reg, in := f.gitPush(readWrite)

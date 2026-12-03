@@ -41,6 +41,12 @@ jobs:
         run: make sqlc-check
       - name: analyzer tests
         run: make tools-test
+      - name: git-lfs for the Git LFS end-to-end tests
+        # The ubuntu-24.04 image ships git-lfs; install it when it does not, so the tests (which fail instead of
+        # skipping when CI is set and git-lfs is missing) always run with the real client.
+        run: |
+          command -v git-lfs >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; }
+          git lfs version
       - name: race tests
         # The race detector slows SQLite transactions several-fold on shared runners; the 100 ms write-transaction guard is
         # still enforced by the non-race coverage run below.

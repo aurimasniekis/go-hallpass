@@ -61,7 +61,31 @@ type GitRules struct {
 	Push  gitproto.RefRules `json:"push"`
 	// ThinPushBases opts the profile into thin-pack push bases (ADR-0064). Absent in stored JSON means false.
 	ThinPushBases bool `json:"thin_push_bases,omitempty"`
+	// LFS opts the profile into Git LFS (ADR-0065): download with git-read, upload with git-write. Absent in stored
+	// JSON means off.
+	LFS *GitLFSRules `json:"lfs,omitempty"`
 }
+
+// GitLFSRules are a git access profile's Git LFS settings (docs/security/git-lfs.md §3.3).
+type GitLFSRules struct {
+	Enabled bool `json:"enabled"`
+	// MaxObjectBytes lowers the gateway's git.lfs.max_object_bytes for this profile; 0 uses the gateway's limit.
+	MaxObjectBytes int64 `json:"max_object_bytes,omitempty"`
+	// MaxBatches lowers the gateway's git.lfs.max_batches_per_channel for this profile; 0 uses the gateway's limit.
+	MaxBatches int `json:"max_batches,omitempty"`
+}
+
+// Bounds of GitLFSRules.MaxObjectBytes (the gateway-wide limit's bounds; the effective limit is the lower of the two).
+const (
+	MinLFSObjectBytes int64 = 1 << 20
+	MaxLFSObjectBytes int64 = 64 << 30
+)
+
+// MaxLFSBatches bounds GitLFSRules.MaxBatches (the gateway-wide limit's bound).
+const MaxLFSBatches = 10000
+
+// LFSEnabled reports whether the profile opted into Git LFS.
+func (g *GitRules) LFSEnabled() bool { return g != nil && g.LFS != nil && g.LFS.Enabled }
 
 // Limits for git rules.
 const (
@@ -106,6 +130,12 @@ func validateGitRules(v *apperr.Validation, r *Role) {
 	}
 	if r.Has(CapGitWrite) && !pushRules {
 		v.Add("git.push", "git-write needs at least one branch or tag pattern")
+	}
+	if l := r.Git.LFS; l != nil && (l.MaxBatches < 0 || l.MaxBatches > MaxLFSBatches) {
+		v.Add("git.lfs.max_batches", "must be 0 (the gateway's limit) or within 1..%d", MaxLFSBatches)
+	}
+	if l := r.Git.LFS; l != nil && l.MaxObjectBytes != 0 && (l.MaxObjectBytes < MinLFSObjectBytes || l.MaxObjectBytes > MaxLFSObjectBytes) {
+		v.Add("git.lfs.max_object_bytes", "must be 0 (the gateway's limit) or within %d..%d", MinLFSObjectBytes, MaxLFSObjectBytes)
 	}
 }
 
@@ -232,6 +262,10 @@ func applyRoleInput(r *Role, in RoleInput) {
 	if in.Git != nil {
 		g := *in.Git
 		g.Repos = normalizeList(g.Repos)
+		if g.LFS != nil {
+			l := *g.LFS
+			g.LFS = &l
+		}
 		r.Git = &g
 	}
 	if in.API != nil {

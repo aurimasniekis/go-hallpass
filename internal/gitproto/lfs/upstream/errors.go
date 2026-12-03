@@ -12,6 +12,18 @@ import (
 type upstreamError struct {
 	status *lfs.StatusError
 	cause  error
+	// host is the validated host name a policy refusal (lfs.hosts) names, for the caller's records.
+	host string
+}
+
+// RefusedHost returns the host name of a URL that err refused because it is not in the git remote's lfs.hosts
+// ("" for any other error). The name is validated; it lets the recorder show the operator which host to review.
+func RefusedHost(err error) string {
+	var ue *upstreamError
+	if errors.As(err, &ue) {
+		return ue.host
+	}
+	return ""
 }
 
 func (e *upstreamError) Error() string {

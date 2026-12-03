@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/aurimasniekis/go-hallpass/internal/config"
+	"github.com/aurimasniekis/go-hallpass/internal/sshproxy"
 )
 
 // Negative end-to-end cases of the thin-push base fetch (docs/security/thin-push-bases.md §6.2, task T5): refusal
 // paths that need a hung or hostile host, slot exhaustion, a real non-fast-forward, or access ending during the fetch.
-// Waits are on channels or bounded polls of the event log; the one deadline the busy tests rely on is documented there.
+// Waits are on channels or bounded polls of the event log; the busy test holds a slot with sshproxy.SlotHeldTestHook and
+// relies on the waiter's own (short) fetch timeout.
 
 type pushResult struct {
 	out  string
@@ -92,24 +94,20 @@ func (e *thinPushEnv) refusalOf() map[string]any {
 	return bf
 }
 
-// hangingUpload makes the host answer the capability advertisement and then never answer the fetch. When hold is nil it
-// ends when the gateway closes the session; otherwise it ignores the close and returns only when hold is closed, so the
-// gateway has to give up on its own (the abort grace). started is closed when the fetch begins.
-func hangingUpload(started chan struct{}, hold chan struct{}) func(io.Reader, io.Writer) uint32 {
+// hangingUpload makes the host answer the capability advertisement and then never answer the fetch. It
+// ends when the gateway closes the session. started is closed when the fetch begins.
+func hangingUpload(started chan struct{}) func(io.Reader, io.Writer) uint32 {
 	var once sync.Once
 	return func(stdin io.Reader, stdout io.Writer) uint32 {
 		_, _ = io.WriteString(stdout, v2Advert)
 		once.Do(func() { close(started) })
-		if hold != nil {
-			<-hold
-			return 0
-		}
 		_, _ = io.Copy(io.Discard, stdin)
 		return 0
 	}
 }
 
-// Access that ends while the base fetch is in flight ends the channel promptly (the enforcer closes the connection),
+// Access that ends while the base fetch is in flight ends the channel promptly (by the enforcer, or, for a revoked
+// key, by the front closing the connection, which ends the channel as well: that case does not isolate the enforcer),
 // the ref is unchanged and the refusal is recorded with the channel's end reason; nothing lands afterwards.
 func TestGatewayGitPushThinPackAccessEndsDuringFetch(t *testing.T) {
 	cases := []struct {
@@ -139,7 +137,7 @@ func TestGatewayGitPushThinPackAccessEndsDuringFetch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setupThinPush(t, thinPushOpts{optIn: true})
 			started := make(chan struct{})
-			e.hooks.Store(&thinPushHooks{uploadPack: hangingUpload(started, nil)})
+			e.hooks.Store(&thinPushHooks{uploadPack: hangingUpload(started)})
 			done := e.pushAsync("origin", "HEAD:main")
 			waitFor(t, started, "the base fetch")
 			t0 := time.Now()
@@ -175,9 +173,8 @@ func TestGatewayGitPushThinPackAccessEndsDuringFetch(t *testing.T) {
 }
 
 // A failed fetch (here a host that hangs until the timeout, and one that sends too much) gives its slot back: with the
-// per-agent cap at 1 and the gateway semaphore at 1, the next thin push by the same agent is proven. (Refusing a push
-// with the busy result while another fetch holds the slot is covered by the sshproxy slot tests: the holder's own
-// timeout always ends before a waiter's, so a stable end-to-end case cannot hold a slot past a waiter's deadline.)
+// per-agent cap at 1 and the gateway semaphore at 1, the next thin push by the same agent is proven. (The busy result
+// is TestGatewayGitPushThinPackBusy.)
 func TestGatewayGitPushThinPackSlotReleasedAfterFailedFetch(t *testing.T) {
 	e := setupThinPush(t, thinPushOpts{optIn: true, tweaks: []func(*config.Config){func(c *config.Config) {
 		c.Git.ThinPushBases.MaxConcurrent, c.Git.ThinPushBases.MaxConcurrentPerAgent = 1, 1
@@ -185,7 +182,7 @@ func TestGatewayGitPushThinPackSlotReleasedAfterFailedFetch(t *testing.T) {
 		c.Git.ThinPushBases.MaxFetchBytes = 64 << 10
 	}}})
 	started := make(chan struct{})
-	e.hooks.Store(&thinPushHooks{uploadPack: hangingUpload(started, nil)})
+	e.hooks.Store(&thinPushHooks{uploadPack: hangingUpload(started)})
 	out, code := e.push("origin", "HEAD:main")
 	e.refusedThin(out, code, "timeout")
 	e.hooks.Store(&thinPushHooks{uploadPack: func(stdin io.Reader, stdout io.Writer) uint32 {
@@ -266,4 +263,69 @@ func writeAgentFile(e *thinPushEnv, name, content string) error {
 	}
 	e.run("add", name)
 	return nil
+}
+
+// A push that cannot get a fetch slot before its own timeout is refused with the busy result, withheld for at most that
+// timeout, and the slots stay accounted for: once the holder is done, the next push by the agent is proven. The holder
+// is kept past the waiter's deadline by sshproxy.SlotHeldTestHook (a real holder always ends first).
+func TestGatewayGitPushThinPackBusy(t *testing.T) {
+	cases := []struct {
+		name             string
+		global, perAgent int
+	}{
+		{"per-agent cap", 4, 1},
+		{"gateway cap", 1, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const timeout = time.Second
+			e := setupThinPush(t, thinPushOpts{optIn: true, tweaks: []func(*config.Config){func(c *config.Config) {
+				c.Git.ThinPushBases.MaxConcurrent, c.Git.ThinPushBases.MaxConcurrentPerAgent = tc.global, tc.perAgent
+				c.Git.ThinPushBases.Timeout = config.Duration(timeout)
+			}}})
+			held, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			hook := func() {
+				first := false
+				once.Do(func() { first = true })
+				if first {
+					close(held)
+					<-release
+				}
+			}
+			sshproxy.SlotHeldTestHook.Store(&hook)
+			var unhold sync.Once
+			freeHolder := func() { unhold.Do(func() { close(release) }) }
+			t.Cleanup(func() { sshproxy.SlotHeldTestHook.Store(nil); freeHolder() }) // a failed test must not leave the holder blocked
+
+			first := e.pushAsync("origin", "HEAD:main")
+			waitFor(t, held, "the first push to hold its slot")
+			t0 := time.Now()
+			out, code := e.push("origin", "HEAD:main")
+			if d := time.Since(t0); d > timeout+5*time.Second {
+				t.Fatalf("the busy push took %v with a %v fetch timeout", d, timeout)
+			}
+			if code == 0 || !strings.Contains(out, "hallpass: push refused: refs/heads/main: cannot prove a fast-forward") {
+				t.Fatalf("busy push: %d %s", code, out)
+			}
+			if got := e.hostRef("main"); got != e.old {
+				t.Fatalf("main moved on the host to %q", got)
+			}
+			if bf := e.awaitEvent("git.push_refused", "\"result\":\"busy\""); bf["base_fetch"].(map[string]any)["resolved"] != float64(0) {
+				t.Fatalf("busy refusal = %v, want nothing resolved", bf)
+			}
+			if n := e.uploadPacks(); n != 0 {
+				t.Fatalf("host ran git-upload-pack %d times while the slot was held: %v", n, e.host.Commands())
+			}
+
+			freeHolder()
+			if r := waitPush(t, first, 15*time.Second, "the first push"); r.code == 0 {
+				t.Fatalf("the holder landed after its deadline passed: %s", r.out)
+			}
+			// The slots are free again.
+			sshproxy.SlotHeldTestHook.Store(nil)
+			out, code = e.push("origin", "HEAD:main")
+			e.provenThin(out, code, false)
+		})
+	}
 }

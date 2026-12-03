@@ -111,6 +111,15 @@ The `result` values, and the same values in the `base_fetch.result` field of the
 | `session_refused` | The host refused a second session, and the fallback connection could not be opened. |
 | `error` | Any other failure, including a channel that ended while the bases were being resolved. |
 
+### Git LFS
+
+R-18 (ADR-0065). Recorded for `git-lfs-transfer` channels; `verify-object` commands are not counted.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `hallpass_git_lfs_objects_total` | counter | `operation` = `download`, `upload`, `other`; `result` = `ok`, `refused`, `mismatch`, `host_error`, `limit`, `timeout`, `aborted`, `other` | LFS object transfers by result. |
+| `hallpass_git_lfs_bytes_total` | counter | `operation`, `result` as above | Object bytes moved on the agent's side. |
+
 ### Access lifecycle and enforcement
 
 | Metric | Type | Labels | Meaning |

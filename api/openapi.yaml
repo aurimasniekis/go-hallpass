@@ -2492,6 +2492,7 @@ components:
         created_at: {$ref: "#/components/schemas/Timestamp"}
         updated_at: {$ref: "#/components/schemas/Timestamp"}
         active_host_identities: {type: integer}
+        git: {$ref: "#/components/schemas/GitRemote"}
         deleted_at: {allOf: [{$ref: "#/components/schemas/Timestamp"}], description: "Set when the server was deleted; alias is then the name it had."}
         api: {$ref: "#/components/schemas/APITarget"}
     APITarget:
@@ -2580,6 +2581,7 @@ components:
         groups: {type: array, items: {type: string}}
         labels: {type: object, additionalProperties: {type: string}}
         api: {$ref: "#/components/schemas/APITarget"}
+        git: {$ref: "#/components/schemas/GitRemote"}
     Role:
       type: object
       required: [id, server_id, alias, remote_user, capabilities, default_duration, max_duration, recording_mode, enabled, version]
@@ -2637,6 +2639,34 @@ components:
             Opt this profile into thin-pack push bases (ADR-0064): when a thin push cannot otherwise be proven, HallPass
             fetches its missing commit bases from the git host. Needs git-read and git-write. Off unless the operator's
             git.thin_push_bases.enabled switch is on. Absent means false.
+        lfs: {$ref: "#/components/schemas/GitLFSRules"}
+    GitLFSRules:
+      type: object
+      description: >-
+        Git LFS settings of an access profile (ADR-0065). Git LFS is off for a profile unless it sets enabled to true:
+        an omitted block, an omitted enabled and enabled false all mean off, and a profile never gains LFS without
+        this explicit opt-in. With it, git-read allows LFS downloads and git-write allows LFS uploads. The gateway's
+        own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. Role edits apply
+        to new channels; channels that are already open continue until their grant ends.
+      properties:
+        enabled: {type: boolean, description: "Opt this profile into Git LFS. Absent means false."}
+        max_object_bytes: {type: integer, format: int64, description: "Lowers the gateway's largest object size for this profile (1 MiB to 64 GiB). 0 or absent uses the gateway's limit; a profile can never raise it."}
+        max_batches: {type: integer, minimum: 0, maximum: 10000, description: "Lowers the gateway's limit of batch commands per channel (git.lfs.max_batches_per_channel) for this profile. 0 or absent uses the gateway's limit; a profile can never raise it."}
+    GitRemote:
+      type: object
+      description: Settings of a git remote (server kind git) that are not part of an access profile.
+      properties:
+        lfs:
+          type: object
+          properties:
+            hosts:
+              type: array
+              maxItems: 32
+              items: {type: string}
+              description: >-
+                Host names the git host may use in its Git LFS batch, verify and storage URLs: exact names or
+                *.domain patterns. IP addresses, ports and URLs are rejected. Empty allows any public host name; the
+                gateway's LFS egress policy applies either way.
     RoleInput:
       type: object
       properties:

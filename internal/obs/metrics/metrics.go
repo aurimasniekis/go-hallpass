@@ -59,6 +59,8 @@ type Metrics struct {
 	baseFetch       *prometheus.CounterVec
 	baseFetchTime   prometheus.Histogram
 	baseFetchBytes  prometheus.Histogram
+	lfsObjects      *prometheus.CounterVec
+	lfsBytes        *prometheus.CounterVec
 	requestsTotal   *prometheus.CounterVec
 	requestsPending prometheus.Gauge
 	decisions       *prometheus.CounterVec
@@ -129,6 +131,8 @@ func New() *Metrics {
 	m.dialDuration = f.histogramVec("ssh_dial_duration_seconds", "Outbound destination dial and handshake duration by result.", DialBuckets, "result")
 	m.baseFetch = f.counterVec("git_base_fetch_total", "Thin-push base fetches by result.", "result")
 	m.baseFetchTime = f.histogram("git_base_fetch_duration_seconds", "Thin-push base fetch duration, from the decision to fetch until the fetch ends.", BaseFetchBuckets)
+	m.lfsObjects = f.counterVec("git_lfs_objects_total", "Git LFS object transfers (get-object, put-object) by operation and result.", "operation", "result")
+	m.lfsBytes = f.counterVec("git_lfs_bytes_total", "Git LFS object bytes moved by operation and result.", "operation", "result")
 	m.baseFetchBytes = f.histogram("git_base_fetch_bytes", "Bytes received per thin-push base fetch (whole upload-pack response).", BaseFetchByteBuckets)
 
 	m.requestsTotal = f.counterVec("access_requests_total", "Access request state transitions by target state.", "state")
@@ -308,6 +312,18 @@ func (m *Metrics) BaseFetch(r BaseFetchResult, d time.Duration, bytes int64) {
 	m.baseFetch.WithLabelValues(enumBaseFetch.norm(string(r))).Inc()
 	m.baseFetchTime.Observe(d.Seconds())
 	m.baseFetchBytes.Observe(float64(bytes))
+}
+
+// GitLFSObject records one Git LFS object transfer (ADR-0065): its operation, result class and the bytes moved.
+func (m *Metrics) GitLFSObject(op LFSOperation, r LFSResult, bytes int64) {
+	if m == nil {
+		return
+	}
+	o, res := enumLFSOp.norm(string(op)), enumLFSResult.norm(string(r))
+	m.lfsObjects.WithLabelValues(o, res).Inc()
+	if bytes > 0 {
+		m.lfsBytes.WithLabelValues(o, res).Add(float64(bytes))
+	}
 }
 
 // --- Access lifecycle ---
