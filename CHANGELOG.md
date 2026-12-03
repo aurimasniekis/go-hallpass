@@ -7,6 +7,10 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Changed
+
+- Git LFS: `git-lfs-transfer` and `git-lfs-authenticate` now get a clear `Git LFS is not supported through this gateway yet` refusal (exit 81, usage) with no access request and no contact with the git host, instead of the server-alias error with a misleading `use: exec git-lfs-transfer -- …` hint. git-lfs 3 shows the message instead of failing obscurely. Work that does not touch LFS content can use `GIT_LFS_SKIP_SMUDGE=1` and `lfs.locksverify=false`. Real support is designed in ADR-0065.
+
 ### Fixed
 
 - Git: when force-push is blocked, a real fast-forward pushed after a repack with reachability bitmaps (`git gc`,

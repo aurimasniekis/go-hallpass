@@ -256,6 +256,12 @@ func (s *session) run(ctx context.Context, command string) int {
 		}
 		return s.gitOp(ctx, gc)
 	}
+	if _, ok := gitproto.ParseLFS(command); ok {
+		// Refused before any lookup: no policy, no grant request, no contact with the git host (ADR-0065). The error
+		// is a plain line, not JSON, so git-lfs prints it as is.
+		s.plain = true
+		return s.fail(grammar.Usage(msgLFSUnsupported))
+	}
 	if legacySCP(command) {
 		s.plain = true
 		return s.fail(grammar.Usage("the legacy scp protocol is not supported: run scp without -O (it then uses SFTP), " +

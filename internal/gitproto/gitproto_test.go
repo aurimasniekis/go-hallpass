@@ -9,6 +9,29 @@ import (
 	"testing"
 )
 
+func TestParseLFS(t *testing.T) {
+	for _, c := range []struct {
+		in      string
+		service string
+	}{
+		{"git-lfs-transfer 'github/acme/api.git' download", LFSTransfer},
+		{"git-lfs-transfer github/acme/api.git upload", LFSTransfer},
+		{"git-lfs-authenticate '/github/acme/api.git' download", LFSAuthenticate},
+		{"git lfs-transfer 'github/acme/api.git' download", LFSTransfer},
+		{"git-lfs-authenticate", LFSAuthenticate},
+		{"", ""},
+		{"git-upload-pack 'github/acme/api.git'", ""},
+		{"git-lfs-transfers 'x' download", ""},
+		{"exec git-lfs-transfer -- x", ""},
+		{"git lfs ls-files", ""},
+	} {
+		got, ok := ParseLFS(c.in)
+		if got != c.service || ok != (c.service != "") {
+			t.Errorf("%q: got %q %v", c.in, got, ok)
+		}
+	}
+}
+
 func TestParseCommand(t *testing.T) {
 	for _, c := range []struct {
 		in      string

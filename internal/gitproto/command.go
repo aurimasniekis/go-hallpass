@@ -15,6 +15,13 @@ const (
 	UploadArchive = "git-upload-archive"
 )
 
+// Git LFS commands git-lfs runs over SSH. HallPass does not support them yet (ADR-0065); they are recognized only so the
+// gateway can refuse them clearly instead of treating them as gateway commands.
+const (
+	LFSTransfer     = "git-lfs-transfer"
+	LFSAuthenticate = "git-lfs-authenticate"
+)
+
 // MaxPathLen bounds the repository path in a git command.
 const MaxPathLen = 512
 
@@ -63,6 +70,22 @@ func ParseCommand(cmd string) (c Command, ok bool, err error) {
 		}
 	}
 	return Command{Service: service, Path: path}, true, nil
+}
+
+// ParseLFS recognizes the Git LFS commands over SSH, `git-lfs-transfer <path> <op>` and
+// `git-lfs-authenticate <path> <op>` (also spelled `git lfs-transfer …`). It returns the service name only: the
+// arguments are never interpreted, because the gateway refuses the command before it looks at them.
+func ParseLFS(cmd string) (service string, ok bool) {
+	rest := strings.TrimSpace(cmd)
+	for _, svc := range []string{LFSTransfer, LFSAuthenticate} {
+		spaced := "git " + strings.TrimPrefix(svc, "git-")
+		for _, name := range []string{svc, spaced} {
+			if rest == name || strings.HasPrefix(rest, name+" ") {
+				return svc, true
+			}
+		}
+	}
+	return "", false
 }
 
 // unquote reverses git's sq_quote: 'abc' with '\” for embedded quotes, possibly concatenated. A bare word without
