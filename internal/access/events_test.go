@@ -70,6 +70,31 @@ func TestSessionEventsRecordedForPulse(t *testing.T) {
 	}
 }
 
+// Git LFS batches are published to Pulse (counts and sizes only); per-object records stay in HallPass.
+func TestSessionEventsGitLFSBatchOnly(t *testing.T) {
+	f := newFxWith(t, func(o *Options) { o.Events = events.NewRecorder(true) })
+	g := f.grant(time.Hour)
+	reg, err := f.register(f.conn(), g.ID, KindExec, false)
+	must(t, err)
+	before := len(f.eventOutbox())
+	must(t, f.svc.AppendSessionEvent(f.ctx, reg, EvGitLFSBatch, "", map[string]any{"repo": "acme/api", "operation": "upload",
+		"objects": 2, "total_size": 3072, "status": 200, "download": 0, "upload": 2, "noop": 0}))
+	must(t, f.svc.AppendSessionEvent(f.ctx, reg, EvGitLFSObject, "", map[string]any{"repo": "acme/api", "operation": "upload",
+		"command": "put-object", "oid": "abc", "size": 1024, "bytes": 1024, "status": 200, "result": "ok", "storage_host": "s3.example.com"}))
+	rows := f.eventOutbox()[before:]
+	if len(rows) != 1 || rows[0].subject != "evt.hallpass.session.git.lfs.batch" {
+		t.Fatalf("outbox after batch and object: %+v", rows)
+	}
+	if d := rows[0].payload.Data; d["objects"] != float64(2) || d["operation"] != "upload" {
+		t.Fatalf("batch payload %v", d)
+	}
+	for k := range rows[0].payload.Data {
+		if !slices.Contains([]string{"repo", "operation", "objects", "total_size", "status", "download", "upload", "noop"}, k) {
+			t.Errorf("unexpected key %q in the published batch payload", k)
+		}
+	}
+}
+
 func TestSessionEventsOffByDefault(t *testing.T) {
 	f := newFx(t)
 	g := f.grant(time.Hour)

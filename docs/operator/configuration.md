@@ -105,8 +105,9 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 
 The gateway wiring, limits and recording are implemented (unreleased, not externally verified). An access profile uses
 Git LFS only when its `git.lfs.enabled` is true (`download` needs git-read, `upload` git-write); a git remote may list
-the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`). Both are set through the REST API
-and inventory (the fields are in the OpenAPI schema; the web UI, Terraform and operator how-to follow in T4b). A profile
+the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`). Both are set in the web console (the profile form and the git remote's **Git LFS hosts** card) or through the REST API
+(the fields are in the OpenAPI schema); the Terraform provider follows separately. How-to:
+[Git remotes](../../site/operators/git.md#git-lfs). A profile
 is off unless it sets `git.lfs.enabled: true` explicitly, so agents get exit 82 for `git-lfs-transfer` on every
 profile that has not opted in. Set `git.lfs.enabled: false` to keep the clearer "not supported" answer.
 `git.lfs.max_batches_per_channel` (default 64, 1–10000; a profile may only lower it with `git.lfs.max_batches`) bounds the

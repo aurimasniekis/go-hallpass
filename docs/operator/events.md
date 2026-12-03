@@ -9,7 +9,7 @@ is off by default.
 | Subject | Published for | Payload |
 |---|---|---|
 | `evt.hallpass.<action>` | Every audit event, for example `evt.hallpass.request.created`, `evt.hallpass.request.approved`, `evt.hallpass.grant.revoked`, `evt.hallpass.operator.login`, `evt.hallpass.server.updated`, `evt.hallpass.policy.rule.created`. The action is the one shown on the console's audit page. | The audit record |
-| `evt.hallpass.session.<event>` | Agent and web-terminal sessions: `connection.opened`, `connection.closed`, `channel.opened`, `channel.exited`, `channel.failed`, `exec.requested`, `git.requested`, `git.push`, `git.push_refused`, `git.transferred`, `file.summary`, `recording.failed`, and `closed` when the session ends. | The session event |
+| `evt.hallpass.session.<event>` | Agent and web-terminal sessions: `connection.opened`, `connection.closed`, `channel.opened`, `channel.exited`, `channel.failed`, `exec.requested`, `git.requested`, `git.push`, `git.push_refused`, `git.lfs.batch`, `git.transferred`, `file.summary`, `recording.failed`, and `closed` when the session ends. | The session event |
 
 `git.push` and `git.push_refused` carry a `base_fetch` object when a thin push needed the base fetch (see [configuration.md](configuration.md#thin-push-base-fetch-r-17)): `result`, `requested` (the number of bases wanted), `received`, `resolved`, `bytes`, `duration_ms`, `fallback_dial`, and `bases` (the requested object IDs, at most 256, never content; omitted when nothing was requested). `more_candidates` is true when `max_bases` stopped the fetch (more bases were needed than it allows); `max_fetch_bytes` does not set it. `git.transferred` carries `bytes_fetched` when a fetch read anything.
 

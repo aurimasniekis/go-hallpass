@@ -3028,8 +3028,9 @@ components:
         grant_expires_at: {$ref: "#/components/schemas/NullableTimestamp", description: "Grant expiry for live channels: the remaining time is grant_expires_at minus the corrected server clock (HP-SES-005)."}
         exit_status: {type: [integer, "null"]}
         exit_signal: {type: string}
-        git_service: {type: string, enum: [git-upload-pack, git-receive-pack, git-upload-archive], description: Git operation on a git remote.}
+        git_service: {type: string, enum: [git-upload-pack, git-receive-pack, git-upload-archive, git-lfs-transfer], description: Git operation on a git remote.}
         git_repo: {type: string, description: Normalized repository of a git operation.}
+        git_lfs_operation: {type: string, enum: [download, upload], description: "Direction of a git-lfs-transfer channel: download needs git-read, upload git-write."}
         subsystem: {type: string, enum: [sftp], description: "SSH subsystem of a file transfer (scp or sftp)."}
         api_host: {type: string, description: "API host of a tunnel through the API proxy; its requests are api.request timeline events."}
     SSHBan:

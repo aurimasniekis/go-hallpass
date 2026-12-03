@@ -17,6 +17,7 @@ import { GitProfileFields } from './GitProfileFields';
 import {
   GIT_PROFILE_DEFAULTS,
   gitProfileFormValues,
+  lfsSummary,
   pushSummary,
   toGitProfileInput,
   type GitProfileFormValues,
@@ -110,6 +111,7 @@ export function GitProfiles({
             ),
           },
           { key: 'push', title: 'Push', render: (_, r) => pushSummary(r) },
+          { key: 'lfs', title: 'Git LFS', render: (_, r) => lfsSummary(r) },
           { key: 'max', title: 'Maximum', render: (_, r) => <DurationText seconds={r.max_duration} /> },
           { key: 'enabled', title: 'Status', render: (_, r) => <EnabledBadge enabled={r.enabled} /> },
           {
@@ -172,7 +174,7 @@ export function GitProfiles({
           }
           await api.call('patch', '/api/v1/roles/{id}', {
             path: { id: editing.id },
-            body: toGitProfileInput(values),
+            body: toGitProfileInput(values, editing.git),
             ifMatch: editing.version,
           });
           await refresh();

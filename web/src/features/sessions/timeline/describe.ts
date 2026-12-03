@@ -46,6 +46,7 @@ export interface ChannelInfo {
   pty: boolean;
   connection_id: string;
   git_service?: string | undefined;
+  git_lfs_operation?: string | undefined;
   subsystem?: string | undefined;
   api_host?: string | undefined;
 }
@@ -158,6 +159,9 @@ function channelNoun(info: ChannelInfo | undefined, d: Data): string {
   if (info?.subsystem === 'sftp') {
     return 'File transfer';
   }
+  if (info?.git_service === 'git-lfs-transfer') {
+    return 'Git LFS transfer';
+  }
   if (info?.git_service) {
     return 'Git operation';
   }
@@ -251,6 +255,9 @@ function sentence(ev: TimelineEventInput, d: Data, ctx: TimelineContext, info: C
       if (info?.subsystem === 'sftp') {
         return `File transfer started (SFTP)${using}`;
       }
+      if (info?.git_service === 'git-lfs-transfer') {
+        return `Git LFS ${info.git_lfs_operation ?? 'transfer'} started${using}`;
+      }
       if (info?.git_service) {
         return `${GIT_SERVICES[info.git_service] ?? 'Git operation'} started${using}`;
       }
@@ -330,6 +337,27 @@ function sentence(ev: TimelineEventInput, d: Data, ctx: TimelineContext, info: C
       const err = str(d, 'error');
       return `Push to ${repo ?? 'the repository'} refused${refused ? `: ${refused}` : err ? `: ${err}` : ''}`;
     }
+    case 'git.lfs.batch': {
+      const op = str(d, 'operation') ?? 'transfer';
+      const repo = str(d, 'repo');
+      const n = num(d, 'objects') ?? 0;
+      const status = num(d, 'status');
+      const size = formatBytes(num(d, 'total_size') ?? 0);
+      const head = `Git LFS ${op} batch${repo ? ` for ${repo}` : ''}: ${String(n)} object${n === 1 ? '' : 's'}, ${size}`;
+      return status !== null && status !== 200 ? `${head} (refused, status ${String(status)})` : head;
+    }
+    case 'git.lfs.object': {
+      const op = str(d, 'operation') ?? 'transfer';
+      const oid = str(d, 'oid');
+      const short = oid ? oid.slice(0, 12) : '?';
+      const result = str(d, 'result') ?? 'unknown';
+      const bytes = formatBytes(num(d, 'bytes') ?? 0);
+      const cmd = str(d, 'command');
+      const what = cmd === 'verify-object' ? 'verified' : op === 'upload' ? 'uploaded' : 'downloaded';
+      return result === 'ok'
+        ? `Git LFS object ${short} ${what} (${bytes})`
+        : `Git LFS object ${short} not ${what} (${result})`;
+    }
     case 'git.transferred': {
       const sent = num(d, 'bytes_in');
       const got = num(d, 'bytes_out');
@@ -378,6 +406,7 @@ const GIT_SERVICES: Record<string, string> = {
   'git-upload-pack': 'Clone or fetch',
   'git-receive-pack': 'Push',
   'git-upload-archive': 'Archive download',
+  'git-lfs-transfer': 'Git LFS transfer',
 };
 
 const FILE_OPS: Record<string, string> = {
@@ -441,6 +470,12 @@ function tone(type: string, d: Data): StatusTone {
   }
   if (type === 'connection.closed' || type === 'access_session.closed') {
     return 'neutral';
+  }
+  if (type === 'git.lfs.object') {
+    return d.result === 'ok' ? 'success' : 'error';
+  }
+  if (type === 'git.lfs.batch') {
+    return typeof d.status === 'number' && d.status !== 200 ? 'error' : 'info';
   }
   if (type === 'file.operation') {
     return d.ok === true ? (d.op === 'remove' || d.op === 'rmdir' ? 'warning' : 'info') : 'error';

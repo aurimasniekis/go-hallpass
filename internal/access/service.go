@@ -237,8 +237,8 @@ func appendTimeline(ctx context.Context, tx *store.Tx, ev TimelineEvent) error {
 }
 
 // sessionEvents names the timeline events published to Pulse as evt.hallpass.session.<name> (ADR-0057). Request and
-// grant events are not among them: the audit log publishes those. Per-file operations and destination audit records
-// stay in HallPass.
+// grant events are not among them: the audit log publishes those. Per-file operations, per-object Git LFS
+// transfers and destination audit records stay in HallPass.
 var sessionEvents = map[string]string{
 	EvConnOpened:      "connection.opened",
 	EvConnClosed:      "connection.closed",
@@ -250,6 +250,7 @@ var sessionEvents = map[string]string{
 	EvGitPush:         "git.push",
 	EvGitPushRefused:  "git.push_refused",
 	EvGitTransferred:  "git.transferred",
+	EvGitLFSBatch:     "git.lfs.batch", // metadata only (counts, sizes, status); git.lfs.object stays in HallPass
 	EvFileSummary:     "file.summary",
 	EvRecordingFailed: "recording.failed",
 	EvSessionClosed:   "closed",
