@@ -22,6 +22,10 @@ func errRepoNotFound() *grammar.Error {
 	return grammar.NewError(grammar.ExitNotFoundOrForbidden, "repository not found or not permitted")
 }
 
+// msgLFSUnsupported is the refusal for git-lfs-transfer and git-lfs-authenticate (ADR-0065).
+const msgLFSUnsupported = "Git LFS is not supported through this gateway yet. For work that does not touch LFS content, " +
+	"set GIT_LFS_SKIP_SMUDGE=1 and git config lfs.locksverify false"
+
 // isGitRemote reports whether the server is a git remote.
 func (s *session) isGitRemote(ctx context.Context, serverID string) bool {
 	return s.serverKind(ctx, serverID) == inventory.KindGit

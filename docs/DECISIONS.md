@@ -834,7 +834,8 @@
   pack objects), computes their object IDs and follows parent links from the new tip to the old one. The pack's final
   checksum is withheld until the proof succeeds; otherwise the session ends, the host rejects the truncated pack and
   no ref changes. An update it cannot prove from the pushed commits (for example moving a branch to a commit the host
-  already has) is refused rather than guessed.
+  already has) is refused rather than guessed. Commit headers are parsed exactly as git parses them (object format
+  included); a commit whose headers git would read differently, or not at all, proves nothing (clarified 2026-11-20).
 - **Limits:** multi-approver requests are a separate follow-up. Host-side branch protection remains a good second
   layer.
 
@@ -1371,6 +1372,63 @@
   under the profile, visible in the host's logs and in HallPass's push event. Write-only profiles and other hosts
   keep the `--no-thin` hint.
 
+### ADR-0065 — Git LFS through the git gateway (security-relevant change)
+
+- **Status:** **accepted** (2026-11-30, operator review), not yet implemented; T1 starts now (T0 done for GitHub, 2026-12-01). **Security-relevant
+  change, flagged for operator review:** HallPass would carry Git LFS objects outside git packs (recorded as metadata only, like ADR-0047), hold
+  short-lived LFS tokens the git host issues, and make HTTPS requests to URLs the host chooses. Design, threat
+  analysis and task split: [security/git-lfs.md](security/git-lfs.md) (review item R-18).
+- **Amends ADR-0047:** besides the three git services (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`), the
+  gateway would also accept `git-lfs-transfer` from agents, refuse `git-lfs-authenticate` from them, and run
+  `git-lfs-authenticate` on the git host itself with the profile's credential (upstream only, never relayed).
+- **Context:** git-lfs 3.x on an SSH remote runs `git-lfs-transfer <path> <operation>`, then
+  `git-lfs-authenticate <path> <operation>`. The gateway recognizes only `git-upload-pack`, `git-receive-pack` and
+  `git-upload-archive`, so both reach the grammar and fail with exit 81 (`unexpected argument … after the server
+  alias; use: exec git-lfs-transfer -- …`), confirmed on v0.7.4 and `main`; nothing reaches the host. LFS objects
+  cannot be uploaded or downloaded; clones work with `GIT_LFS_SKIP_SMUDGE=1` and pushes that add no LFS object
+  succeed. The API proxy is no workaround: the LFS endpoint host is not on API targets, the batch API is `POST` for
+  both operations, and the proxy would replace the storage URLs' own authorization with the profile's long-lived
+  token (the `*.blob.core.windows.net` problem).
+- **Decision (accepted 2026-11-30):**
+  - The gateway terminates the git-lfs **pure SSH protocol** (`git-lfs-transfer`) and acts as an LFS client towards
+    the host. Profile choice, requests, approvals and grants are git's (ADR-0047, ADR-0062); `download` needs
+    `git-read`, `upload` needs `git-write`, and the profile must opt in (`git.lfs.enabled`, **default off**).
+  - Upstream, HallPass runs `git-lfs-authenticate` on the host with the profile's SSH credential and uses the
+    host's batch API and storage URLs itself. The host-issued `href`, headers and URLs never reach the agent, logs or
+    recordings; HallPass never attaches a stored credential to LFS requests. `git-lfs-authenticate` from agents is
+    refused, never relayed.
+  - URLs from the host: https and port 443 only, host names only, public-only egress guard, bounded redirects with the
+    same checks, optional per-remote host list.
+  - Objects are streamed with size and SHA-256 checks in both directions, per-object and per-channel limits, idle
+    timeouts; the `locking` capability is not advertised in the first version. Limits have finite defaults
+    (`max_bytes_per_channel` 10 GiB); the global `git.lfs.enabled` defaults to true, each profile's to false. Redirects
+    drop host-issued headers on any host change and re-check `lfs.hosts` and the egress guard; the egress check runs on
+    the resolved IP at dial time.
+  - Recording: metadata (`git.lfs.batch`, `git.lfs.object` with operation, OID, size, bytes, result), not content.
+  - Until it is implemented, the gateway answers both commands with a clear "Git LFS is not supported through this
+    gateway yet" (exit 81, task T1).
+- **Resolved (operator, 2026-11-30):** when a profile has not opted in, keep today's behaviour: exit 82, like an unknown
+  repository, which reveals nothing. The specific "LFS not enabled for this profile" message (clearer for agents, but it
+  tells them the repository exists and LFS is a possible capability) was not chosen.
+- **T0 questions (answered, 2026-12-01; git-lfs.md "T0 findings"):** over the SSH protocol git-lfs 3.8.0 sends `transfer=ssh` and
+  `hash-algo=sha256` (scripted SSH server); the batch check requires both. Against GitHub (disposable repository, write and
+  read-only deploy keys): `git-lfs-transfer` is **not supported**, so the upstream path is `git-lfs-authenticate` + HTTPS, as
+  decided; `git-lfs-authenticate` answers an `lfs.github.com` `href` with `RemoteAuth` and `Github-Deploy-Key` headers, valid
+  599 s (download) / 21599 s (upload); storage is `github-cloud.s3.amazonaws.com` (upload, 900 s) and
+  `github-cloud.githubusercontent.com` (download, 3600 s); deploy keys work and a read-only key is refused for `upload` by the host;
+  the host checks OIDs (S3 rejects a mismatched body); no redirects on downloads. Design effects: token renewal and per-OID
+  re-batching are on the normal path, `lfs.hosts` examples, and relaying to `git-lfs-transfer` hosts stays a later optimisation.
+  HallPass's own size/SHA-256 check is kept. No requirement was relaxed.
+- **Alternatives:** (a) `git-lfs-authenticate` answered with an HTTPS endpoint on HallPass and a short-lived token:
+  a new agent-facing listener and a bearer secret the agent holds (rejected for the API proxy in ADR-0060);
+  (c) LFS through API targets: needs a batch-body classifier for read/write, a credential-less pass-through for
+  storage hosts, per-agent CA and proxy setup, and duplicates the git profile's repository rules. Not supporting LFS
+  (today) leaves agents with pointer files only.
+- **Consequences:** agents use plain git-lfs ≥ 3.0 with no configuration and no credential. HallPass can read LFS
+  content in transit (as it can read packs) and holds host-issued LFS tokens for their lifetime. A write profile with
+  LFS can consume host storage without pushing a ref; byte limits and per-object records bound and show it.
+  Configuration as code gains the profile's `lfs` block; no API target changes.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
@@ -1392,3 +1450,4 @@
 | R-15 | **Versioning policy commitments** in docs/VERSIONING.md (ADR-0033 item 9). | **Resolved 2026-10-25 (operator decision):** accepted as written. | Resolved |
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
 | R-17 | **Thin pushes whose new commits are deltas against host commits** (ADR-0063, security-relevant). | Today the update is refused and the agent is told to push with `--no-thin`. **Designed in ADR-0064 (not implemented; design, threat analysis and task split in [security/thin-push-bases.md](security/thin-push-bases.md)):** while the pack checksum is withheld, fetch the missing commit delta bases from the host over a second upload-pack session on the same connection with the same profile, only when the profile has opted in (off by default) and `git-read` is in the grant and the current role, verify their IDs, rebuild the commits and prove the fast-forward as usual; otherwise refuse with the hint. ADR-0064 accepted 2026-11-20; implementation pending (tasks T0–T6 in security/thin-push-bases.md). | — |
+| R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | Today LFS objects cannot be uploaded or downloaded through the gateway (`git-lfs-transfer` and `git-lfs-authenticate` fail with exit 81 and a misleading `exec` hint); `GIT_LFS_SKIP_SMUDGE=1` clones and pushes without new LFS objects work. **Accepted in ADR-0065 (2026-11-30, operator review; not yet implemented; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md); T1 starts now; T0 done for GitHub, 2026-12-01):** the gateway terminates git-lfs's pure SSH protocol and acts as the LFS client towards the host with the profile's SSH credential, `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. Decided 2026-11-30: exit 82 is kept for profiles that have not opted in (ADR-0065). First step (T1): a clear refusal message. Operator approval given; implementation pending T1. **T0 done for GitHub (2026-12-01):** no `git-lfs-transfer` on the host (upstream is `git-lfs-authenticate` + HTTPS), deploy keys work, read-only keys are refused for upload by the host, the host checks OIDs, short token and action lifetimes (see ADR-0065 and the findings). | — |
