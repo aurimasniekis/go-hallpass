@@ -364,6 +364,8 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {
+			// A terminate can land between term.Store and here; its notice must be written before the caller closes the channel.
+			t.quiesce()
 			return fail(CodeAccessEnded, "access ended", err)
 		}
 		defer p.o.Enforcer.Unregister(reg.ChannelID)
