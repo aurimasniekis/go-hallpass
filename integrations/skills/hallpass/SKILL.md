@@ -187,7 +187,7 @@ stderr. Use that line to tell a gateway failure from a command that happens to e
 | 84 | Request expired before a decision | Ask the user whether to request again. |
 | 85 | Request canceled | Stop. |
 | 86 | Still pending after the wait timeout | `status <req_id> --wait` later; tell the user who must approve. |
-| 87 | Access ended (grant expired, revoked, agent disabled, lockdown) | Stop. A revocation is a human decision: don't immediately re-request. |
+| 87 | Access ended (grant expired, revoked, agent disabled, lockdown, or the access profile was edited: `role_changed`) | Stop. A revocation is a human decision: don't immediately re-request. After `role_changed`, a new request, if still needed, runs under the new profile. |
 | 88 | Destination unavailable (unreachable, host key changed, login refused) | Report to the user; a host-key change is a security event. |
 | 89 | Limit exceeded (rate, concurrency, too many pending requests) | Wait, reduce parallel sessions, cancel stale requests. |
 | 90 | Input required (e.g. reason) and no PTY | Pass `--reason`. |

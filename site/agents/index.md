@@ -89,7 +89,7 @@ The full list with every option is in the [agent command reference](/reference/a
   `ssh center status <req_id> --wait`. Do not create a new request.
 - When policy requires a reason and you gave none, the gateway prompts on a PTY; without one it exits 90.
 - A grant lasts from approval for its duration. Reconnecting never extends it. When it ends, running sessions end with
-  exit 87 and a notice on stderr.
+  exit 87 and a notice on stderr. If an operator edits the access profile of a running session so that it no longer allows what the session does, the session ends the same way within about 5 seconds, with the notice `access ended (role_changed)`. Retrying runs under the new profile.
 - Unknown servers and servers you may not see give the same answer: exit 82, "not found or not permitted".
 
 ## Quoting
@@ -210,6 +210,8 @@ with a reason first. A call HallPass refuses returns **HTTP 403** with a message
 
 - `GET /repos/acme/api needs access to github as write: run ssh <gateway> request github --role write --reason '<why>' --wait, then retry`
 - `no access profile you can use on github allows DELETE /repos/acme/api`: the call is outside what you may do.
+
+If an access profile edit ends an API tunnel channel while a call is running, that call gets **HTTP 503** with `"hallpass": {"code": "access_ended"}` in its JSON body. The tunnel stays up, and later calls are checked against the profile as it is then.
 
 ### hallpass-api
 

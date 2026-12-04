@@ -77,7 +77,7 @@ In scope for v1.0:
 | G-1 | Only registered, active agent keys of enabled agents authenticate, and identity comes from the key, never the username. | HP-SSH-001..003, HP-AGT-003 |
 | G-2 | An agent sees and can request only what policy allows. Hidden and nonexistent targets are indistinguishable. | HP-POL-001..005, HP-POL-010 |
 | G-3 | Destination activity is possible only under an active grant, revalidated on every new channel. | HP-SSH-025, HP-GRT-006 |
-| G-4 | Grants never extend implicitly. Expiry, revocation, disablement and lockdown terminate gateway-managed channels within **5 seconds**. | HP-GRT-003, HP-GRT-008, HP-GRT-011 |
+| G-4 | Grants never extend implicitly. Expiry, revocation, disablement and lockdown terminate gateway-managed channels within **5 seconds**, and so does a role edit that removes or changes what a running channel uses (ADR-0067). | HP-GRT-003, HP-GRT-008, HP-GRT-011 |
 | G-5 | Approval requires an authenticated, mapped operator with role and scope, checked transactionally against current state. Callback possession is never authorization. | HP-POL-011, HP-NTF-007, HP-NTF-008 |
 | G-6 | Agents never receive destination addresses, credentials, gateway signing keys, or destination certificates. | HP-KEY-007, HP-SRV-010, HP-NTF-004 |
 | G-7 | Outbound connections reach only enrolled destinations with verified host identity, within configured egress ranges. | HP-SSH-011, HP-SRV-004..009 |
@@ -250,7 +250,7 @@ Test layers are abbreviated in `docs/PLAN.md` §21 and in `docs/TEST_STRATEGY.md
 | HP-GRT-005 | **Deterministic overlap selection.** With several active grants for agent+server+role, the gateway picks the one with the latest expiry and breaks ties by the lowest ID. |
 | HP-GRT-006 | **Atomic concurrency limits.** Concurrency limits (per role, per agent+role) are checked and reserved atomically in the writer transaction that registers the channel. |
 | HP-GRT-007 | **Race resolution.** Concurrent decisions, expiry, cancellation, revocation and channel establishment are serialized by compare-and-set transitions. The first commit wins and the others get a deterministic conflict result. |
-| HP-GRT-008 | **Enforcement bound.** Expiry, revocation and disablement terminate affected gateway-managed channels within 5 seconds (in-process events plus a 1 s ticker). The bound is measured in tests. |
+| HP-GRT-008 | **Enforcement bound.** Expiry, revocation and disablement terminate affected gateway-managed channels within 5 seconds (in-process events plus a 1 s ticker, and a database cursor for lost events). A role edit that removes or changes what a running channel uses (a capability, a repository rule, a push or Git LFS setting, `remote_user`) ends that channel within the same bound; server-level settings are out of scope (ADR-0067). The bound is measured in tests. |
 | HP-GRT-009 | **Operator revocation.** Administrators and in-scope Approvers can revoke grants with a reason, and revocation is audited and pushed to the UI. |
 | HP-GRT-010 | **Approval after expiry.** An expired request cannot be approved. Approval after a previous grant expired creates a new grant and access session. |
 | HP-GRT-011 | **Emergency lockdown.** Administrators can activate lockdown (UI or CLI), which revokes all active grants, rejects new requests and channels, and is audited, until it is explicitly lifted. |

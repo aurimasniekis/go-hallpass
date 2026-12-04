@@ -59,7 +59,8 @@ the **policy version**. When policy changes:
 
 - pending requests that are no longer requestable are canceled;
 - active grants that are no longer allowed are revoked, and live channels end within 5 seconds;
-- grants whose maximum shrank are shortened.
+- grants whose maximum shrank are shortened;
+- live channels whose role edit changes what they use end within 5 seconds (cosmetic edits end nothing).
 
 ## What policy cannot do
 

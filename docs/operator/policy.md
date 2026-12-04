@@ -52,7 +52,7 @@ Every change to rules, approver rules, group membership, labels, or the enable/d
 increments the policy version in the same transaction. Grants record the version they were issued under. When policy
 changes, pending requests that are no longer requestable are canceled, active grants that are no longer allowed are
 revoked, and grants whose maximum duration shrank are shortened. Active channels are terminated within the enforcement
-bound (5 s).
+bound (5 s). A role edit that removes or changes what a running channel uses ends that channel within the same bound; cosmetic edits end nothing (ADR-0067).
 
 ## Effective-access preview
 

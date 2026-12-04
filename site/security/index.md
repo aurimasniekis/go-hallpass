@@ -30,7 +30,7 @@ yet.**
 | G-1 | Only registered, active keys of enabled agents authenticate. Identity comes from the key, never from the SSH username. | tested |
 | G-2 | An agent sees and can request only what policy allows. A hidden server and a nonexistent server give identical responses. | tested |
 | G-3 | Destination activity is possible only under an active grant, revalidated on every new channel. | per-channel revalidation tested; concurrency stress evidence pending |
-| G-4 | Grants never extend implicitly. Expiry, revocation, agent disablement and lockdown end gateway-managed channels within **5 seconds**. | no-extension tested; bound tested against real OpenSSH; soak-level evidence pending |
+| G-4 | Grants never extend implicitly. Expiry, revocation, agent disablement and lockdown end gateway-managed channels within **5 seconds**, and so do role edits that remove or change what a running channel uses (ADR-0067). | no-extension tested; bound tested against real OpenSSH (revocation); role-edit bound tested through the gateway with a Go SSH client; soak-level evidence pending |
 | G-5 | Approval requires an authenticated, mapped operator whose role and scope are checked in the same transaction that creates the decision. A chat button is never authorization by itself. | tested (Slack and Telegram against recorded provider behavior, not live workspaces) |
 | G-6 | Agents never receive destination addresses, login credentials, gateway signing keys or destination certificates. | tested |
 | G-7 | Outbound connections reach only enrolled destinations with a verified host identity, inside the configured egress ranges. | tested; host-CA and disablement paths partially |

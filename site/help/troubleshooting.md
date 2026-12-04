@@ -61,6 +61,8 @@ Nobody decided within the wait timeout. The request is **still pending**. Keep w
 The grant expired or was revoked, the agent or key was disabled, or lockdown was enabled. Request again if you still
 need access.
 
+The access profile may have been edited so that it no longer allows the running command; the notice then says `access ended (role_changed)`. Request again if you still need access; the profile's new rules apply.
+
 ### Exit 88, destination unavailable
 
 HallPass could not complete the destination login. Typical causes, for the operator:

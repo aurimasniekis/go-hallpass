@@ -13,7 +13,7 @@ the gateway itself ends the command. `ssh center help exit-codes` prints the sam
 | 84 | `expired` | Request expired before a decision. | Request again if still needed. |
 | 85 | `canceled` | Request canceled. | |
 | 86 | `wait_timeout` | Still pending after the wait timeout. The request stays pending. | `ssh center status <req_id> --wait` |
-| 87 | `access_ended` | Grant expired, revoked or disabled before or during the activity, or lockdown. | Request again if still needed. |
+| 87 | `access_ended` | Grant expired, revoked or disabled before or during the activity, or lockdown; or the access profile changed in a way that affects the running activity (`access ended (role_changed)`). | Request again if still needed; the profile's new rules apply. |
 | 88 | `destination_unavailable` | Destination dial, host-key verification or destination login failed. | Operators: check reachability, host identity and login credentials. |
 | 89 | `limit_exceeded` | Rate limit, concurrency limit or too many pending requests. | Wait; reuse pending requests. |
 | 90 | `input_required` | Required input (such as a reason) is missing and there is no PTY to prompt on. | Pass `--reason`. |
