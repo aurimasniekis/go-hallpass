@@ -200,14 +200,22 @@ func TestRegisterChannelGitRulesFromCurrentRole(t *testing.T) {
 	t.Run("repository no longer covered", func(t *testing.T) {
 		f := newFx(t)
 		reg, in := f.gitPush(readWrite)
-		update(f, reg, &inventory.GitRules{Repos: []string{"acme/web"}, Push: gitproto.RefRules{Branches: []string{"**"}}})
-		for _, svc := range []string{gitproto.ReceivePack, gitproto.UploadPack} {
-			in.GitService = svc
-			if _, err := f.svc.RegisterChannel(f.ctx, in); !errors.Is(err, ErrNotFoundOrForbidden) {
-				t.Fatalf("%s: RegisterChannel = %v, want ErrNotFoundOrForbidden", svc, err)
+		update(f, reg, &inventory.GitRules{Repos: []string{"acme/web"}, Push: gitproto.RefRules{Branches: []string{"**"}},
+			LFS: &inventory.GitLFSRules{Enabled: true}})
+		for _, c := range []struct{ svc, op string }{
+			{gitproto.ReceivePack, ""}, {gitproto.UploadPack, ""},
+			{gitproto.LFSTransfer, gitproto.LFSDownload}, {gitproto.LFSTransfer, gitproto.LFSUpload},
+		} {
+			in.GitService, in.GitLFSOperation = c.svc, c.op
+			reg, err := f.svc.RegisterChannel(f.ctx, in)
+			if err == nil { // admitted by mistake: free the role's only slot so the next case is not masked
+				must(t, f.svc.CloseChannel(f.ctx, reg, CloseInfo{Reason: "exit"}))
+			}
+			if !errors.Is(err, ErrNotFoundOrForbidden) {
+				t.Fatalf("%s %s: RegisterChannel = %v, want ErrNotFoundOrForbidden", c.svc, c.op, err)
 			}
 		}
-		in.GitService, in.GitRepo = gitproto.UploadPack, "acme/web"
+		in.GitService, in.GitLFSOperation, in.GitRepo = gitproto.UploadPack, "", "acme/web"
 		reg, err := f.svc.RegisterChannel(f.ctx, in)
 		must(t, err)
 		if reg.GitPush != nil {
