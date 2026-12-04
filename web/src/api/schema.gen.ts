@@ -2608,7 +2608,7 @@ export interface components {
             /** @description Set when the role was deleted; alias is then the name it had. */
             deleted_at?: components["schemas"]["Timestamp"];
         };
-        /** @description What an access profile on a git remote covers. Repository patterns match the repository path without ".git", case-insensitively: * matches within one segment, ** across segments, ? one character, {a,b} alternatives. Push rules apply with the git-write capability; branch and tag patterns are relative to refs/heads/ and refs/tags/. */
+        /** @description What an access profile on a git remote covers. Repository patterns match the repository path without ".git", case-insensitively: * matches within one segment, ** across segments, ? one character, {a,b} alternatives. Push rules apply with the git-write capability; branch and tag patterns are relative to refs/heads/ and refs/tags/. A role edit that removes or changes what a running git channel uses ends it within 5 seconds; cosmetic edits end nothing (ADR-0067). */
         GitRules: {
             repos: string[];
             push?: {
@@ -2627,7 +2627,7 @@ export interface components {
             thin_push_bases?: boolean;
             lfs?: components["schemas"]["GitLFSRules"];
         };
-        /** @description Git LFS settings of an access profile (ADR-0065). Git LFS is off for a profile unless it sets enabled to true: an omitted block, an omitted enabled and enabled false all mean off, and a profile never gains LFS without this explicit opt-in. With it, git-read allows LFS downloads and git-write allows LFS uploads. The gateway's own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. Role edits apply to new channels; channels that are already open continue until their grant ends. */
+        /** @description Git LFS settings of an access profile (ADR-0065). Git LFS is off for a profile unless it sets enabled to true: an omitted block, an omitted enabled and enabled false all mean off, and a profile never gains LFS without this explicit opt-in. With it, git-read allows LFS downloads and git-write allows LFS uploads. The gateway's own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. A role edit that removes or changes what a running LFS channel uses (the opt-in, git-read or git-write, a repository pattern, remote_user or the LFS limits) ends that channel within 5 seconds; cosmetic edits end nothing (ADR-0067). */
         GitLFSRules: {
             /** @description Opt this profile into Git LFS. Absent means false. */
             enabled?: boolean;
