@@ -126,11 +126,10 @@ for the same result; (c) mixes git authorization into the API proxy and needs a 
    (same `destssh.Target`, host-key verifier and egress guard as git) and runs
    `git-lfs-authenticate '<forward path>' <operation>` there. The JSON answer (`href`, `header`,
    `expires_in`/`expires_at`) stays in memory for this channel only, is never sent to the agent, logged or recorded,
-   and is renewed before it expires. The operation sent upstream is the channel's operation, never the agent's text.
+   and is renewed when it is used within 30 s of its stated expiry. The operation sent upstream is the channel's operation, never the agent's text.
    **Observed on GitHub (T0):** the host answers `git-lfs-authenticate` with an `https://lfs.github.com/<owner>/<repo>` `href` and the
    headers `Authorization: RemoteAuth …` and `Github-Deploy-Key`; the download token lives about 10 minutes (599 s) and the upload token
-   about 6 hours (21599 s). A channel can outlive a download token, so renewal is a normal path, not an edge case: HallPass renews on the
-   first use after the `expires_at` minus a safety margin (30 s) and once on a 401/403 from the batch or verify call, by running
+   about 6 hours (21599 s). A channel can outlive a download token, so renewal is a normal path, not an edge case: HallPass renews a token when it is used within 30 s of its stated expiry and once on a 401/403 from the batch or verify call, by running
    `git-lfs-authenticate` again on the same upstream SSH connection (a new session; no new approval, the grant is the same), and fails the
    command if the renewal itself is refused. Upstream, HallPass never tries `git-lfs-transfer`: GitHub does not support it, so
    `git-lfs-authenticate` + HTTPS is the baseline upstream path for every host. A key the host marks read-only makes an `upload`
@@ -256,7 +255,7 @@ write, gateway availability, the host's storage quota.
 | 10 | **Unrecorded content.** LFS content is not in the recording. | Same deviation as git packs (ADR-0047): the host keeps the content; OIDs and sizes are recorded so the exact objects can be retrieved from the host. |
 
 **Residual risks.** HallPass handles LFS content in memory (it could read it; it already could read git packs).
-Host-issued tokens are held by HallPass for their lifetime. A host that scopes its LFS token per repository but not per
+HallPass holds host-issued tokens in memory for the channel, renewing a token when it is used within 30 s of its stated expiry and once after a 401/403 from the batch or verify call. A host that scopes its LFS token per repository but not per
 operation still relies on HallPass's operation check. Locks are not supported: the `locking` capability is not
 advertised in the first version.
 
@@ -297,7 +296,7 @@ advertised in the first version.
   the git remote. **No API target changes** are needed: do not add `github.com` or storage hosts to API targets for
   LFS. If the gateway's own network egress is filtered, allow HTTPS to the host's LFS and storage host names found in
   T0. Policy rules, roles and approvals are unchanged; agents need git-lfs ≥ 3.0.
-- **Concurrency.** git-lfs runs 8 concurrent transfers by default, each a `git-lfs-transfer` channel next to the push's own channel, and every channel counts against the role's `max_concurrent_per_agent` (default 2). Without a change a push fails with `concurrency limit reached for this role` (seen against GitHub, evidence file). Agents set `git config lfs.concurrenttransfers 1` (a push then needs two channels: `git-receive-pack` and one LFS channel), or operators raise `max_concurrent_per_agent` on roles that use LFS.
+- **Concurrency.** git-lfs opens up to 8 concurrent transfers by default, for downloads as well as pushes. Each concurrent transfer is its own `git-lfs-transfer` SSH channel and counts against the role's `max_concurrent_per_agent` (default 2), which limits all of an agent's concurrent channels for the role. So a multi-object upload or download can fail with `concurrency limit reached for this role`, depending on timing (observed on a push to GitHub, evidence file). During a push, the `git-receive-pack` channel counts too. Agents set `git config lfs.concurrenttransfers 1` (a push then needs two channels: `git-receive-pack` and one LFS channel), or operators raise `max_concurrent_per_agent` on roles that use LFS.
 
 
 ## T0 findings (2026-12-01)

@@ -113,7 +113,7 @@ profile that has not opted in. Set `git.lfs.enabled: false` to keep the clearer 
 `git.lfs.max_batches_per_channel` (default 64, 1–10000; a profile may only lower it with `git.lfs.max_batches`) bounds the
 batch commands of one channel, since each is an authenticated call to the host; further batches get status 429.
 
-**Concurrency.** git-lfs runs 8 concurrent transfers by default, each a `git-lfs-transfer` channel that counts against the role's `max_concurrent_per_agent` (default 2, `internal/inventory/roles.go`) next to the push's own channel. Without a change a push fails with `concurrency limit reached for this role`. Agents should run `git config lfs.concurrenttransfers 1`, or raise `max_concurrent_per_agent` (it must not exceed `max_concurrent`) on roles that use LFS. Design and limits:
+**Concurrency.** git-lfs opens up to 8 concurrent transfers by default (`lfs.concurrenttransfers`), for downloads as well as pushes. Each concurrent transfer is its own `git-lfs-transfer` SSH channel, and every such channel counts against `max_concurrent_per_agent` (default 2, `internal/inventory/roles.go`) for the role, so a multi-object upload or download can fail with `concurrency limit reached for this role`, depending on timing. During a push, the `git-receive-pack` channel counts too. Agents can run `git config lfs.concurrenttransfers 1` (a push then needs two channels), or operators can raise `max_concurrent_per_agent` (it must not exceed `max_concurrent`) on roles that use LFS. Design and limits:
 [security/git-lfs.md](../security/git-lfs.md).
 
 ## Thin-push base fetch (R-17)

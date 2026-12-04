@@ -49,11 +49,12 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Changed
 
-- Docs, Git LFS: ADR-0065 is marked implemented and the GitHub verification is linked; the threat model, security guarantees,
-  test strategy and the design document are brought up to date. Operator and agent docs now explain that git-lfs runs 8
-  concurrent transfers by default while the role default `max_concurrent_per_agent` is 2, so pushes fail with
-  `concurrency limit reached for this role` unless agents run `git config lfs.concurrenttransfers 1` or operators raise
-  the limit for roles that use LFS.
+- Docs, Git LFS: ADR-0065 is marked implemented and the GitHub verification is linked; the threat model, security
+  guarantees, test strategy and the design document are brought up to date. Operator and agent docs now explain that
+  git-lfs runs up to 8 concurrent transfers by default, for downloads as well as pushes, while the role default
+  `max_concurrent_per_agent` is 2, so a multi-object upload or download can fail with `concurrency limit reached for
+  this role` unless agents run `git config lfs.concurrenttransfers 1` or operators raise the limit for roles that use
+  LFS.
 - Git LFS: with `git.lfs.enabled` true (the default), `git-lfs-transfer` now gets exit 82 (`repository not found
   or not permitted`) unless a profile has opted in, instead of the "not supported" message. Set `git.lfs.enabled:
   false` to keep that message. `git-lfs-authenticate` from agents is still refused, now with a hint to use git-lfs
