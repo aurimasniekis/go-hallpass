@@ -51,7 +51,6 @@ func (s *session) serverKind(ctx context.Context, serverID string) string {
 type accessCandidate struct {
 	vr     policy.VisibleRole
 	role   *inventory.Role
-	push   *gitproto.RefPolicy
 	active *access.Grant
 }
 
@@ -124,7 +123,9 @@ func (s *session) gitRemoteOp(ctx context.Context, gc gitRequest) int {
 		if err != nil || role.Git == nil || !role.Has(need) || (gc.lfsOp != "" && !role.Git.LFSEnabled()) {
 			continue
 		}
-		repos, push, err := role.Git.Compile()
+		// The rules are read again when the channel is registered, after any approval wait: this read only chooses
+		// the profile, and the channel runs under the rules RegisterChannel checks (ADR-0067 §1).
+		repos, _, err := role.Git.Compile()
 		if err != nil || !repos.Match(tgt.Repo) {
 			continue
 		}
@@ -132,7 +133,7 @@ func (s *session) gitRemoteOp(ctx context.Context, gc gitRequest) int {
 		if g == nil && !vr.Decision.Requestable() {
 			continue
 		}
-		cands = append(cands, accessCandidate{vr: vr, role: role, push: push, active: g})
+		cands = append(cands, accessCandidate{vr: vr, role: role, active: g})
 	}
 	if len(cands) == 0 {
 		return s.fail(errRepoNotFound())
@@ -152,17 +153,15 @@ func (s *session) gitRemoteOp(ctx context.Context, gc gitRequest) int {
 		return code
 	}
 	op := &sshproxy.GitOp{Service: gc.service, Repo: tgt.Repo, Forward: tgt.Forward}
-	switch {
-	case gc.lfsOp != "":
+	if gc.lfsOp != "" {
 		srv, err := s.h.Inventory.GetServer(ctx, vs.Server.ID)
 		if err != nil {
 			return s.fail(errRepoNotFound())
 		}
-		op.LFS = &sshproxy.LFSOp{Operation: gc.lfsOp, MaxObjectBytes: c.role.Git.LFS.MaxObjectBytes, MaxBatches: c.role.Git.LFS.MaxBatches, Hosts: srv.Git.LFSHosts()}
-	case gc.write:
-		op.Push = c.push
+		op.LFS = &sshproxy.LFSOp{Operation: gc.lfsOp, Hosts: srv.Git.LFSHosts()}
 	}
-	return s.proxy(ctx, &sshproxy.Session{
+	// A repository the role no longer covers when the channel is registered gets the open-time answer.
+	return s.proxyNotFound(ctx, errRepoNotFound(), &sshproxy.Session{
 		ConnectionID: s.c.ID, AgentID: s.c.AgentID, KeyID: s.c.KeyID, SourceIP: s.c.SourceIP.String(), Grant: g,
 		Kind: access.KindExec, Env: s.env, Agent: s.ch, AgentReqs: s.reqs, Notify: s.notice, Git: op, AgentSession: s.agentSession,
 	})

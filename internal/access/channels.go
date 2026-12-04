@@ -117,7 +117,11 @@ type ChannelReg struct {
 	ChannelID string
 	SessionID string
 	Grant     *Grant
-	Role      *inventory.Role
+	// Role is the role row read in the registering transaction. A git channel runs under its rules (the push rules in
+	// GitPush and the Git LFS limits in Role.Git.LFS), never under a copy read before the approval wait (ADR-0067 §1).
+	Role *inventory.Role
+	// GitPush is the push policy compiled from Role for a git-receive-pack channel (nil otherwise).
+	GitPush *gitproto.RefPolicy
 }
 
 // ErrCapability is returned when the role does not grant the requested channel type.
@@ -142,7 +146,7 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 	var reg *ChannelReg
 	err = svc.withPolicy(ctx, "access.register_channel", func(tx *store.Tx, snap *policy.Snapshot) error {
 		reg = nil
-		g, role, err := svc.checkChannel(ctx, tx, snap, in, sessID)
+		g, role, push, err := svc.checkChannel(ctx, tx, snap, in, sessID)
 		if err != nil {
 			return err
 		}
@@ -191,7 +195,7 @@ func (svc *Service) RegisterChannel(ctx context.Context, in RegisterInput) (*Cha
 			}
 		}
 		g.SessionID = sessID
-		reg = &ChannelReg{ChannelID: chID, SessionID: sessID, Grant: g, Role: role}
+		reg = &ChannelReg{ChannelID: chID, SessionID: sessID, Grant: g, Role: role, GitPush: push}
 		return nil
 	})
 	if err != nil {
@@ -222,51 +226,56 @@ func (svc *Service) channelSession(ctx context.Context, in RegisterInput) (strin
 // checkChannel makes every check of RegisterChannel except the concurrency limits, inside the caller's policy
 // transaction: the grant belongs to the agent (or operator) and agent session, no lockdown, the grant is active and
 // not expiring within MinRemainingToConnect, the current policy still allows agent/server/role, the authenticating key
-// is still active and the agent's, the access session is open, and the grant's snapshotted capabilities and the
-// current role both hold the capability the channel needs. RevalidateGit runs the same checks (ADR-0064).
-func (svc *Service) checkChannel(ctx context.Context, tx *store.Tx, snap *policy.Snapshot, in RegisterInput, sessID string) (*Grant, *inventory.Role, error) {
+// is still active and the agent's, the access session is open, the grant's snapshotted capabilities and the
+// current role both hold the capability the channel needs, and for a git channel the current role's repository patterns
+// still cover the repository. RevalidateGit runs the same checks (ADR-0064).
+//
+// For git-receive-pack it also returns the push policy compiled from the same role row: the role may have changed
+// since sshfront chose it (for example while the request waited for approval), and the channel must run under the
+// rules that were checked here (HP-SSH-025, ADR-0067 §1).
+func (svc *Service) checkChannel(ctx context.Context, tx *store.Tx, snap *policy.Snapshot, in RegisterInput, sessID string) (*Grant, *inventory.Role, *gitproto.RefPolicy, error) {
 	gr, err := tx.Q.GetGrant(ctx, in.GrantID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	g := grantFromRow(gr)
 	if g.AgentID != in.AgentID || g.OperatorID != in.OperatorID || g.AgentSession != in.AgentSession {
-		return nil, nil, ErrNotFoundOrForbidden
+		return nil, nil, nil, ErrNotFoundOrForbidden
 	}
 	if snap.Lockdown {
-		return nil, nil, ErrLockdown
+		return nil, nil, nil, ErrLockdown
 	}
 	if !g.ActiveAt(tx.Now.Add(svc.opts.MinRemainingToConnect)) {
-		return nil, nil, ErrAccessEnded
+		return nil, nil, nil, ErrAccessEnded
 	}
 	if g.Console() {
 		// A web terminal: no agent key or agent rules; the server and role must still be live and the operator
 		// still an enabled administrator (ADR-0055).
 		if !snap.EvaluateConsole(g.ServerID, g.RoleID).Requestable() {
-			return nil, nil, ErrAccessEnded
+			return nil, nil, nil, ErrAccessEnded
 		}
 		if err := consoleOperator(ctx, tx.Q, policy.OperatorInfo{ID: g.OperatorID}); err != nil {
-			return nil, nil, ErrAccessEnded
+			return nil, nil, nil, ErrAccessEnded
 		}
 	} else {
 		if !snap.Evaluate(g.AgentID, g.ServerID, g.RoleID).Requestable() {
-			return nil, nil, ErrAccessEnded
+			return nil, nil, nil, ErrAccessEnded
 		}
 		key, err := tx.Q.GetAgentKey(ctx, in.KeyID)
 		if err != nil || key.State != "active" || key.AgentID != in.AgentID {
-			return nil, nil, ErrAccessEnded
+			return nil, nil, nil, ErrAccessEnded
 		}
 	}
 	s, err := tx.Q.GetSession(ctx, sessID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if s.State != "open" {
-		return nil, nil, ErrAccessEnded
+		return nil, nil, nil, ErrAccessEnded
 	}
 	roleRow, err := tx.Q.GetRole(ctx, g.RoleID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	role := inventory.RoleFromRow(roleRow)
 	need := inventory.CapExec
@@ -274,16 +283,16 @@ func (svc *Service) checkChannel(ctx context.Context, tx *store.Tx, snap *policy
 	case in.GitService == gitproto.LFSTransfer:
 		switch {
 		case !role.Git.LFSEnabled():
-			return nil, nil, ErrCapability
+			return nil, nil, nil, ErrCapability
 		case in.GitLFSOperation == gitproto.LFSUpload:
 			need = inventory.CapGitWrite
 		case in.GitLFSOperation == gitproto.LFSDownload:
 			need = inventory.CapGitRead
 		default:
-			return nil, nil, ErrCapability
+			return nil, nil, nil, ErrCapability
 		}
 	case in.GitLFSOperation != "":
-		return nil, nil, ErrCapability
+		return nil, nil, nil, ErrCapability
 	case in.GitService == gitproto.ReceivePack:
 		need = inventory.CapGitWrite
 	case in.GitService != "":
@@ -296,20 +305,34 @@ func (svc *Service) checkChannel(ctx context.Context, tx *store.Tx, snap *policy
 		need = inventory.CapShell
 	}
 	if (in.GitService != "" || in.Subsystem != "" || in.APIHost != "") && (in.Kind != KindExec || in.PTY) {
-		return nil, nil, ErrCapability
+		return nil, nil, nil, ErrCapability
 	}
 	if !slices.Contains(g.Capabilities, need) || !role.Has(need) || (in.PTY && (!role.Has(inventory.CapPTY) || !slices.Contains(g.Capabilities, inventory.CapPTY))) {
-		return nil, nil, ErrCapability
+		return nil, nil, nil, ErrCapability
 	}
-	return g, role, nil
+	var push *gitproto.RefPolicy
+	if in.GitService != "" {
+		// The same answer as a repository no profile covers when the git command was opened (exit 82).
+		if role.Git == nil {
+			return nil, nil, nil, ErrNotFoundOrForbidden
+		}
+		repos, p, err := role.Git.Compile()
+		if err != nil || !repos.Match(in.GitRepo) {
+			return nil, nil, nil, ErrNotFoundOrForbidden
+		}
+		if in.GitService == gitproto.ReceivePack {
+			push = p
+		}
+	}
+	return g, role, push, nil
 }
 
 // RevalidateGit checks, without registering anything, that the git channel reg (registered with in) may still read
 // from its repository: every check of RegisterChannel except the concurrency limits (checkChannel, with the storage
-// reserve and the access session), then capability in both the grant's snapshotted capabilities and the current role,
-// and the repository patterns of the current role row (not the set compiled when the channel was opened) still
-// matching in.GitRepo. A thin push fetches its delta bases from the host only after this passed (R-17, ADR-0064,
-// docs/security/thin-push-bases.md §4.1). It returns the current role.
+// reserve and the access session; it also re-matches the repository patterns of the current role row against
+// in.GitRepo), then capability in both the grant's snapshotted capabilities and the current role. A thin push fetches
+// its delta bases from the host only after this passed (R-17, ADR-0064, docs/security/thin-push-bases.md §4.1). It
+// returns the current role.
 //
 // Errors: ErrCapability when the grant or the role lacks capability; ErrNotFoundOrForbidden when the repository is no
 // longer covered; ErrAccessEnded, ErrLockdown or ErrStorageUnavailable when access no longer holds (a channel that lost
@@ -328,7 +351,7 @@ func (svc *Service) RevalidateGit(ctx context.Context, reg *ChannelReg, in Regis
 	var role *inventory.Role
 	err = svc.withPolicy(ctx, "access.revalidate_git", func(tx *store.Tx, snap *policy.Snapshot) error {
 		role = nil
-		g, r, err := svc.checkChannel(ctx, tx, snap, in, sessID)
+		g, r, _, err := svc.checkChannel(ctx, tx, snap, in, sessID)
 		if errors.Is(err, ErrCapability) {
 			return ErrAccessEnded
 		}
@@ -337,13 +360,6 @@ func (svc *Service) RevalidateGit(ctx context.Context, reg *ChannelReg, in Regis
 		}
 		if !slices.Contains(g.Capabilities, capability) || !r.Has(capability) {
 			return ErrCapability
-		}
-		if r.Git == nil {
-			return ErrNotFoundOrForbidden
-		}
-		repos, _, err := r.Git.Compile()
-		if err != nil || !repos.Match(in.GitRepo) {
-			return ErrNotFoundOrForbidden
 		}
 		role = r
 		return nil
