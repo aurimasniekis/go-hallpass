@@ -56,6 +56,13 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 		t.refuse("git_push_refused")
 		return nil, false
 	}
+	push := reg.GitPush // compiled from the role RegisterChannel checked
+	if push == nil {
+		t.say("push refused: no push rules")
+		_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvGitPushRefused, "", map[string]any{"repo": s.Git.Repo, "error": "no push rules"})
+		t.refuse("git_push_refused")
+		return nil, false
+	}
 	updates := make([]map[string]any, 0, len(pc.Updates))
 	for _, u := range pc.Updates {
 		action := "update"
@@ -67,7 +74,7 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 		}
 		updates = append(updates, map[string]any{"ref": u.Ref, "old": u.Old, "new": u.New, "action": action})
 	}
-	if denied := s.Git.Push.CheckAll(pc.Updates); len(denied) > 0 {
+	if denied := push.CheckAll(pc.Updates); len(denied) > 0 {
 		refused := make([]map[string]any, 0, len(denied))
 		for _, d := range denied {
 			t.say("push refused: " + d.Ref + ": " + d.Reason)
@@ -79,7 +86,7 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 	}
 	var checks []int
 	for i, u := range pc.Updates {
-		if s.Git.Push.NeedsFastForward(u) {
+		if push.NeedsFastForward(u) {
 			checks = append(checks, i)
 		}
 	}

@@ -729,6 +729,11 @@ func (s *session) obtainGrant(ctx context.Context, vs policy.VisibleServer, vr p
 
 // proxy runs the destination channel and maps a gateway-side failure to the agent's exit code.
 func (s *session) proxy(ctx context.Context, ps *sshproxy.Session) int {
+	return s.proxyNotFound(ctx, grammar.NotFoundOrForbidden(), ps)
+}
+
+// proxyNotFound is proxy with the error shown when the channel is refused as not found or not permitted.
+func (s *session) proxyNotFound(ctx context.Context, notFound *grammar.Error, ps *sshproxy.Session) int {
 	res := s.h.Proxy.Run(ctx, ps)
 	if res.Delivered {
 		return -1
@@ -744,7 +749,7 @@ func (s *session) proxy(ctx context.Context, ps *sshproxy.Session) int {
 	case int(grammar.ExitLimitExceeded):
 		return s.fail(grammar.NewError(grammar.ExitLimitExceeded, "concurrency limit reached for this role"))
 	case int(grammar.ExitNotFoundOrForbidden):
-		return s.fail(grammar.NotFoundOrForbidden())
+		return s.fail(notFound)
 	}
 	return s.fail(grammar.Internal())
 }
