@@ -415,6 +415,33 @@ func TestHealthTransitions(t *testing.T) {
 	}
 }
 
+func TestTxTimedObserverReportsCommit(t *testing.T) {
+	var got, readCommit atomic.Int64
+	s := openTest(t, Options{TxTimedObserver: func(name string, d, commit time.Duration, err error) {
+		if name == "t.write" {
+			got.Store(int64(commit))
+			if commit <= 0 || commit > d {
+				t.Errorf("commit %s outside (0, %s]", commit, d)
+			}
+		}
+		if name == "t.read" {
+			readCommit.Store(int64(commit) + 1)
+		}
+	}})
+	if err := s.W().TxNamed(context.Background(), "t.write", func(tx *Tx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got.Load() <= 0 {
+		t.Fatal("commit time not reported")
+	}
+	if err := s.ReadTxNamed(context.Background(), "t.read", func(q *db.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if readCommit.Load() != 1 {
+		t.Fatalf("read transaction commit = %d, want 0", readCommit.Load()-1)
+	}
+}
+
 func TestTxObserverAndIncrementalVacuum(t *testing.T) {
 	var calls atomic.Int32
 	s := openTest(t, Options{TxObserver: func(string, time.Duration, error) { calls.Add(1) }})

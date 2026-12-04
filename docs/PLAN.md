@@ -149,7 +149,7 @@ segments, flush the outbox state, close the DB (WAL checkpoint `TRUNCATE`) and r
 - **Rule:** a write transaction never spans network I/O, SSH traffic, approval waits, file fsyncs, or calls into
   `notify`/`sshproxy`/`recording`. This is enforced structurally: `Writer.Tx` callbacks receive only `*db.Queries` and a clock,
   and a `go vet`-style analyzer (WP01 `tools/analyzers/txscope`) flags calls to banned packages inside `Tx` closures.
-- Tx duration histogram; tests fail if any Tx exceeds 100 ms, after discounting measured process stalls (HP-DB-004, ADR-0066).
+- Tx duration histogram; tests fail if any Tx exceeds 100 ms, after discounting measured process stalls and COMMIT time (HP-DB-004, ADR-0066, ADR-0068).
 - Busy handling: `busy_timeout=5000` covers reader/checkpoint interplay. On `SQLITE_BUSY`/`SQLITE_LOCKED` the writer retries
   with full-jitter backoff (10 ms base, 5 attempts, 1 s cap), then returns `ErrStorageBusy`, which maps to readiness
   degradation if sustained > 30 s.
@@ -1559,7 +1559,7 @@ check · R recovery drill · SR security review · D documentation review.
 - [x] `HP-DB-001` Pure-Go driver — WP03 — evidence: C — ✅ tested (local) @ WP03: modernc.org/sqlite; `CGO_ENABLED=0` linux/amd64+arm64 builds
 - [x] `HP-DB-002` Per-connection pragmas — WP03 — evidence: I — ✅ tested (local) @ WP03: DSN pragmas; VerifyPragmas over every pooled conn at startup + TestPragmasEveryConnection
 - [x] `HP-DB-003` Writer/reader split — WP03 — evidence: I, S — ✅ tested: single writer (BEGIN IMMEDIATE), query_only readers, 5 jittered busy retries (TestConcurrentWriters, TestBusyRetryAndGiveUp); writer wait histogram and queue-depth gauge exported (TestWriterMetrics, TestWriterQueueDepth)
-- [x] `HP-DB-004` Short transactions — WP03 — evidence: I, C — ✅ tested (local) @ WP03: txscope analyzer + storetest fails tx > 100 ms after discounting measured process stalls (heartbeat gaps ≥ 50 ms with < 10 % process CPU progress, ADR-0066; `HP_TEST_TX_MAX=500ms` race-job override); guard tests incl. long-tx-plus-short-stall fails and short-tx-plus-long-stall passes, SIGSTOP excused, oversubscription repro fails, stable under GOMAXPROCS=1 -race -count=50; externally unverified
+- [x] `HP-DB-004` Short transactions — WP03 — evidence: I, C — ✅ tested (local) @ WP03: txscope analyzer + storetest fails tx > 100 ms after discounting measured process stalls (heartbeat gaps ≥ 50 ms with < 10 % process CPU progress, ADR-0066, and COMMIT/fsync time, ADR-0068, proposed; `HP_TEST_TX_MAX=500ms` race-job override); guard tests incl. long-tx-plus-short-stall fails and short-tx-plus-long-stall passes, SIGSTOP excused, oversubscription repro fails, stable under GOMAXPROCS=1 -race -count=50; externally unverified
 - [x] `HP-DB-005` Safe migrations — WP03 — evidence: I, FI — ✅ tested (local) @ WP03: goose embedded forward-only, under flock, pre-migration VACUUM INTO snapshot, failure rollback + newer-schema refusal tests
 - [x] `HP-DB-006` Single active instance — WP03 — evidence: I — ✅ tested (local) @ WP03: flock hallpass.lock (TestSecondOwnerRefused)
 - [x] `HP-DB-007` Unsupported storage refusal — WP03 — evidence: I — ✅ tested (local, Linux container) @ WP03: statfs magic check; `make test-netfs` verifies refusal on a FUSE mount
