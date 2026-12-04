@@ -1828,6 +1828,14 @@
     of its change (late passes end unchecked channels as `check_failed`), a slow pass that does not delay a grant revocation or lockdown,
     a version move between batches (restart), errors that fail closed, the deadline, a page boundary of the cursor, a
     clock step, the HP-DB-004 guard on the reader transactions, and the bound (latency ≤ 5 s).
+  - **T3 implementation notes (PR #53, accepted in review; none changes a decision of this ADR).** Five deviations
+    from the text above: (1) `Enforcer.Register` takes a `ctx` (its re-check wait is bounded by the pass budget and
+    by `ctx`); (2) the live re-check does not apply `MinRemainingToConnect`: expiry ends live channels, the margin
+    is only for new ones; (3) `ReadTxNamed` reports to the test observer only, with no `store_tx_*` metrics: HP-DB-004
+    is a test-time obligation and the guard now covers reader transactions; (4) the role cursor is independent of the
+    grant cursor, so a failing grant cursor does not hide role changes (both feed `enforcer_reconcile_errors_total`);
+    (5) the metrics enums moved from T4 into T3. T3 also adds migration 0035 (`role_updated_index`) for the cursor's
+    keyset. The ADR status line is left to T6.
   - **T4 (medium): call sites and wiring.** Publish `role.changed` from `UpdateRole`, `SetRoleEnabled` and
     `DeleteRole`. Fill the new `Live` fields in `sshproxy` (`proxy.go`, `lfs.go`) and web terminals. In
     `apiproxy` (**risky part**): a per-channel request context so one channel's in-flight requests can be cancelled
