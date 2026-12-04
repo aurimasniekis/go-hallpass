@@ -219,7 +219,51 @@ func TestCoversHost(t *testing.T) {
 // A response cut mid-body by the channel's end reaches the agent as a broken stream (unexpected EOF), never as a body
 // that ends cleanly, and the timeline records the abort instead of a complete response.
 func TestTunnelChannelEndAbortsStreamingResponse(t *testing.T) {
+	newFx(t).cutStream()
+}
+
+// The transport acts on a cancellation asynchronously: an upstream that ends its stream when it sees the request
+// canceled can get a clean end of the body through before its connection is closed (the cancellation closes it with a
+// TLS close_notify first). A body that ends after its channel ended is still a cut: the agent sees a broken stream and
+// the timeline records the abort, never a complete response.
+func TestTunnelCutResponseEndingCleanlyUpstreamStaysCut(t *testing.T) {
 	f := newFx(t)
+	f.proxy.upstream = cleanEndOnCancel{f.proxy.transport}
+	f.cutStream()
+}
+
+// cleanEndOnCancel makes the /stream body end with io.EOF once its request is canceled, as the race above does.
+type cleanEndOnCancel struct{ rt http.RoundTripper }
+
+func (c cleanEndOnCancel) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.rt.RoundTrip(r)
+	if err == nil && r.URL.Path == "/stream" {
+		resp.Body = &endOnCancelBody{ReadCloser: resp.Body, ctx: r.Context()}
+	}
+	return resp, err
+}
+
+type endOnCancelBody struct {
+	io.ReadCloser
+	ctx  context.Context
+	read int
+}
+
+func (b *endOnCancelBody) Read(p []byte) (int, error) {
+	if b.read < len("data: one\n\n") {
+		n, err := b.ReadCloser.Read(p)
+		b.read += n
+		return n, err
+	}
+	<-b.ctx.Done()
+	return 0, io.EOF
+}
+
+// cutStream reads the first event of a streamed response, ends the read channel, and checks that the agent sees a
+// broken stream and the timeline an aborted request.
+func (f *fx) cutStream() {
+	t := f.t
+	t.Helper()
 	c := f.client()
 	if st, e := f.do(c, "GET", "/repos/acme/api", ""); st != 200 {
 		t.Fatalf("read: %d %+v", st, e)
@@ -253,6 +297,50 @@ func TestTunnelChannelEndAbortsStreamingResponse(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("no aborted api.request in the timeline: %v", err)
+		}
+	}
+}
+
+// A response cut mid-body closes the tunnel's connection: the channels of the other profiles end with the tunnel-level
+// reason response_aborted, not client_closed (ADR-0067 item 9).
+func TestTunnelAbortedResponseRecordsReasonForOtherChannels(t *testing.T) {
+	f := newFx(t)
+	c, _ := f.twoProfiles()
+	req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/stream", nil)
+	must(t, err)
+	resp, err := c.Do(req)
+	must(t, err)
+	defer resp.Body.Close()
+	buf := make([]byte, len("data: one\n\n"))
+	_, err = io.ReadFull(resp.Body, buf)
+	must(t, err)
+	f.removeAPICapability(f.read.ID) // ends the read channel, which cuts the streamed response
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("the cut stream ended with %v, want unexpected EOF", err)
+	}
+	_, reason, _ := f.waitState(f.write.ID, "closed")
+	if reason != access.ReasonResponseAborted {
+		t.Fatalf("the other profile's channel closed with %q, want %q", reason, access.ReasonResponseAborted)
+	}
+}
+
+// An agent that leaves mid-stream cancels the request and fails the upstream read, but it closed the connection itself:
+// every channel stays client_closed, not response_aborted.
+func TestTunnelAgentLeavingMidStreamStaysClientClosed(t *testing.T) {
+	f := newFx(t)
+	c, _ := f.twoProfiles()
+	req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/stream", nil)
+	must(t, err)
+	resp, err := c.Do(req)
+	must(t, err)
+	buf := make([]byte, len("data: one\n\n"))
+	_, err = io.ReadFull(resp.Body, buf)
+	must(t, err)
+	must(t, resp.Body.Close())
+	c.CloseIdleConnections()
+	for _, id := range []string{f.read.ID, f.write.ID} {
+		if _, reason, _ := f.waitState(id, "closed"); reason != "client_closed" {
+			t.Fatalf("channel of role %s closed with %q, want client_closed", id, reason)
 		}
 	}
 }
