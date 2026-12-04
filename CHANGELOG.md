@@ -18,6 +18,9 @@ agent JSON schemas, the recording format and the database schema).
 
 - API tunnels: when a response is cut mid-body the tunnel's connection closes, and the channels of the other access
   profiles are now recorded with the close reason `response_aborted` instead of `client_closed`.
+- API tunnels: a streamed response whose access ended could, rarely, reach the agent as a complete response when the
+  API ended its stream in reaction to the cancelled request. A body that ends after its request was cancelled is now
+  always aborted, so the agent sees a broken stream and the timeline records the abort.
 - A Git LFS session no longer races its own termination notice at session end: the final half-close of the agent
   channel now waits (bounded to 2 s) for a notice still being written, as the other session paths already did, and a
   termination that arrives after the channel was finished writes no notice at all.

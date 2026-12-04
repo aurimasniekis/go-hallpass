@@ -1700,6 +1700,9 @@
        terminates the tunnel. A response cut mid-body (the upstream failed or the channel ended) is aborted, which
        closes the tunnel's single HTTP/1.1 connection: the channels of the other profiles end with it, are recorded
        with the tunnel-level reason `response_aborted` (not `client_closed`), and the agent reconnects. A channel cut at the very moment the agent leaves can still be recorded either way.
+       A body that ends cleanly after its request was cancelled counts as cut too: the transport acts on a
+       cancellation asynchronously, and an upstream that ends its stream when it sees the cancellation can get a clean
+       end through first, which would otherwise reach the agent as a complete response.
      - *shell, exec, SFTP:* SIGHUP and close (as today). A partially written remote file stays, as on revocation.
   10. **Bound.** Termination happens within **5 s** of the role change being committed (`EnforcementBound`,
       HP-GRT-008): through the event, at most the 2 s pass budget after the enqueue, which is at once; through a lost

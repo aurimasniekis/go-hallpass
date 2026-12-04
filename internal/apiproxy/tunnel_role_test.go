@@ -219,7 +219,51 @@ func TestCoversHost(t *testing.T) {
 // A response cut mid-body by the channel's end reaches the agent as a broken stream (unexpected EOF), never as a body
 // that ends cleanly, and the timeline records the abort instead of a complete response.
 func TestTunnelChannelEndAbortsStreamingResponse(t *testing.T) {
+	newFx(t).cutStream()
+}
+
+// The transport acts on a cancellation asynchronously: an upstream that ends its stream when it sees the request
+// canceled can get a clean end of the body through before its connection is closed (the cancellation closes it with a
+// TLS close_notify first). A body that ends after its channel ended is still a cut: the agent sees a broken stream and
+// the timeline records the abort, never a complete response.
+func TestTunnelCutResponseEndingCleanlyUpstreamStaysCut(t *testing.T) {
 	f := newFx(t)
+	f.proxy.upstream = cleanEndOnCancel{f.proxy.transport}
+	f.cutStream()
+}
+
+// cleanEndOnCancel makes the /stream body end with io.EOF once its request is canceled, as the race above does.
+type cleanEndOnCancel struct{ rt http.RoundTripper }
+
+func (c cleanEndOnCancel) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.rt.RoundTrip(r)
+	if err == nil && r.URL.Path == "/stream" {
+		resp.Body = &endOnCancelBody{ReadCloser: resp.Body, ctx: r.Context()}
+	}
+	return resp, err
+}
+
+type endOnCancelBody struct {
+	io.ReadCloser
+	ctx  context.Context
+	read int
+}
+
+func (b *endOnCancelBody) Read(p []byte) (int, error) {
+	if b.read < len("data: one\n\n") {
+		n, err := b.ReadCloser.Read(p)
+		b.read += n
+		return n, err
+	}
+	<-b.ctx.Done()
+	return 0, io.EOF
+}
+
+// cutStream reads the first event of a streamed response, ends the read channel, and checks that the agent sees a
+// broken stream and the timeline an aborted request.
+func (f *fx) cutStream() {
+	t := f.t
+	t.Helper()
 	c := f.client()
 	if st, e := f.do(c, "GET", "/repos/acme/api", ""); st != 200 {
 		t.Fatalf("read: %d %+v", st, e)

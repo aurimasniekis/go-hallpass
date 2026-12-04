@@ -539,7 +539,7 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 		t.respondError(w, http.StatusBadGateway, "credential", "the access profile's credential could not be used; ask an operator")
 		return
 	}
-	resp, err := t.p.transport.RoundTrip(out)
+	resp, err := t.p.upstream.RoundTrip(out)
 	if err != nil {
 		status, code, msg := http.StatusBadGateway, "upstream", t.host+" could not be reached"
 		if errors.Is(err, context.Canceled) {
@@ -558,6 +558,13 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	h.Del("Alt-Svc") // keep clients on this tunnel
 	w.WriteHeader(resp.StatusCode)
 	n, err := copyFlush(w, resp.Body)
+	if err == nil && ctx.Err() != nil {
+		// The transport acts on a cancellation asynchronously, so a body read can still end with io.EOF after the
+		// request was canceled: an upstream that ends its stream when it sees the cancellation sends a clean end
+		// before its connection is closed. The channel ended or the agent left before the body was known to be
+		// complete: that is a cut, never a complete response.
+		err = context.Cause(ctx)
+	}
 	if err != nil {
 		// The body was cut (the channel ended, the upstream failed, the agent left): the agent must see a broken
 		// response, not a body that ends cleanly, and the timeline must not show a complete one.

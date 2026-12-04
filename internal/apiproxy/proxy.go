@@ -78,6 +78,8 @@ type Proxy struct {
 	log       *slog.Logger
 	leafKey   *ecdsa.PrivateKey
 	transport *http.Transport
+	// upstream sends a forwarded request: the transport, or a test's wrapper of it.
+	upstream http.RoundTripper
 
 	mu     sync.Mutex
 	leaves map[string]*leafCert          // server ID + host → cached leaf
@@ -165,6 +167,7 @@ func New(o Options) (*Proxy, error) {
 		ResponseHeaderTimeout: 2 * time.Minute,
 		ExpectContinueTimeout: time.Second,
 	}
+	p.upstream = p.transport
 	return p, nil
 }
 
