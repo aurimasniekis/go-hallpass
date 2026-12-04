@@ -48,6 +48,9 @@ type Options struct {
 	// TxObserver, if set, receives the duration and outcome of every write transaction and of every named read
 	// transaction (ReadTxNamed).
 	TxObserver TxObserver
+	// TxTimedObserver, if set, is also called for each of those, with the time spent in COMMIT (zero for read
+	// transactions). It is for test guards (internal/store/storetest).
+	TxTimedObserver TxTimedObserver
 	// Metrics, if set, records write transaction duration and results, busy retries and writer wait time
 	// (HP-DB-003, HP-DB-004). Nil disables metrics.
 	Metrics *metrics.Metrics
@@ -165,7 +168,7 @@ func (s *Store) open(ctx context.Context, opts Options) error {
 	if err := secureFiles(s.dir); err != nil {
 		return err
 	}
-	s.writer = &Writer{db: s.wdb, clock: s.clock, health: s.health, observer: opts.TxObserver, metrics: opts.Metrics}
+	s.writer = &Writer{db: s.wdb, clock: s.clock, health: s.health, observer: opts.TxObserver, timed: opts.TxTimedObserver, metrics: opts.Metrics}
 	s.health.mu.Lock()
 	s.health.probe = s.writer.spaceProbe
 	s.health.mu.Unlock()
@@ -274,8 +277,13 @@ func secureFiles(dir string) error {
 func (s *Store) ReadTxNamed(ctx context.Context, name string, fn func(q *db.Queries) error) error {
 	start := time.Now()
 	err := s.ReadTx(ctx, fn)
-	if s.writer != nil && s.writer.observer != nil {
-		s.writer.observer(name, time.Since(start), err)
+	if s.writer != nil {
+		if s.writer.observer != nil {
+			s.writer.observer(name, time.Since(start), err)
+		}
+		if s.writer.timed != nil {
+			s.writer.timed(name, time.Since(start), 0, err)
+		}
 	}
 	return err
 }

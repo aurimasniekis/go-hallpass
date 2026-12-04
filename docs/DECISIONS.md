@@ -1883,6 +1883,34 @@
   - Order: T2a (in progress) → T3 → T4 → T5 → T6. T3 and T4 can be developed in parallel against an agreed
     `RecheckLive` and `Live` signature.
 
+### ADR-0068 — HP-DB-004 test guard also discounts COMMIT wall time (security-relevant change)
+
+- **Status:** accepted (2026-12-04, operator sign-off; same class of change as ADR-0066). **Security-relevant change.**
+- **Context:** on GitHub runners two budgets failed with write transactions over their limit, with 0 s of stall
+  discounted (keyring, recording, opauth, access.register_channel, inventory.create_role, access.decide). The 100 ms
+  non-race coverage run failed with transactions of 111 ms and up. The race job (`HP_TEST_TX_MAX=500ms`) failed with
+  transactions above its 500 ms budget, up to 704 ms (a failure has to exceed the budget, so its range is 500 ms to
+  704 ms). The process was running, so ADR-0066's CPU-stall discount does not apply. The time was spent in `Commit`
+  (WAL frame writing, fsync and scheduling delay on the runner's disk), which the transaction callback does not control.
+- **Decision:** the store measures the wall time of the final `COMMIT` call of each write transaction, which covers WAL
+  frame writing, fsync and scheduling delay, and reports it to a new
+  optional `Options.TxTimedObserver` (read transactions report 0). The guard now fails a transaction when
+  `duration − process stall − COMMIT time > MaxTxDuration`; the discounted COMMIT time is capped so that the two
+  discounts never exceed the duration, and the failure message lists both. Everything else is still charged: the
+  callback, `BEGIN IMMEDIATE` lock acquisition, busy retries and their backoff.
+- **Why this option:** a separate larger CI budget would also hide a real 600 ms hold; report-only would stop
+  catching anything. Discounting only COMMIT keeps the guard sensitive to what HP-DB-004 is about (a lock held across
+  network I/O, an approval wait or a sleep, all of which happen before COMMIT), and removes exactly the host-dependent
+  part. Unchanged: the budgets (100 ms; 500 ms in the race job), the `txscope` analyzer, GOAL.md HP-DB-004 text.
+- **Security-relevant change:** a transaction may now wall-clock longer than the budget in a test when the excess was
+  spent in COMMIT (WAL writes, fsync or scheduling delay). Production behaviour changes only by one added `time.Now` pair around `Commit` and an unused-by-default
+  observer hook. **Limitation:** a regression that makes COMMIT itself slow (for example a huge write set) is no longer
+  caught by this guard; the `store.tx` duration metric still records it, and HP-DB-004's "no fsync inside a
+  transaction" rule is enforced statically by txscope.
+- **Tests:** a transaction held across a sleep still fails; `effective` unit cases (slow COMMIT only passes, slow
+  before COMMIT fails, stall plus commit, cap, negative); the store reports a positive COMMIT time for writes and 0 for
+  named reads.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |

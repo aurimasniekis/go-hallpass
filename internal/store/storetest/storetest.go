@@ -33,11 +33,21 @@ func WithDir(dir string) Option { return func(o *store.Options) { o.DataDir = di
 
 // Open opens a store in a new temporary data directory and closes it at test cleanup. Any successful write
 // transaction or named read transaction (store.ReadTxNamed) slower than MaxTxDuration fails the test, after discounting the time the whole test process was not
-// scheduled while the transaction ran (ADR-0066).
+// scheduled while the transaction ran (ADR-0066) and the time spent in COMMIT, which is host fsync latency (ADR-0068).
 func Open(t testing.TB, opts ...Option) *store.Store {
 	t.Helper()
 	s, _ := open(t, opts...)
 	return s
+}
+
+// effective is the time charged to a transaction of elapsed time d, of which stall was a process stall and commit
+// the final COMMIT (WAL append and fsync). COMMIT is host I/O latency, not time the transaction holds the lock for
+// its own work, so it is discounted (ADR-0068), capped at the elapsed time not already discounted as a stall so
+// that the two discounts never exceed d. Everything before COMMIT (the callback, BEGIN, retries) is still charged.
+// It returns the charged time and the commit time actually discounted.
+func effective(d, stall, commit time.Duration) (time.Duration, time.Duration) {
+	commit = max(0, min(commit, d-stall))
+	return d - stall - commit, commit
 }
 
 // open is Open that also returns the heartbeat, so tests can inject simulated stalls.
@@ -47,16 +57,17 @@ func open(t testing.TB, opts ...Option) (*store.Store, *heartbeat) {
 	hb := startHeartbeat(t)
 	o := store.Options{
 		DataDir: filepath.Join(t.TempDir(), "data"),
-		TxObserver: func(name string, d time.Duration, err error) {
+		TxTimedObserver: func(name string, d, commit time.Duration, err error) {
 			if err != nil {
 				return
 			}
 			stall := hb.stallWithin(d)
-			if d-stall > MaxTxDuration {
+			eff, commit := effective(d, stall, commit)
+			if eff > MaxTxDuration {
 				mu.Lock()
 				defer mu.Unlock()
-				t.Errorf("transaction %q took %s, %s after discounting %s of process stall (> %s, HP-DB-004)",
-					name, d, d-stall, stall, MaxTxDuration)
+				t.Errorf("transaction %q took %s, %s after discounting %s of process stall and %s of COMMIT (> %s, HP-DB-004)",
+					name, d, eff, stall, commit, MaxTxDuration)
 			}
 		},
 	}

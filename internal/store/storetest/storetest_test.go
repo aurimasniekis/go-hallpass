@@ -111,6 +111,48 @@ func TestStalledTransactionPasses(t *testing.T) {
 	}
 }
 
+// A transaction held across a sleep (the network or approval-wait shape HP-DB-004 forbids) fails: sleeping is time
+// before COMMIT, which is never discounted.
+func TestTransactionHeldAcrossSleepFails(t *testing.T) {
+	withBudget(t, 100*time.Millisecond)
+	rec := &recorder{TB: t}
+	s, _ := open(rec)
+	// Called through a variable: the txscope analyzer forbids a direct sleep, which is what the guard backs up.
+	pause := time.Sleep
+	err := s.W().Tx(context.Background(), func(tx *store.Tx) error {
+		pause(250 * time.Millisecond)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := rec.count(); n != 1 {
+		t.Fatalf("transaction held across a sleep reported %d times, want 1: %q", n, rec.errs)
+	}
+}
+
+// COMMIT time is discounted, the rest of the transaction is not (ADR-0068).
+func TestEffectiveDiscountsCommitOnly(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	for _, c := range []struct {
+		name                     string
+		d, stall, commit         time.Duration
+		wantEff, wantCommitTaken time.Duration
+	}{
+		{"no discounts", ms(80), 0, 0, ms(80), 0},
+		{"slow fsync only", ms(300), 0, ms(290), ms(10), ms(290)},
+		{"slow before commit", ms(300), 0, ms(5), ms(295), ms(5)},
+		{"stall and commit", ms(500), ms(200), ms(250), ms(50), ms(250)},
+		{"commit capped at what the stall left", ms(300), ms(250), ms(200), 0, ms(50)},
+		{"negative commit ignored", ms(300), 0, -ms(5), ms(300), 0},
+	} {
+		eff, commit := effective(c.d, c.stall, c.commit)
+		if eff != c.wantEff || commit != c.wantCommitTaken {
+			t.Errorf("%s: effective(%s, %s, %s) = %s, %s; want %s, %s", c.name, c.d, c.stall, c.commit, eff, commit, c.wantEff, c.wantCommitTaken)
+		}
+	}
+}
+
 // A fast transaction passes with no stall at all.
 func TestFastTransactionPasses(t *testing.T) {
 	rec := &recorder{TB: t}
