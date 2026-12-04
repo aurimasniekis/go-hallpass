@@ -65,12 +65,17 @@ func (l *Live) EndDetail() (RoleEnd, bool) {
 }
 
 // noteRoleRefusal records on l why Register refused it because of a role edit during open, so the caller can attribute
-// the refusal (EndDetail): the check's detail, or check_failed when it did not finish or did not name one.
+// the refusal (EndDetail): the check's detail, or check_failed when it did not finish or did not name one. A refusal
+// the check blames on the grant (DetailAccessEnded: grant ended, expired, lockdown, ...) is not a role edit's doing and
+// is left unattributed.
 func (l *Live) noteRoleRefusal(res *RecheckResult, err error) {
 	re := &RoleEnd{Detail: DetailCheckFailed, RoleID: l.RoleID}
 	if res != nil {
 		re.RoleVersion = res.RoleVersion
 		if d, ok := res.Ended[l.ChannelID]; ok && err == nil && d != "" {
+			if d == DetailAccessEnded {
+				return
+			}
 			re.Detail = d
 		}
 	}
@@ -192,7 +197,7 @@ func (e *Enforcer) Register(ctx context.Context, l *Live) error {
 	}
 	l.RoleVersion = max(l.RoleVersion, res.RoleVersion)
 	if e.roleStaleLocked(l) {
-		l.roleEnd.Store(&RoleEnd{Detail: DetailCheckFailed, RoleID: l.RoleID, RoleVersion: l.RoleVersion})
+		l.roleEnd.Store(&RoleEnd{Detail: DetailCheckFailed, RoleID: l.RoleID, RoleVersion: e.roleTomb[l.RoleID].version})
 		return ErrAccessEnded // the role changed again: refuse rather than loop
 	}
 	e.addLocked(l)

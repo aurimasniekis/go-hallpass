@@ -621,6 +621,63 @@ func TestGatewayRoleEditEndsLiveLFS(t *testing.T) {
 	})
 }
 
+// ADR-0067 item 8 (LFS call site): a git-lfs-transfer channel whose role is edited while it opens is refused at open and
+// recorded with the role_changed attribution, like an SSH channel.
+func TestGatewayRoleEditRefusesOpeningLFS(t *testing.T) {
+	api := &restAPI{}
+	f := newLFSFxWith(t, writerProfile(), nil, []Option{withREST(t, api)})
+	api.login(t, f.a)
+	ctx := context.Background()
+	srv, err := f.a.Inventory.GetServerByAlias(ctx, "github")
+	must(t, err)
+	var role string
+	must(t, f.a.Store.ReadDB().QueryRowContext(ctx, `SELECT id FROM server_roles WHERE alias = 'alice'`).Scan(&role))
+	host, port := f.host.Addr()
+	gt := startGate(t, net.JoinHostPort(host, strconv.Itoa(port)))
+	gateHost, gatePort, _ := net.SplitHostPort(gt.ln.Addr().String())
+	gp, _ := strconv.Atoi(gatePort)
+	api.patch(t, "/api/v1/servers/"+srv.ID, map[string]any{"address": gateHost, "port": gp})
+
+	gt.armed.Store(true)
+	c, err := ssh.Dial("tcp", f.addr, &ssh.ClientConfig{User: "agent", Auth: []ssh.AuthMethod{ssh.PublicKeys(f.key.Signer)},
+		HostKeyCallback: ssh.FixedHostKey(f.hostPK), Timeout: 5 * time.Second})
+	must(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	s, err := c.NewSession()
+	must(t, err)
+	done := make(chan error, 1)
+	must(t, s.Start("git-lfs-transfer 'github/acme/api.git' download"))
+	go func() { done <- s.Wait() }()
+	wait(t, gt.arrived, 10*time.Second, "dial of the opening channel")
+	refused := f.rechecks("register", "ended")
+	api.patchRole(t, role, map[string]any{"git": map[string]any{"repos": []string{"acme/**"}, "push": map[string]any{"branches": []string{"**"}}}})
+	gt.open()
+	select {
+	case err := <-done:
+		var ee *ssh.ExitError
+		if !errors.As(err, &ee) || ee.ExitStatus() != sshproxy.CodeAccessEnded {
+			t.Fatalf("refused channel: %v, want exit %d", err, sshproxy.CodeAccessEnded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the opening channel was not refused")
+	}
+	if n := f.rechecks("register", "ended"); n != refused+1 {
+		t.Fatalf("register re-checks that refused a channel: %d to %d", refused, n)
+	}
+	if c := f.closedChannel(t, role); c.state != "failed" || c.reason != "failed_before_start" || c.gatewayCode != sshproxy.CodeAccessEnded ||
+		!strings.Contains(c.detail, access.ReasonRoleChanged) {
+		t.Fatalf("refused channel %s: %s %q / %q, gateway exit %d", c.id, c.state, c.reason, c.detail, c.gatewayCode)
+	}
+	var closed string
+	must(t, f.a.Store.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM timeline_events WHERE type = 'channel.failed' AND channel_id = ?`,
+		f.closedChannel(t, role).id).Scan(&closed))
+	for _, want := range []string{`"role_changed_detail":"lfs_disabled"`, `"role_id":"` + role + `"`, `"role_version":`} {
+		if !strings.Contains(closed, want) {
+			t.Errorf("refused channel's close data %s lacks %s", closed, want)
+		}
+	}
+}
+
 // API tunnel: the channel of a profile that loses api ends and cancels its request in flight, while the same tunnel
 // keeps serving the other profile. An API profile cannot lose api through an edit (validateRole allows only api on API
 // targets, ADR-0067 T4 note 5), so the change is made in the database as an edit would commit it, and reaches the
