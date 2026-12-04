@@ -39,6 +39,13 @@ agent JSON schemas, the recording format and the database schema).
   - Timeline events `git.lfs.batch` and `git.lfs.object` (OIDs, sizes, results, storage host names) and the metrics
     `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total`.
 
+### Fixed
+
+- Git LFS upstream authentication: `git-lfs-authenticate` sent the repository path in single quotes, which GitHub rejects
+  (`invalid repository`, exit 1), so LFS through the gateway failed against GitHub (found by the R-18 T5b external check).
+  The path is now sent bare, and only after it matches a strict allowlist (letters, digits, `.`, `_`, `-`, `/`; no `..`,
+  no segment starting with `-`); anything else is refused before the command is built.
+
 ### Changed
 
 - Git LFS: with `git.lfs.enabled` true (the default), `git-lfs-transfer` now gets exit 82 (`repository not found

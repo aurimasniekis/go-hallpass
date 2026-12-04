@@ -428,6 +428,19 @@ How the design was read where it leaves room (no requirement relaxed):
 Not covered yet: a real host (T5 runs against a hosted service), hosts other than the GitHub shapes seen in T0, and the wiring, limits per
 channel and recording (T4).
 
+### T4/T5 note: the upstream `git-lfs-authenticate` path is sent unquoted (T5b finding)
+
+GitHub answers `ERROR: invalid repository: 'owner/repo.git'` (exit 1) when the path of `git-lfs-authenticate` is quoted; the bare
+`owner/repo.git` and `/owner/repo.git` work. The local test host split on whitespace and accepted quotes, so T3 to T5a never saw it.
+Since the command is an SSH exec string parsed by the host's shell, the bare path is built only by `authCommand`
+(`upstream/auth.go`), which refuses (instead of escaping) any path outside `^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`, any `..`, any
+segment that is `.` or starts with `-`, and any operation other than `download`/`upload`. Layers, in order: the remote's forward path is
+split by `gitproto.SplitPath` (same character set, no `..`, no leading `-`) when `ParseCommand` parses the agent's command; `upstream.New`
+re-checks it with `SplitPath`; `authCommand` checks it again at the point of use. Tests: the allowlist accepts and rejects the right
+paths, including `a; rm`, `$(x)`, backticks, newlines, `--upload-pack=`, spaces and quotes; `lfstest` now rejects a quoted path as GitHub
+does, so the old code fails the e2e tests. The other upstream commands (`git-upload-pack`, `git-receive-pack` in `sshproxy`, the thin-push base
+fetch) still quote the path with `gitproto.Quote`: git hosts accept quoted paths there by design, and their paths pass the same validation.
+
 ## T4 notes (wiring, `internal/sshproxy`)
 
 T4 is split: **T4a** (this part) wires T2 and T3 into the SSH proxy; **T4b** adds the web UI, Terraform, inventory

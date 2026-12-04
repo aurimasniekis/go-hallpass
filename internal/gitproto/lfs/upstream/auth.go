@@ -8,12 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
 
-	"github.com/aurimasniekis/go-hallpass/internal/gitproto"
+	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs"
 )
 
 const (
@@ -129,11 +130,38 @@ func issuedHeader(m map[string]string) (http.Header, error) {
 	return h, nil
 }
 
+// authPath is the allowlist for the path in the upstream git-lfs-authenticate command: an optional leading slash, one or
+// more segments of letters, digits, '.', '_' and '-'. Nothing else (no space, quote, shell metacharacter, control
+// character or newline) can match.
+var authPath = regexp.MustCompile(`^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+
+// authCommand builds "git-lfs-authenticate <path> <op>". GitHub rejects a quoted path ("invalid repository"), so the
+// path is sent bare, and only after it matches the allowlist: it is an SSH exec string that the host's shell parses,
+// so anything outside the allowlist is refused rather than escaped. A path segment never starts with '-' (it would
+// read as an option), ".." never appears, and the operation comes from a fixed set.
+func authCommand(path string, op lfs.Operation) (string, error) {
+	if op != lfs.Download && op != lfs.Upload {
+		return "", errors.New("lfs upstream: invalid operation")
+	}
+	if !authPath.MatchString(path) || strings.Contains(path, "..") {
+		return "", errors.New("lfs upstream: repository path outside the allowed characters")
+	}
+	for seg := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
+		if seg == "." || strings.HasPrefix(seg, "-") {
+			return "", errors.New("lfs upstream: repository path outside the allowed characters")
+		}
+	}
+	return "git-lfs-authenticate " + path + " " + string(op), nil
+}
+
 // authenticate runs git-lfs-authenticate on the host for the client's path and operation.
 func (c *Client) authenticate(ctx context.Context) (*target, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.o.RequestTimeout)
 	defer cancel()
-	cmd := "git-lfs-authenticate " + gitproto.Quote(c.o.Path) + " " + string(c.o.Operation)
+	cmd, err := authCommand(c.o.Path, c.o.Operation)
+	if err != nil {
+		return nil, fail(500, err, "the repository path cannot be sent to the git host")
+	}
 	stdout, stderr := &capWriter{max: maxAuthStdout}, &capWriter{max: maxAuthStderr}
 	status, err := c.o.Runner.Run(ctx, cmd, stdout, stderr)
 	if err != nil {
