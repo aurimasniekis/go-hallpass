@@ -368,19 +368,24 @@ func TestGatewayRoleEditEndsLiveGit(t *testing.T) {
 	e.hooks.Store(&thinPushHooks{beforeReceive: func() { close(holding); <-release }})
 	go func() { out, code := e.push("--no-thin", "origin", "HEAD:main"); pushed <- pushOut{out, code} }()
 	wait(t, holding, 30*time.Second, "push on the host")
-	passes, ends := g.rechecks("event", "pass"), g.rechecks("event", "ended")
+	// A cursor tick may see the row before the event does, so count both triggers.
+	passed := func() int {
+		return g.rechecks("event", "pass") + g.rechecks("reconcile", "pass") + g.rechecks("event", "ended") + g.rechecks("reconcile", "ended")
+	}
+	endedN := func() int { return g.rechecks("event", "ended") + g.rechecks("reconcile", "ended") }
+	passes, ends := passed(), endedN()
 	api.resaveRole(t, role)
 	checked := func(n int) func() bool {
-		return func() bool { return g.rechecks("event", "pass")+g.rechecks("event", "ended") == passes+ends+n }
+		return func() bool { return passed() == passes+n }
 	}
 	waitUntil(t, access.EnforcementBound, "re-check after the re-save", checked(1))
 	api.patchRole(t, role, map[string]any{"display_name": "Alice (CI)", "description": "pushes for the CI agent",
 		"labels": map[string]string{"team": "web"}, "restriction_notes": "no force pushes", "max_concurrent": 7})
-	if n := g.rechecks("event", "ended"); n != ends {
+	if n := endedN(); n != ends {
 		t.Fatalf("the re-check after the identical re-save ended the push channel")
 	}
 	waitUntil(t, access.EnforcementBound, "re-check after the cosmetic edit", checked(2))
-	if n := g.rechecks("event", "ended"); n != ends {
+	if n := endedN(); n != ends {
 		t.Fatalf("the re-check after the cosmetic edit ended the push channel")
 	}
 	if c := g.newestChannel(t, role); c.state != "active" {
@@ -650,12 +655,15 @@ func TestGatewayRoleEditEndsAPITunnelChannel(t *testing.T) {
 		TLSClientConfig: &tls.Config{RootCAs: caPool}, MaxConnsPerHost: 1}
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{Transport: tr, Timeout: 30 * time.Second}
-	do := func(method, path string) (int, string) {
-		t.Helper()
+	doErr := func(method, path string) (int, string, error) {
 		req, err := http.NewRequestWithContext(ctx, method, "https://"+wrapperHost+path, strings.NewReader("{}"))
-		must(t, err)
+		if err != nil {
+			return 0, "", err
+		}
 		res, err := hc.Do(req)
-		must(t, err)
+		if err != nil {
+			return 0, "", err
+		}
 		defer res.Body.Close()
 		var e struct {
 			HallPass struct {
@@ -664,7 +672,13 @@ func TestGatewayRoleEditEndsAPITunnelChannel(t *testing.T) {
 		}
 		b, _ := io.ReadAll(res.Body)
 		_ = json.Unmarshal(b, &e)
-		return res.StatusCode, e.HallPass.Code
+		return res.StatusCode, e.HallPass.Code, nil
+	}
+	do := func(method, path string) (int, string) {
+		t.Helper()
+		st, code, err := doErr(method, path)
+		must(t, err)
+		return st, code
 	}
 	if st, code := do(http.MethodGet, "/repos/acme/api"); st != http.StatusOK {
 		t.Fatalf("read: %d %s", st, code)
@@ -674,9 +688,10 @@ func TestGatewayRoleEditEndsAPITunnelChannel(t *testing.T) {
 	type result struct {
 		st   int
 		code string
+		err  error
 	}
 	inFlight := make(chan result, 1)
-	go func() { st, code := do(http.MethodPost, "/hang"); inFlight <- result{st, code} }()
+	go func() { st, code, err := doErr(http.MethodPost, "/hang"); inFlight <- result{st, code, err} }()
 	waitUntil(t, 10*time.Second, "write in flight upstream", func() bool {
 		for _, s := range seen() {
 			if strings.HasPrefix(s, "POST /hang ") {
@@ -690,6 +705,9 @@ func TestGatewayRoleEditEndsAPITunnelChannel(t *testing.T) {
 		time.Now().UnixMicro(), write))
 	r := wait(t, inFlight, time.Until(t0.Add(access.EnforcementBound)), "cancelled request within the bound")
 	t.Logf("request in flight cancelled %s after the change", time.Since(t0).Round(time.Millisecond))
+	if r.err != nil {
+		t.Fatalf("request in flight: %v", r.err)
+	}
 	if r.st != http.StatusServiceUnavailable || r.code != "access_ended" {
 		t.Fatalf("request in flight: %d %q, want 503 access_ended", r.st, r.code)
 	}
