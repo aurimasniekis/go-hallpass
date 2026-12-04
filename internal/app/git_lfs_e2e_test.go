@@ -51,8 +51,15 @@ var lfsOn = &inventory.GitLFSRules{Enabled: true}
 
 func newLFSFx(t *testing.T, profiles map[string]inventory.RoleInput, mod func(*sshproxy.LFSOptions), tweaks ...func(*config.Config)) *lfsFx {
 	t.Helper()
+	return newLFSFxWith(t, profiles, mod, nil, tweaks...)
+}
+
+// newLFSFxWith is newLFSFx with more App options.
+func newLFSFxWith(t *testing.T, profiles map[string]inventory.RoleInput, mod func(*sshproxy.LFSOptions), opts []Option,
+	tweaks ...func(*config.Config)) *lfsFx {
+	t.Helper()
 	ref := lfstest.New(t, "acme/api.git")
-	g := startGatewayWith(t, []Option{WithLFSOptions(func(o *sshproxy.LFSOptions) {
+	g := startGatewayWith(t, append([]Option{WithLFSOptions(func(o *sshproxy.LFSOptions) {
 		guard, err := egress.NewPublic([]string{"0.0.0.0/0", "::/0"}, []string{"127.0.0.0/8"}, ref, 2*time.Second)
 		must(t, err)
 		o.Guard, o.RootCAs, o.DialPort = guard, ref.Pool, ref.Port
@@ -60,7 +67,7 @@ func newLFSFx(t *testing.T, profiles map[string]inventory.RoleInput, mod func(*s
 		if mod != nil {
 			mod(o)
 		}
-	})}, tweaks...)
+	})}, opts...), tweaks...)
 	f := &lfsFx{gw: g, t: t, host: g.gitRemote(profiles), ref: ref, hostRoot: t.TempDir()}
 	f.host.Exec = func(cmd string, stdin io.Reader, stdout, stderr io.Writer) uint32 {
 		f.mu.Lock()

@@ -25,6 +25,7 @@ The suite needs Go only: no Docker, no root and no network access beyond 127.0.0
 | TCP proxy in front of the destination or the gateway. It can blackhole traffic (holds bytes, no FIN or RST) or switch its upstream to a host with a different key. | FI-15, FI-16, agent-leg blackhole |
 | Wall clock moved by an offset (`app.WithClock`) | FI-20, FI-21 |
 | Writing grant state to the database directly (simulates a lost in-process event) | FI-21 |
+| Enforcer event queue filled while its loop waits for a held reader pool, so a published event is dropped | FI-21 (role change) |
 | Byte flips, truncation, file swaps, deletion and stray files under `recordings/`, plus page corruption in `hallpass.db` | FI-10..13 |
 | `storage.min_free_bytes` set above the free space (disk below reserve) and a read-only `recordings/` tree | FI-05, HP-REC-007 |
 | Outbox provider that always fails (5xx, timeout, 429) | FI-18 |
@@ -56,7 +57,7 @@ The Result column reflects the run on 2026-10-23 (Apple M1 Max, macOS 15.7.5, Go
 | FI-18 | `TestFI18ChatProviderOutage` | pass at the outbox layer: retry, retry, dead; attempts recorded; the request stays pending. Slack/Telegram client error classification is unit-tested in `internal/notify/*`. |
 | FI-19 | (not duplicated here) | Covered by `internal/oidc` `TestOutage` and `TestJWKSRotation` with the mock IdP |
 | FI-20 | `TestFI20ClockJumps`, `TestFI20BackwardJumpNearExpiry` | pass. A backward step never extends the grant; a forward step past expiry terminates the channel in under 1 s. Observation: after a backward step, expiry follows the wall clock. |
-| FI-21 | `TestFI21LostRevocationEvent` | Lost event: terminated in about 1 s (pass). **FAIL (finding)**: when the event is lost after a backward wall-clock step, the revocation is not enforced. |
+| FI-21 | `TestFI21LostRevocationEvent`, `TestFI21RoleChangedEventDroppedBusFull` | Lost event: terminated in about 1 s (pass). **FAIL (finding)**: when the event is lost after a backward wall-clock step, the revocation is not enforced. Role change whose `role.changed` event a full queue drops (ADR-0067): ended through the role cursor in about 0.9 s (pass, 2026-12-04). |
 | FI-22 | `TestFI22SecondProcessSameDataDir` | pass, in-process and cross-process (flock) |
 | FI-23 | `TestFI23RestartDuringPendingWait` | pass for both SIGTERM and SIGKILL |
 | FI-24 | not feasible here | Simulating power loss needs a VM hard reset (QEMU) so that unsynced page cache is lost. SIGKILL keeps the page cache and is covered by FI-01..04. |

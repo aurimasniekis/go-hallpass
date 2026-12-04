@@ -35,6 +35,7 @@ type thinPushOpts struct {
 	noFilter bool // the host repository does not allow filtered fetches (uploadpack.allowFilter unset)
 	cert     bool // the profile logs in with per-connection certificates instead of a static key
 	tweaks   []func(*config.Config)
+	opts     []Option
 }
 
 // thinPushEnv is a git host behind the gateway, running real git-receive-pack and git-upload-pack, and an agent
@@ -149,7 +150,7 @@ func setupThinPush(t *testing.T, o thinPushOpts) *thinPushEnv {
 	if _, err := exec.LookPath("ssh"); err != nil {
 		t.Skip("ssh not available")
 	}
-	e := &thinPushEnv{t: t, g: startGateway(t, o.tweaks...), hostRoot: t.TempDir()}
+	e := &thinPushEnv{t: t, g: startGatewayWith(t, o.opts, o.tweaks...), hostRoot: t.TempDir()}
 	g, ctx := e.g, context.Background()
 
 	// The git remote and its access profile.
