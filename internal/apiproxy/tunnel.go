@@ -48,6 +48,9 @@ type tunnel struct {
 	candsAt time.Time
 	candGen uint64 // bumped by dropCandidates: a fill that read the profiles before a drop must not store them
 	closed  bool
+	// closeReason is the reason recorded for the channels that are still open when the tunnel's connection closes
+	// ("" = the agent closed it).
+	closeReason string
 }
 
 // tunnelChannel is the channel record of a grant used by the tunnel. Its requests run under ctx, so ending the channel
@@ -118,7 +121,7 @@ func (t *tunnel) endChannel(ch *tunnelChannel, reason string) {
 // closeRecord records the end of a channel the tunnel no longer tracks (ended by endChannel or by close).
 func (t *tunnel) closeRecord(ctx context.Context, ch *tunnelChannel) {
 	t.mu.Lock()
-	reason := cmp.Or(ch.endReason, "client_closed")
+	reason := cmp.Or(ch.endReason, t.closeReason, "client_closed")
 	registered := ch.registered
 	data := map[string]any{"api_host": t.host, "requests": ch.requests, "refused": ch.refused, "bytes_in": ch.bytesIn, "bytes_out": ch.bytesOut}
 	t.mu.Unlock()
@@ -562,9 +565,20 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	}
 	t.record(ctx, ch, ev, start, in.n, n, resp.StatusCode, "")
 	if err != nil {
+		var we writeError
+		if !errors.As(err, &we) { // the upstream or the channel failed: the agent did not leave on its own
+			t.mu.Lock()
+			t.closeReason = access.ReasonResponseAborted
+			t.mu.Unlock()
+		}
+		// Aborting closes the tunnel's only HTTP/1.1 connection, so the channels of the other profiles end with it
+		// and the agent reconnects (ADR-0067 item 9).
 		panic(http.ErrAbortHandler)
 	}
 }
+
+// writeError marks a failure to write to the agent, as opposed to a failure to read the upstream response.
+type writeError struct{ error }
 
 // record appends the request to the timeline of the grant's session and updates the channel counters.
 func (t *tunnel) record(ctx context.Context, ch *tunnelChannel, ev map[string]any, start time.Time, in, out int64, status int, refused string) {
@@ -746,7 +760,7 @@ func copyFlush(w http.ResponseWriter, r io.Reader) (int64, error) {
 		k, err := r.Read(buf)
 		if k > 0 {
 			if _, werr := w.Write(buf[:k]); werr != nil {
-				return n, werr
+				return n, writeError{werr}
 			}
 			n += int64(k)
 			_ = rc.Flush()

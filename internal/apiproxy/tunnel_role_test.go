@@ -257,6 +257,29 @@ func TestTunnelChannelEndAbortsStreamingResponse(t *testing.T) {
 	}
 }
 
+// A response cut mid-body closes the tunnel's connection: the channels of the other profiles end with the tunnel-level
+// reason response_aborted, not client_closed (ADR-0067 item 9).
+func TestTunnelAbortedResponseRecordsReasonForOtherChannels(t *testing.T) {
+	f := newFx(t)
+	c, _ := f.twoProfiles()
+	req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/stream", nil)
+	must(t, err)
+	resp, err := c.Do(req)
+	must(t, err)
+	defer resp.Body.Close()
+	buf := make([]byte, len("data: one\n\n"))
+	_, err = io.ReadFull(resp.Body, buf)
+	must(t, err)
+	f.removeAPICapability(f.read.ID) // ends the read channel, which cuts the streamed response
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("the cut stream ended with %v, want unexpected EOF", err)
+	}
+	_, reason, _ := f.waitState(f.write.ID, "closed")
+	if reason != access.ReasonResponseAborted {
+		t.Fatalf("the other profile's channel closed with %q, want %q", reason, access.ReasonResponseAborted)
+	}
+}
+
 // A role list read before a drop must not be cached after it (a fill racing role.changed).
 func TestCandidatesFillDoesNotOutliveDrop(t *testing.T) {
 	f := newFx(t)

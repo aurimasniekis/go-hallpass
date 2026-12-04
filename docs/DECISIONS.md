@@ -1697,7 +1697,9 @@
        was admitted before an API rule change and is still running completes under the rules it was admitted with; a
        streamed response runs until it ends (the proxy has no overall request timeout, only the 5 min idle timeout).
        This is the per-request granularity of API rules and is documented; an operator who needs such a request gone
-       terminates the tunnel.
+       terminates the tunnel. A response cut mid-body (the upstream failed or the channel ended) is aborted, which
+       closes the tunnel's single HTTP/1.1 connection: the channels of the other profiles end with it, are recorded
+       with the tunnel-level reason `response_aborted` (not `client_closed`), and the agent reconnects.
      - *shell, exec, SFTP:* SIGHUP and close (as today). A partially written remote file stays, as on revocation.
   10. **Bound.** Termination happens within **5 s** of the role change being committed (`EnforcementBound`,
       HP-GRT-008): through the event, at most the 2 s pass budget after the enqueue, which is at once; through a lost
