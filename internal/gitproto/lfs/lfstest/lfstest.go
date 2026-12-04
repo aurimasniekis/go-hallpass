@@ -131,8 +131,12 @@ func (s *Server) Requests() []Request {
 // JSON for stdout and the exit status (1 for an operation other than download or upload).
 func (s *Server) Authenticate(cmd string) (string, uint32) {
 	f := strings.Fields(cmd)
+	// GitHub answers "ERROR: invalid repository: '<path>'" (exit 1) for a quoted path, so the fake does too.
+	if len(f) == 3 && strings.ContainsAny(f[1], `'"`) {
+		return "", 1
+	}
 	if len(f) != 3 || f[0] != "git-lfs-authenticate" || (f[2] != "download" && f[2] != "upload") ||
-		strings.Trim(f[1], "'/") != s.repo {
+		strings.Trim(f[1], "/") != s.repo {
 		return "", 1
 	}
 	s.mu.Lock()

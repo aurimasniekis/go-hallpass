@@ -265,7 +265,7 @@ func TestGatewayGitLFSEndToEnd(t *testing.T) {
 			auths = append(auths, c)
 		}
 	}
-	want := map[string]bool{"git-lfs-authenticate 'acme/api.git' upload": false, "git-lfs-authenticate 'acme/api.git' download": false}
+	want := map[string]bool{"git-lfs-authenticate acme/api.git upload": false, "git-lfs-authenticate acme/api.git download": false}
 	for _, c := range auths {
 		if _, ok := want[c]; !ok {
 			t.Fatalf("unexpected LFS command on the host: %q", c)

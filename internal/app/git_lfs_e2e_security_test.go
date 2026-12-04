@@ -200,7 +200,7 @@ func TestGatewayGitLFSOtherRepository(t *testing.T) {
 		t.Fatalf("a refused repository reached the LFS hosts (%d requests)", n-other)
 	}
 	for _, cmd := range f.commands() {
-		if strings.Contains(cmd, "other") && !strings.HasPrefix(cmd, "git-lfs-authenticate 'acme/other.git' download") {
+		if strings.Contains(cmd, "other") && !strings.HasPrefix(cmd, "git-lfs-authenticate acme/other.git download") {
 			t.Fatalf("unexpected host command %q", cmd)
 		}
 	}

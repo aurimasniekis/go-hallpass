@@ -38,7 +38,7 @@ func TestDownload(t *testing.T) {
 	if _, err := f.get(oid, 5); statusOfErr(err) != 404 {
 		t.Fatalf("get with another size: %v", err)
 	}
-	if want := "git-lfs-authenticate 'acme/repo.git' download"; len(f.run.calls) != 1 || f.run.calls[0] != want {
+	if want := "git-lfs-authenticate acme/repo.git download"; len(f.run.calls) != 1 || f.run.calls[0] != want {
 		t.Fatalf("runner calls %q", f.run.calls)
 	}
 	// The batch went to href + /objects/batch with the host's headers; storage got none of them.
@@ -83,7 +83,7 @@ func TestUpload(t *testing.T) {
 	if _, ok := f.ref.objects[oid]; !ok {
 		t.Fatal("object not stored after verify")
 	}
-	if want := "git-lfs-authenticate 'acme/repo.git' upload"; f.run.calls[0] != want {
+	if want := "git-lfs-authenticate acme/repo.git upload"; f.run.calls[0] != want {
 		t.Fatalf("runner calls %q", f.run.calls)
 	}
 	// The upload carried exactly the storage headers it was issued; verify carried the host token.
