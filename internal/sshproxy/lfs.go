@@ -124,6 +124,10 @@ type lfsBackend struct {
 	limit int64 // 0: unlimited
 	used  func() int64
 
+	// refresh, when set, runs before each batch request and refuses the batch (ADR-0067 item 12): it re-reads the
+	// server's LFS host list, so a host removed from the git remote stops being used by the next batch.
+	refresh func(ctx context.Context) error
+
 	mu    sync.Mutex
 	hosts map[string]string // oid -> host refused by lfs.hosts during a transfer
 }
@@ -156,6 +160,11 @@ func (b *lfsBackend) host(oid string) string {
 }
 
 func (b *lfsBackend) Batch(ctx context.Context, req lfs.BatchRequest) ([]lfs.BatchResult, error) {
+	if b.refresh != nil {
+		if err := b.refresh(ctx); err != nil {
+			return nil, err
+		}
+	}
 	res, err := b.up.Batch(ctx, req)
 	b.mu.Lock()
 	for _, r := range res {
@@ -244,7 +253,7 @@ func (r sshRunner) Run(ctx context.Context, command string, stdout, stderr io.Wr
 
 // runLFS serves a git-lfs-transfer channel once the profile's connection to the git host is up: the protocol runs
 // between the agent and the gateway; the host only sees git-lfs-authenticate and HTTPS calls made by HallPass.
-func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, client *ssh.Client, credRef, credKind string,
+func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, in access.RegisterInput, client *ssh.Client, credRef, credKind string,
 	term *atomic.Pointer[terminator]) Result {
 	fail := func(code int, stage string, err error) Result {
 		return Result{GatewayCode: code, Reason: "failed_before_start", Detail: failureDetail(stage, err), Err: errors.Join(errors.New(stage), err)}
@@ -269,6 +278,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
 		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {
 			return fail(CodeAccessEnded, "access ended", err)
@@ -359,6 +369,9 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	}
 
 	be := &lfsBackend{up: up, limit: o.MaxBytesPerChannel, used: used, hosts: map[string]string{}}
+	if p.o.Inventory != nil {
+		be.refresh = func(ctx context.Context) error { return p.refreshLFSHosts(ctx, reg.Grant.ServerID, up) }
+	}
 	var objects atomic.Int64
 	bg := context.WithoutCancel(ctx)
 	serveErr := lfs.Serve(lctx, lfsReader{pr, idle}, lfsWriter{s.Agent, &bytesOut, idle}, lfs.Config{
@@ -395,7 +408,9 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 			code = CodeDestinationUnavailable
 		}
 		t.finish(code)
-		return Result{GatewayCode: code, Reason: reason, Detail: terminationDetail(reason), Delivered: true}
+		res := Result{GatewayCode: code, Reason: reason, Detail: terminationDetail(reason), Delivered: true}
+		roleEnd(&res, live)
+		return res
 	}
 	status, res := 0, Result{Reason: "exit"}
 	if serveErr != nil {
@@ -408,6 +423,25 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	t.finish(status)
 	res.Delivered = true
 	return res
+}
+
+// refreshLFSHosts re-reads the git remote's LFS host list before a batch (ADR-0067 item 12) instead of using the copy
+// taken when the channel opened. The batch is refused when the server is gone, disabled or no longer a git remote, or
+// the list cannot be read (fail closed); otherwise the client checks the batch's URLs against the current list. A
+// transfer already in progress finishes.
+func (p *Proxy) refreshLFSHosts(ctx context.Context, serverID string, up *lfsupstream.Client) error {
+	srv, err := p.o.Inventory.GetServer(ctx, serverID)
+	switch {
+	case err != nil:
+		p.o.Logger.Warn("git lfs host list could not be re-read", obs.Err(err))
+		return lfs.NewStatusError(503, "the gateway cannot check the Git LFS hosts right now")
+	case srv.Kind != inventory.KindGit || !srv.Enabled:
+		return lfs.NewStatusError(403, "this access profile's server is no longer available")
+	}
+	if err := up.SetHosts(srv.Git.LFSHosts()); err != nil {
+		return lfs.NewStatusError(503, "the gateway cannot check the Git LFS hosts right now")
+	}
+	return nil
 }
 
 // lfsEndDetail classifies why a Git LFS session ended with an error (address-free, for operators).

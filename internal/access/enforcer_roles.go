@@ -7,8 +7,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aurimasniekis/go-hallpass/internal/audit"
 	"github.com/aurimasniekis/go-hallpass/internal/obs"
 	"github.com/aurimasniekis/go-hallpass/internal/obs/metrics"
+	"github.com/aurimasniekis/go-hallpass/internal/store"
 	"github.com/aurimasniekis/go-hallpass/internal/store/db"
 )
 
@@ -120,10 +122,21 @@ func (e *Enforcer) roleChanged(roleID string, version int64, trigger metrics.Rec
 	e.mu.Lock()
 	t, ok := e.roleTomb[roleID]
 	newer := !ok || version > t.version
+	var hooks []func()
 	if newer {
 		e.roleTomb[roleID] = roleTombstone{version: version, at: e.svc.opts.Clock.Now()}
+		for _, l := range e.byRole[roleID] {
+			if l.OnRoleChanged != nil {
+				hooks = append(hooks, l.OnRoleChanged)
+			}
+		}
 	}
 	e.mu.Unlock()
+	// The hooks run outside the mutex, after the tombstone: an API tunnel drops its cached profiles so its next request
+	// reads the new role at once (ADR-0067 item 9).
+	for _, h := range hooks {
+		h()
+	}
 	if newer {
 		e.queue.push(recheckEntry{roleID: roleID, trigger: trigger, deadline: e.mono.Now().Add(e.budget), changedAt: changedAt})
 	}
@@ -186,7 +199,7 @@ func (e *Enforcer) pass(ctx context.Context, ent recheckEntry) {
 	if ctx.Err() != nil {
 		return // shutting down: TerminateAll ends every channel
 	}
-	ended, failed := e.applyRecheck(ent, checks, res)
+	ended, failed, terms := e.applyRecheck(ent, checks, res)
 	result := metrics.RecheckPass
 	switch {
 	case err != nil:
@@ -202,6 +215,8 @@ func (e *Enforcer) pass(ctx context.Context, ent recheckEntry) {
 	if ended+failed > 0 {
 		e.log.Info("terminated channels after a role change", slog.String("role_id", ent.roleID), slog.Int("channels", ended+failed))
 	}
+	// Last: the channels are ended and the pass counted; the audit writes must not delay either.
+	e.auditRoleEnds(ctx, terms)
 }
 
 // selectStale copies out, under the mutex, the live channels of roleID whose RoleVersion is older than the role's
@@ -263,7 +278,7 @@ func (e *Enforcer) runRecheck(ctx context.Context, deadline time.Time, roleID st
 // not decided (DetailCheckFailed, fail closed), and raises RoleVersion of those that passed to the version the pass
 // read. Channels that left meanwhile are skipped. It returns how many were ended with a detail and how many as
 // check_failed.
-func (e *Enforcer) applyRecheck(ent recheckEntry, checks []LiveCheck, res *RecheckResult) (ended, failed int) {
+func (e *Enforcer) applyRecheck(ent recheckEntry, checks []LiveCheck, res *RecheckResult) (ended, failed int, terms []roleTermination) {
 	if res == nil {
 		res = &RecheckResult{}
 	}
@@ -296,7 +311,40 @@ func (e *Enforcer) applyRecheck(ent recheckEntry, checks []LiveCheck, res *Reche
 			detail = DetailCheckFailed
 			failed++
 		}
-		e.endLocked(l, ReasonRoleChanged, &RoleEnd{Detail: detail, RoleID: ent.roleID, RoleVersion: res.RoleVersion}, now.Sub(changed))
+		re := &RoleEnd{Detail: detail, RoleID: ent.roleID, RoleVersion: res.RoleVersion}
+		e.endLocked(l, ReasonRoleChanged, re, now.Sub(changed))
+		terms = append(terms, roleTermination{ChannelID: c.ChannelID, RoleEnd: *re})
 	}
-	return ended, failed
+	return ended, failed, terms
+}
+
+// roleTermination is a channel ended by a role pass, for the audit record.
+type roleTermination struct {
+	ChannelID string
+	RoleEnd
+}
+
+// auditRoleEnds records `activity.terminated` (actor system) for each channel a role pass ended (ADR-0067 item 11), in
+// short write transactions of at most RecheckBatch events. The channels are already terminated: a failure is logged,
+// never retried into the enforcement path.
+func (e *Enforcer) auditRoleEnds(ctx context.Context, terms []roleTermination) {
+	ctx = context.WithoutCancel(ctx)
+	for len(terms) > 0 {
+		n := min(len(terms), RecheckBatch)
+		batch := terms[:n]
+		terms = terms[n:]
+		err := e.svc.s.W().TxNamed(ctx, "access.role_end_audit", func(tx *store.Tx) error {
+			for _, t := range batch {
+				if _, err := e.svc.audit.Append(ctx, tx, audit.Event{Actor: audit.System, Action: "activity.terminated",
+					Target:  audit.Target{Type: "channel", ID: t.ChannelID},
+					Details: map[string]any{"reason": ReasonRoleChanged, "detail": t.Detail, "role_id": t.RoleID, "role_version": t.RoleVersion}}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			e.log.Error("recording role_changed terminations failed", slog.Int("channels", len(batch)), obs.Err(err))
+		}
+	}
 }

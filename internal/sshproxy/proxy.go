@@ -170,7 +170,9 @@ type Result struct {
 	Reason      string
 	// Detail is a classified, address-free description of why the channel failed or was ended (failureDetail).
 	Detail string
-	Err    error
+	// Data is extra, address-free timeline data of the channel's end (a role_changed end records role_id and role_version).
+	Data map[string]any
+	Err  error
 	// Delivered is true when the proxy already sent the exit status to the agent and closed its channel.
 	Delivered bool
 }
@@ -207,7 +209,7 @@ func (p *Proxy) Run(ctx context.Context, s *Session) Result {
 		p.o.Metrics.SSHChannel(kind, r)
 	}
 	ci := access.CloseInfo{Failed: res.Reason == "failed_before_start", Reason: res.Reason, Detail: res.Detail, GatewayCode: res.GatewayCode,
-		ExitStatus: res.ExitStatus, ExitSignal: res.ExitSignal}
+		ExitStatus: res.ExitStatus, ExitSignal: res.ExitSignal, Data: res.Data}
 	if err := p.o.Access.CloseChannel(context.WithoutCancel(ctx), reg, ci); err != nil {
 		p.o.Logger.Error("recording channel close failed", slog.String(obs.FieldChannelID, reg.ChannelID), obs.Err(err))
 	}
@@ -339,7 +341,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		_ = client.Close()
 	}()
 	if s.Git != nil && s.Git.LFS != nil {
-		return p.runLFS(ctx, s, reg, client, auth.CredentialRef, auth.Kind, &term)
+		return p.runLFS(ctx, s, reg, in, client, auth.CredentialRef, auth.Kind, &term)
 	}
 	var sess remoteSession
 	var sub *subsystemSession
@@ -359,6 +361,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	term.Store(t)
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
 		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {
 			return fail(CodeAccessEnded, "access ended", err)
@@ -541,6 +544,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	res := Result{Reason: "exit"}
 	if reason := t.reason(); reason != "" {
 		res = Result{GatewayCode: CodeAccessEnded, Reason: reason, Detail: terminationDetail(reason)}
+		roleEnd(&res, live)
 		switch {
 		case reason == "recording_failed":
 			res.GatewayCode = CodeInternal

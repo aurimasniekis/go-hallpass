@@ -177,7 +177,7 @@ func (c *Client) authenticate(ctx context.Context) (*target, error) {
 	if err := json.Unmarshal(stdout.buf.Bytes(), &a); err != nil {
 		return nil, fail(502, nil, "git-lfs-authenticate answered invalid JSON")
 	}
-	return c.policy.target(a, c.o.Clock.Now())
+	return c.pol().target(a, c.o.Clock.Now())
 }
 
 // badPermissions recognises the host's refusal for a key that may not do the operation (observed on GitHub, T0:

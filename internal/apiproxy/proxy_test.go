@@ -116,6 +116,10 @@ func newFx(t *testing.T) *fx {
 		f.seen = append(f.seen, seen{Method: r.Method, Path: r.URL.EscapedPath(), RawQuery: r.URL.RawQuery,
 			Authorization: r.Header.Get("Authorization"), APIKey: r.Header.Get("X-Api-Key"), Cookie: r.Header.Get("Cookie")})
 		f.mu.Unlock()
+		if r.URL.Path == "/hang" { // a request that stays in flight until its context ends
+			<-r.Context().Done()
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))

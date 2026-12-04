@@ -429,7 +429,10 @@ func (svc *Service) UpdateRole(ctx context.Context, actor audit.Actor, id string
 				"max_duration": next.MaxDuration.String(), "recording_mode": next.RecordingMode, "record_input": next.RecordInput, "git": next.Git,
 				"approvals_required": next.ApprovalsRequired, "api": next.API}})
 		svc.publish(tx, eventbus.TopicInventoryChanged, cur.ServerID)
-		return err
+		if err != nil {
+			return err
+		}
+		return svc.publishRoleChanged(ctx, tx, id)
 	})
 	if err != nil {
 		return nil, err
@@ -465,7 +468,10 @@ func (svc *Service) SetRoleEnabled(ctx context.Context, actor audit.Actor, id st
 		_, err = svc.audit.Append(ctx, tx, audit.Event{Actor: actor, Action: action, Target: audit.Target{Type: "role", ID: id},
 			Details: map[string]any{"server_id": r.ServerID}})
 		svc.publish(tx, topic, id)
-		return err
+		if err != nil {
+			return err
+		}
+		return svc.publishRoleChanged(ctx, tx, id)
 	})
 	if err != nil {
 		return nil, err
@@ -494,8 +500,27 @@ func (svc *Service) DeleteRole(ctx context.Context, actor audit.Actor, id string
 		_, err = svc.audit.Append(ctx, tx, audit.Event{Actor: actor, Action: "role.deleted", Target: audit.Target{Type: "role", ID: id},
 			Details: map[string]any{"server_id": r.ServerID, "alias": r.Alias, "revoked_credentials": revoked}})
 		svc.publish(tx, eventbus.TopicTargetDisabled, id)
-		return err
+		if err != nil {
+			return err
+		}
+		return svc.publishRoleChanged(ctx, tx, id)
 	})
+}
+
+// publishRoleChanged publishes role.changed after commit (ADR-0067 item 4): the key is the role ID and the payload
+// the role's new version, read in the same transaction. The enforcer re-checks the role's live channels; the event
+// only lowers the latency, its database cursor is the safety net.
+func (svc *Service) publishRoleChanged(ctx context.Context, tx *store.Tx, id string) error {
+	r, err := tx.Q.GetRole(ctx, id)
+	if err != nil {
+		return err
+	}
+	tx.AfterCommit(func() {
+		if svc.bus != nil {
+			svc.bus.Publish(eventbus.Event{Topic: eventbus.TopicRoleChanged, Key: id, Payload: r.Version})
+		}
+	})
+	return nil
 }
 
 // deleteRoleTx marks a role deleted, ends its access and revokes its login keys; it returns the revoked key IDs.

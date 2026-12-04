@@ -1836,6 +1836,20 @@
     grant cursor, so a failing grant cursor does not hide role changes (both feed `enforcer_reconcile_errors_total`);
     (5) the metrics enums moved from T4 into T3. T3 also adds migration 0035 (`role_updated_index`) for the cursor's
     keyset. The ADR status line is left to T6.
+  - **T4 implementation notes (none changes a decision of this ADR).** (1) The candidate-cache drop is a new
+    `Live.OnRoleChanged` hook that the enforcer calls, outside its mutex and after the tombstone, for the channels of
+    the changed role; the tunnel registers `dropCandidates`, so the enforcer needs no knowledge of tunnels. (2) The
+    `activity.terminated` audit events are written by the enforcer's worker right after a pass has terminated the
+    channels, in write transactions of at most 64 events; a failure is logged and never delays or undoes a termination.
+    (3) `sshproxy.Result` gains `Data` (`role_id`, `role_version`), copied into the channel's close record next to the
+    classified `detail`. (4) `tunnel.kill` and the tunnel's end reason are gone: every end of a tunnel channel goes
+    through the per-channel terminate, and `tunnel.channel` no longer holds the tunnel's lock across
+    `Enforcer.Register`. (5) An API profile cannot lose its `api` capability through an edit (an API target only
+    allows that capability), so a role-driven end of a tunnel channel happens through a disable or delete (which
+    race the grant end) or an admission failure; the tests drive it with a direct database change. (6) The per-batch LFS
+    host re-read replaces the client's URL policy for the following requests (`Client.SetHosts`); a request already in
+    flight keeps the list it was checked with. (7) No app wiring was needed beyond what T3 added: the enforcer already
+    runs from the app, and the proxies reach it through `Live`.
   - **T4 (medium): call sites and wiring.** Publish `role.changed` from `UpdateRole`, `SetRoleEnabled` and
     `DeleteRole`. Fill the new `Live` fields in `sshproxy` (`proxy.go`, `lfs.go`) and web terminals. In
     `apiproxy` (**risky part**): a per-channel request context so one channel's in-flight requests can be cancelled

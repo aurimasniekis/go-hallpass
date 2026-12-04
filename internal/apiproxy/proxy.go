@@ -350,11 +350,18 @@ func (p *Proxy) target(ctx context.Context, agentID, host string) (*inventory.Se
 		if err != nil {
 			return nil, err
 		}
-		if srv.Kind == inventory.KindAPI && srv.Enabled && srv.API.Covers(host) {
+		if coversHost(srv, host) {
 			return srv, nil
 		}
 	}
 	return nil, policy.ErrNotFoundOrForbidden
+}
+
+// coversHost reports whether srv is an enabled API target that covers host. target() applies it when a tunnel opens
+// and the tunnel again for every request (R-19 (d)), so a host removed from the target stops being used within
+// candidateTTL.
+func coversHost(srv *inventory.Server, host string) bool {
+	return srv.Kind == inventory.KindAPI && srv.Enabled && srv.API.Covers(host)
 }
 
 // certificate returns a leaf for host signed by the target's CA, minted once and reused until close to expiry.

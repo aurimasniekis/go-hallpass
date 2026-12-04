@@ -319,6 +319,20 @@ func (e *thinPushEnv) refusedThin(out string, code int, result string) map[strin
 	return bf
 }
 
+// refusedThinOrEnded is refusedThin for a role edit made while the push runs: either the base fetch revalidation refuses
+// the push (result) or, since ADR-0067, the enforcer ends the channel first with role_changed. Both leave the host's
+// ref where it was; which one wins is a race between the two.
+func (e *thinPushEnv) refusedThinOrEnded(out string, code int, result string) {
+	e.t.Helper()
+	if code != 0 && strings.Contains(out, "access ended (role_changed)") {
+		if got := e.hostRef("main"); got != e.old {
+			e.t.Fatalf("a push ended by the role change moved main on the host to %q", got)
+		}
+		return
+	}
+	e.refusedThin(out, code, result)
+}
+
 // provenThin checks that the default (thin) push landed and was proven with bases fetched from the host.
 func (e *thinPushEnv) provenThin(out string, code int, fallback bool) map[string]any {
 	e.t.Helper()
@@ -531,7 +545,7 @@ func TestGatewayGitPushThinPackRevalidation(t *testing.T) {
 			must(t, err)
 		}})
 		out, code := e.push("origin", "HEAD:main")
-		e.refusedThin(out, code, "no_read")
+		e.refusedThin(out, code, "no_read") // push admission and the push fingerprint are unchanged: the channel is not ended
 		if n := e.uploadPacks(); n != 0 {
 			t.Fatalf("host ran git-upload-pack without git-read: %v", e.host.Commands())
 		}
@@ -546,7 +560,7 @@ func TestGatewayGitPushThinPackRevalidation(t *testing.T) {
 			must(t, err)
 		}})
 		out, code := e.push("origin", "HEAD:main")
-		e.refusedThin(out, code, "revalidation_failed")
+		e.refusedThinOrEnded(out, code, "revalidation_failed")
 		if n := e.uploadPacks(); n != 0 {
 			t.Fatalf("host ran git-upload-pack for an uncovered repository: %v", e.host.Commands())
 		}

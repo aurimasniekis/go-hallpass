@@ -7,6 +7,13 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Changed
+
+- API tunnels: a grant that ends (or expires) now ends only the tunnel channel of that grant. The tunnel and its
+  channels for other access profiles keep running; a request of the ended channel that is in flight is cancelled and
+  answered with the usual "access ended" response. Triggers that concern the whole agent (a revoked key, lockdown, a
+  disabled agent) still end every channel of the tunnel.
+
 ### Fixed
 
 - A Git LFS session no longer races its own termination notice at session end: the final half-close of the agent
@@ -15,6 +22,17 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Security
 
+- Role edits now end affected live channels (ADR-0067, T4): `UpdateRole`, `SetRoleEnabled` and `DeleteRole` publish
+  `role.changed`, the SSH proxy (shell, exec, SFTP, git, Git LFS and web terminals) and the API proxy register what a
+  channel needs to be re-checked, and a channel whose profile no longer allows it ends within the 5 s enforcement bound
+  with `role_changed` (gateway exit 87, the notice `access ended (role_changed)`), an `activity.terminated` audit event
+  by the system and a classified `detail` on the timeline's `channel.exited`. An API tunnel channel ends alone, and the
+  tunnel drops its cached access profiles on the change.
+- API tunnels: every request now checks that the target is still enabled and still covers the tunnel's host (the same
+  check as at `CONNECT`), so a host removed from an API target is refused on the next request, within 2 s, instead of
+  keeping the profile's credential flowing to it until the tunnel closes (R-19 (d)).
+- Git LFS: the remote's LFS host list is re-read before every batch, so a host removed from the git remote while a
+  channel is open is refused on the channel's next batch, and a disabled or deleted server refuses it (R-19 (d)).
 - Git: a git command that waited for an access approval ran under the access profile as it was when the command
   started, not as it was when the request was approved (HP-SSH-025, G-3). An operator who narrowed the profile while
   the request was pending (removed the repository, forbade force-pushes, protected a branch, lowered or turned off the
