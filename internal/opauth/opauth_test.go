@@ -287,6 +287,7 @@ func TestLoginThrottlingAndEnumeration(t *testing.T) {
 // heavier parameter set (~10x the hash cost) so the hash dominates the attempt, as it does with production
 // parameters, and the 25% median bound keeps its original tightness. A missing dummy hash would still show as a
 // ratio well above 2 here, so detection power is not reduced.
+// It mutates the package globals CurrentParams/ParamSets, which is safe because nothing in this package uses t.Parallel.
 func TestLoginTimingParity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing check skipped in -short mode")
