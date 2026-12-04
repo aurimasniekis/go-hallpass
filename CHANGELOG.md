@@ -7,6 +7,11 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- A Git LFS session no longer races its own termination notice at session end: the final half-close of the agent
+  channel now waits (bounded to 2 s) for a notice still being written, as the other session paths already did.
+
 ## [0.9.0] - 2026-12-04
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

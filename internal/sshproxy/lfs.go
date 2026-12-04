@@ -396,6 +396,12 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		p.o.Logger.Info("git lfs session ended with an error", slog.String(obs.FieldChannelID, reg.ChannelID), obs.Err(serveErr))
 	}
 	res.ExitStatus = &status
+	// A termination notice may still be in flight (the agent-requests drain ends the channel when the agent leaves):
+	// x/crypto channels do not allow a write concurrent with CloseWrite, so wait for it (bounded) like finish does.
+	if !t.quiesce() {
+		res.Delivered = true
+		return res
+	}
 	_ = s.Agent.CloseWrite()
 	_, _ = s.Agent.SendRequest("exit-status", false, ExitStatusPayload(uint32(status))) //nolint:gosec // 0 or 1
 	_ = s.Agent.Close()
