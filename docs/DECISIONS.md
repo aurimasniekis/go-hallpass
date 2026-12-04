@@ -1452,6 +1452,57 @@
   commands (`git.lfs.max_batches_per_channel`, default 64, profile may only lower it) answers further batches with 429. The new events are not
   published to Pulse yet.
 
+### ADR-0066 — HP-DB-004 test guard discounts measured process stalls (security-relevant change)
+
+- **Status:** accepted (operator decision 2026-12-04, option A from the PR #41 review).
+- **Context:** the HP-DB-004 guard in `internal/store/storetest` failed any write transaction slower than
+  `MaxTxDuration` (100 ms), measured by wall clock. On shared CI runners the whole test process is sometimes not
+  scheduled for tens or hundreds of milliseconds (CPU steal, a frozen VM), so correct transactions failed the build.
+  A first attempt excused a transaction when one stall gap was at least half the budget; the review found that too
+  lenient, since a transaction that really ran long was excused by a single moderate gap.
+- **Decision:** a heartbeat goroutine ticks every 5 ms and records every gap between ticks that is a *stall*: at
+  least `heartbeatMin` = 50 ms long **and** during which the process used less than 10 % of the gap as CPU time
+  (`getrusage(RUSAGE_SELF)`, user+sys, read at every tick). When a write transaction finishes, the guard computes
+  `effective = duration − Σ (parts of recorded stalls that overlap the transaction)` and fails the test when
+  `effective > MaxTxDuration`. Stalls are clipped to the transaction's window and summed once (they never overlap);
+  a stall still in progress when the transaction ends counts up to that moment, under the same CPU test. Gaps
+  shorter than 50 ms are ordinary jitter and are never subtracted. A gap never excuses a transaction by itself: only
+  the overlapping time is subtracted.
+- **CPU cross-check and threshold:** a frozen or descheduled process (CPU steal, a paused VM, SIGSTOP) is given about
+  0 % of a CPU, while a process that is running, even one starving its own heartbeat (oversubscription: many busy
+  goroutines, or `GOMAXPROCS=1` and a long non-preemptible section), uses about 100 % or more of the gap. The
+  threshold of 10 % sits far from both ends and tolerates the coarse, scheduler-tick CPU accounting of some kernels.
+  On platforms without `getrusage` (not Linux, macOS or the BSDs) no stall is counted, so the guard is strict
+  (the pre-ADR behaviour). The reviewer's repro (about 600 ms in the transaction, 32 spinning goroutines,
+  `GOMAXPROCS=2`) therefore fails the guard.
+- **Security-relevant change:** this relaxes a test guard for a stated requirement (HP-DB-004), so a transaction may
+  now wall-clock longer than 100 ms in a test if the heartbeat shows the process was descheduled for the excess.
+  Unchanged: the budget (100 ms; GOAL.md HP-DB-004), the `txscope` static analyzer (no network I/O, approval waits,
+  SSH traffic or fsyncs inside a transaction), and all production code. `storetest` is test-only.
+- **Existing override, recorded here (it had no entry):** `HP_TEST_TX_MAX` overrides `MaxTxDuration`. The race CI
+  job and the release workflow set `HP_TEST_TX_MAX=500ms` because the race detector slows SQLite transactions
+  several-fold on shared runners; the 100 ms guard is still enforced by the non-race coverage run. The heartbeat
+  discount applies on top of whichever budget is in effect.
+- **Limitations (remaining):** (1) measurement granularity: a gap is seen at the tick granularity (5 ms) and only
+  counted from 50 ms, so shorter stalls stay charged to the transaction and the discount can be off by about one
+  tick; (2) the CPU test is process-wide, so it cannot tell
+  the transaction's own CPU from anyone else's. Within a counted gap up to 10 % of the gap can be the transaction's own
+  work, and the whole gap is still subtracted. A transaction can therefore hide up to about 10 % of a counted gap as
+  its own work, and only when the process is starved below 10 % duty (for example an external SIGSTOP/SIGCONT cycle
+  at about 6 % duty); in any normal run a regression is still caught; (3) a process starved by other *processes* shows little CPU and is excused, which is the intended case;
+  (4) the guard sees only stalls of the whole process,
+  not per-transaction I/O waits, which still count against the budget; (5) the observer reads the clock after the
+  commit, so time between commit and that read is charged to the transaction (theoretical; microseconds).
+  The earlier limitation "single-P starvation under-reports slowness" is closed by the CPU cross-check.
+- **Tests:** a long busy-loop transaction with a short overlapping stall still fails; a short transaction with a
+  long simulated stall passes; a real SIGSTOP stall passes; the oversubscription repro fails; unit tests for gap
+  clipping, a gap before the transaction, an in-progress gap and the CPU rule; `heartbeat.tick` (the body of the
+  live ticker) is unit-tested with a fake clock and fake CPU readings, including the 10 % boundary (just under and
+  just over); stable with
+  `GOMAXPROCS=1 -race -count=50` (oversubscription test `-count=20`). Mutation checks: excusing on any gap, dropping
+  the in-progress branch, widening the window, subtracting the stall twice, and dropping the CPU test at the `isStall` level each make a test fail; at the ticker level, passing CPU 0 instead
+  of the CPU delta to `record` and a `stallCPUDivisor` of 1 or 2 are killed by the deterministic `tick` unit tests.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
