@@ -45,7 +45,7 @@ These hold only when HallPass is deployed per the operator guide (`docs/operator
 - **Address confidentiality for destination output.** HallPass keeps addresses out of its own output, API responses for
   roles without `inventory.address.read`, and notifications. A remote shell can still print its IPs, network
   configuration and application secrets.
-- **Role edits to server-level settings.** Editing a server's address, port, host keys or host lists does not end running channels. A removed API host is refused on the next request and a removed Git LFS storage host on the next batch; a host key retired because it was compromised does not end sessions already set up with it. A role change whose event is lost while the reconciliation query also fails is not seen and its channels keep running (ADR-0067 items 4 and 12, THREAT_MODEL T-27 to T-29).
+- **Server-level edits and a failing role cursor.** Editing a server's address, port, host keys or host lists does not end running channels. A removed API host is refused on the next request, within 2 s, and a removed Git LFS storage host on the next batch; a host key retired because it was compromised does not end sessions already set up with it. A role change whose event is lost while the reconciliation query also fails is not seen and its channels keep running (ADR-0067 items 4 and 12, THREAT_MODEL T-27 to T-29).
 - **Termination of detached destination processes.** Closing SSH or expiring a grant ends gateway-managed channels.
   `nohup`, `setsid`, tmux, screen and similar processes keep running unless the destination enforces session-lifecycle
   controls.

@@ -211,7 +211,7 @@ with a reason first. A call HallPass refuses returns **HTTP 403** with a message
 - `GET /repos/acme/api needs access to github as write: run ssh <gateway> request github --role write --reason '<why>' --wait, then retry`
 - `no access profile you can use on github allows DELETE /repos/acme/api`: the call is outside what you may do.
 
-If an access profile edit ends an API tunnel channel while a call is running, that call gets **HTTP 503** with `"hallpass": {"code": "access_ended"}` in its JSON body. The tunnel stays up, and later calls are checked against the profile as it is then.
+If an access profile edit ends an API tunnel channel while a call is waiting for its response, that call gets **HTTP 503** with `"hallpass": {"code": "access_ended"}` in its JSON body. The tunnel stays up. A response that is already streaming is cut off and the tunnel connection closes. Later calls are checked against the profile as it is then.
 
 ### hallpass-api
 
