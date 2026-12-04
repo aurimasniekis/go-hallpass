@@ -280,6 +280,27 @@ func TestTunnelAbortedResponseRecordsReasonForOtherChannels(t *testing.T) {
 	}
 }
 
+// An agent that leaves mid-stream cancels the request and fails the upstream read, but it closed the connection itself:
+// every channel stays client_closed, not response_aborted.
+func TestTunnelAgentLeavingMidStreamStaysClientClosed(t *testing.T) {
+	f := newFx(t)
+	c, _ := f.twoProfiles()
+	req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/stream", nil)
+	must(t, err)
+	resp, err := c.Do(req)
+	must(t, err)
+	buf := make([]byte, len("data: one\n\n"))
+	_, err = io.ReadFull(resp.Body, buf)
+	must(t, err)
+	must(t, resp.Body.Close())
+	c.CloseIdleConnections()
+	for _, id := range []string{f.read.ID, f.write.ID} {
+		if _, reason, _ := f.waitState(id, "closed"); reason != "client_closed" {
+			t.Fatalf("channel of role %s closed with %q, want client_closed", id, reason)
+		}
+	}
+}
+
 // A role list read before a drop must not be cached after it (a fill racing role.changed).
 func TestCandidatesFillDoesNotOutliveDrop(t *testing.T) {
 	f := newFx(t)

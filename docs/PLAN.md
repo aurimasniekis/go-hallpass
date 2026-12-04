@@ -294,7 +294,7 @@ A connection is created at authentication, before any grant is known, so `access
 used only for `list`/`status` never attach to a session. A connection attaches to sessions through its channels.
 
 Channel: `opening` (registered in tx, concurrency slot reserved) → `active` (destination channel open, recording ready) →
-`closed` (`exit_status|exit_signal|eof|grant_ended|recording_failed|dest_error|client_closed|shutdown`) or
+`closed` (`exit_status|exit_signal|eof|grant_ended|recording_failed|dest_error|client_closed|response_aborted|shutdown`) or
 `failed` (never became active) or `interrupted`.
 
 ### 5.6 Channel establishment sequence (HP-SSH-025, HP-GRT-006, HP-REC-007)

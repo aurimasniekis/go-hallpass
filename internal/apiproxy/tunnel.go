@@ -566,9 +566,13 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	t.record(ctx, ch, ev, start, in.n, n, resp.StatusCode, "")
 	if err != nil {
 		var we writeError
-		if !errors.As(err, &we) { // the upstream or the channel failed: the agent did not leave on its own
+		// Only a cut the agent did not cause: the channel ended, or the upstream failed while the agent was still there.
+		// An agent that left mid-stream cancels r.Context() and fails the upstream read too, which stays client_closed.
+		if !errors.As(err, &we) && (ch.ctx.Err() != nil || r.Context().Err() == nil) {
 			t.mu.Lock()
-			t.closeReason = access.ReasonResponseAborted
+			if !t.closed {
+				t.closeReason = access.ReasonResponseAborted
+			}
 			t.mu.Unlock()
 		}
 		// Aborting closes the tunnel's only HTTP/1.1 connection, so the channels of the other profiles end with it

@@ -10,6 +10,7 @@ const REASONS: Record<string, string> = {
   failed_before_start: 'Failed before it started',
   agent_disconnected: 'Agent disconnected',
   client_closed: 'Agent closed the connection',
+  response_aborted: 'Response cut, connection closed',
   idle_timeout: 'Idle timeout',
   recording_failed: 'Recording failed',
   destination_keepalive_timeout: 'Destination stopped responding',
