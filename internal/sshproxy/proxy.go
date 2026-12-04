@@ -359,12 +359,18 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	// 3. Register with the enforcer; access may have ended since RegisterChannel (race guard).
 	t := &terminator{agent: s.Agent, sess: sess, client: client, notify: s.Notify}
 	term.Store(t)
+	// failQ is fail for returns after the enforcer may terminate the channel: the notice must be written before the caller closes it.
+	failQ := func(code int, stage string, err error) Result {
+		t.quiesce()
+		return fail(code, stage, err)
+	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
 		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {
-			return fail(CodeAccessEnded, "access ended", err)
+			// A terminate can land between term.Store and here.
+			return failQ(CodeAccessEnded, "access ended", err)
 		}
 		defer p.o.Enforcer.Unregister(reg.ChannelID)
 	}
@@ -372,7 +378,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	// 4. Prepare the destination session: PTY, environment allowlist, pipes.
 	if s.PTY != nil {
 		if err := sess.RequestPty(s.PTY.Term, int(s.PTY.Rows), int(s.PTY.Cols), s.PTY.Modes); err != nil {
-			return fail(CodeDestinationUnavailable, "destination pty", err)
+			return failQ(CodeDestinationUnavailable, "destination pty", err)
 		}
 		_ = rec.PTY(s.PTY)
 	}
@@ -389,15 +395,15 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	}
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		return fail(CodeInternal, "stdin", err)
+		return failQ(CodeInternal, "stdin", err)
 	}
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		return fail(CodeInternal, "stdout", err)
+		return failQ(CodeInternal, "stdout", err)
 	}
 	stderr, err := sess.StderrPipe()
 	if err != nil {
-		return fail(CodeInternal, "stderr", err)
+		return failQ(CodeInternal, "stderr", err)
 	}
 	data := map[string]any{"kind": s.Kind, "pty": s.PTY != nil, "credential_kind": auth.Kind, "segment_id": rec.SegmentID()}
 	if s.FileTransfer {
@@ -411,7 +417,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		if err := rec.ExecRequested(s.Command); err != nil {
 			recFailed.Store(true)
 			rec.Abort(err)
-			return fail(CodeInternal, "recording exec", err)
+			return failQ(CodeInternal, "recording exec", err)
 		}
 		_ = p.o.Access.AppendSessionEvent(ctx, reg, access.EvExecRequested, rec.SegmentID(), map[string]any{"has_command": s.Command != "", "bytes": len(s.Command)})
 		err = sess.(*ssh.Session).Start(s.Command)
@@ -419,10 +425,10 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		err = sess.(*ssh.Session).Shell()
 	}
 	if err != nil {
-		return fail(CodeDestinationUnavailable, "start", err)
+		return failQ(CodeDestinationUnavailable, "start", err)
 	}
 	if err := p.o.Access.ActivateChannel(ctx, reg, auth.CredentialRef, data); err != nil {
-		return fail(CodeAccessEnded, "activate", err)
+		return failQ(CodeAccessEnded, "activate", err)
 	}
 	kind := metrics.ChannelKind(s.Kind)
 	p.o.Metrics.SSHChannel(kind, metrics.ChannelOpened)
