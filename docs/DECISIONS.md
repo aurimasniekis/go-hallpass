@@ -1848,7 +1848,8 @@
     allows that capability), so a role-driven end of a tunnel channel happens through a disable or delete (which
     race the grant end) or an admission failure; the tests drive it with a direct database change. (6) The per-batch LFS
     host re-read replaces the client's URL policy for the following requests (`Client.SetHosts`); a request already in
-    flight keeps the list it was checked with. (7) No app wiring was needed beyond what T3 added: the enforcer already
+    flight keeps checking the URLs it already holds against the list it started with, but a request that redials or
+    follows a redirect uses the new list. (7) No app wiring was needed beyond what T3 added: the enforcer already
     runs from the app, and the proxies reach it through `Live`.
   - **T4 (medium): call sites and wiring.** Publish `role.changed` from `UpdateRole`, `SetRoleEnabled` and
     `DeleteRole`. Fill the new `Live` fields in `sshproxy` (`proxy.go`, `lfs.go`) and web terminals. In

@@ -46,6 +46,7 @@ type tunnel struct {
 	chans   map[string]*tunnelChannel // grant ID → channel
 	cands   []candidate
 	candsAt time.Time
+	candGen uint64 // bumped by dropCandidates: a fill that read the profiles before a drop must not store them
 	closed  bool
 }
 
@@ -89,6 +90,7 @@ func (c candidate) rank() int {
 func (t *tunnel) dropCandidates() {
 	t.mu.Lock()
 	t.cands = nil
+	t.candGen++
 	t.mu.Unlock()
 }
 
@@ -160,6 +162,9 @@ func (t *tunnel) close(ctx context.Context) {
 
 // candidates returns the agent's usable access profiles on the target, refreshed every candidateTTL.
 func (t *tunnel) candidates(ctx context.Context, fresh bool) ([]candidate, error) {
+	t.mu.Lock()
+	gen := t.candGen
+	t.mu.Unlock()
 	now := t.p.o.Clock.Now()
 	t.mu.Lock()
 	if !fresh && t.cands != nil && now.Sub(t.candsAt) < candidateTTL {
@@ -218,7 +223,9 @@ func (t *tunnel) candidates(ctx context.Context, fresh bool) ([]candidate, error
 		return cmp.Or(cmp.Compare(a.rank(), b.rank()), cmp.Compare(a.role.Alias, b.role.Alias))
 	})
 	t.mu.Lock()
-	t.cands, t.candsAt = out, now
+	if t.candGen == gen { // a role changed while this list was read: the next request reads it again
+		t.cands, t.candsAt = out, now
+	}
 	t.mu.Unlock()
 	return out, nil
 }
@@ -547,8 +554,16 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	removeHop(h)
 	h.Del("Alt-Svc") // keep clients on this tunnel
 	w.WriteHeader(resp.StatusCode)
-	n, _ := copyFlush(w, resp.Body)
+	n, err := copyFlush(w, resp.Body)
+	if err != nil {
+		// The body was cut (the channel ended, the upstream failed, the agent left): the agent must see a broken
+		// response, not a body that ends cleanly, and the timeline must not show a complete one.
+		ev["aborted"] = true
+	}
 	t.record(ctx, ch, ev, start, in.n, n, resp.StatusCode, "")
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // record appends the request to the timeline of the grant's session and updates the channel counters.

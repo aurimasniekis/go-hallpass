@@ -116,6 +116,13 @@ func newFx(t *testing.T) *fx {
 		f.seen = append(f.seen, seen{Method: r.Method, Path: r.URL.EscapedPath(), RawQuery: r.URL.RawQuery,
 			Authorization: r.Header.Get("Authorization"), APIKey: r.Header.Get("X-Api-Key"), Cookie: r.Header.Get("Cookie")})
 		f.mu.Unlock()
+		if r.URL.Path == "/stream" { // a chunked body that stays open until the request's context ends
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: one\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
 		if r.URL.Path == "/hang" { // a request that stays in flight until its context ends
 			<-r.Context().Done()
 			return

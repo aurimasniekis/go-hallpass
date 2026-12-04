@@ -1,6 +1,9 @@
 package apiproxy
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -211,4 +214,79 @@ func TestCoversHost(t *testing.T) {
 	if coversHost(srv, apiHost) {
 		t.Fatal("a non-API target covers a host")
 	}
+}
+
+// A response cut mid-body by the channel's end reaches the agent as a broken stream (unexpected EOF), never as a body
+// that ends cleanly, and the timeline records the abort instead of a complete response.
+func TestTunnelChannelEndAbortsStreamingResponse(t *testing.T) {
+	f := newFx(t)
+	c := f.client()
+	if st, e := f.do(c, "GET", "/repos/acme/api", ""); st != 200 {
+		t.Fatalf("read: %d %+v", st, e)
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/stream", nil)
+	must(t, err)
+	resp, err := c.Do(req)
+	must(t, err)
+	defer resp.Body.Close()
+	buf := make([]byte, len("data: one\n\n"))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "data: one\n\n" {
+		t.Fatalf("first chunk %q: %v", buf, err)
+	}
+	f.removeAPICapability(f.read.ID)
+	done := make(chan error, 1)
+	go func() { _, err := io.ReadAll(resp.Body); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("the cut stream ended with %v, want unexpected EOF", err)
+		}
+	case <-time.After(access.EnforcementBound):
+		t.Fatal("the streaming response was not cut")
+	}
+	var data string
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		err := f.s.ReadDB().QueryRowContext(f.ctx, `SELECT data_json FROM timeline_events WHERE type = 'api.request'
+			AND json_extract(data_json, '$.aborted') = 1 AND json_extract(data_json, '$.path') LIKE '%stream%'`).Scan(&data)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no aborted api.request in the timeline: %v", err)
+		}
+	}
+}
+
+// A role list read before a drop must not be cached after it (a fill racing role.changed).
+func TestCandidatesFillDoesNotOutliveDrop(t *testing.T) {
+	f := newFx(t)
+	tn := &tunnel{p: f.proxy, cl: Client{AgentID: f.agentID, KeyID: f.keyID, ConnectionID: f.connID}, srv: f.srv, host: apiHost}
+	tn.ctx, tn.cancel = context.WithCancel(f.ctx)
+	dropped := false
+	tn.p.o.Clock = dropClock{tn: tn, once: &dropped}
+	if _, err := tn.candidates(f.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !dropped {
+		t.Fatal("the drop did not run")
+	}
+	tn.mu.Lock()
+	defer tn.mu.Unlock()
+	if tn.cands != nil {
+		t.Fatalf("a profile list read before the drop was cached after it: %d entries", len(tn.cands))
+	}
+}
+
+// dropClock drops the tunnel's candidates the first time it is read: after the fill began, before it stores.
+type dropClock struct {
+	tn   *tunnel
+	once *bool
+}
+
+func (c dropClock) Now() time.Time {
+	if !*c.once {
+		*c.once = true
+		c.tn.dropCandidates()
+	}
+	return time.Now()
 }
