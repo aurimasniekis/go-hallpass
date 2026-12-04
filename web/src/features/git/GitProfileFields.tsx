@@ -103,7 +103,7 @@ export function GitProfileFields() {
             label="Thin push bases"
             name="thin_push_bases"
             valuePropName="checked"
-            extra="Opt in to thin-pack push bases (ADR-0064). Off by default. Not active yet."
+            extra="Off by default. When a thin push cannot be proven from the pushed commits, HallPass fetches the missing commit delta bases from the git host with this profile (ADR-0064); needs git-read and git-write. The gateway can still turn it off for every profile."
           >
             <Switch aria-label="Allow thin push bases" />
           </Form.Item>
