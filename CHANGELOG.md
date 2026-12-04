@@ -7,6 +7,10 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- Web console: the thin-push bases help text on the git access profile no longer says the opt-in is "Not active yet"; it describes what the opt-in does.
+
 ## [0.9.0] - 2026-12-04
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
