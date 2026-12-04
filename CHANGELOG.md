@@ -7,33 +7,69 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-04
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+This release makes role edits take effect on live work (ADR-0067, R-19): removing a capability or repository a running
+channel uses, or changing its remote user, recording or push settings, now ends that channel within 5 seconds instead of
+only affecting new ones. API tunnels also end per channel, so a grant that ends or a role that loses `api` no longer
+takes down the tunnel's other profiles.
+
+### Added
+
+- Enforcer re-check of live channels after a role edit (ADR-0067 T3, R-19): a coalescing re-check worker whose
+  deadlines count from the edit (a pass that cannot finish within 2 s ends the unchecked channels, fail closed), the
+  same admission check as for a new channel, a canonical fingerprint of the settings a running channel uses (an
+  identical re-save ends nothing), and the end reason `role_changed`. New metrics:
+  `hallpass_enforcer_role_rechecks_total`, `hallpass_enforcer_role_recheck_duration_seconds`,
+  `hallpass_enforcer_role_recheck_queue` and `hallpass_enforcer_reconcile_errors_total` (failed reconciliation
+  passes of every enforcer cursor).
+- Database: migration 0035 adds an index on `server_roles (updated_at, id)` for the role cursor.
+
 ### Changed
 
-- An SSH or git channel that is refused at open because its role was edited meanwhile is now recorded with the role, its version and a `role_changed` detail (`role_changed_detail` in the close data), instead of only "access ended before the channel started". The agent still sees `access_ended` (exit 87).
-- Role edits end the running work they change (ADR-0067). Removing a capability a channel uses (`shell` or `pty` for a shell, `exec`, `file-transfer`, `git-read`, `git-write`), the Git LFS opt-in, or a repository the channel covers, and changing its remote user, recording settings, push rules or Git LFS limits, ends that channel within 5 s, with exit 87 and the notice `access ended (role_changed)`. An identical re-save, a cosmetic edit, and changes to `env_allow`, durations, approvals, retention and concurrency limits end nothing; `env_allow` applies when a session starts.
-- API tunnels that lose the `api` capability end only that profile's tunnel channel. A request of that channel still waiting for its response gets HTTP 503 with `access_ended` (a tunnel has no exit code), and the tunnel and its other profiles keep working. A response that is already streaming is cut off instead, which also closes the tunnel's connection and with it the other profiles' channels on it; the client reconnects.
-- API tunnels: a grant that ends (or expires) now ends only the tunnel channel of that grant. The tunnel and its
-  channels for other access profiles keep running; a request of the ended channel that is in flight is cancelled and
-  answered with the usual "access ended" response. Triggers that concern the whole agent (a revoked key, lockdown, a
-  disabled agent) still end every channel of the tunnel.
-- Docs: the API descriptions of role edits and the `help exit-codes` text for exit 87 now match ADR-0067: a role edit that
-  changes a running channel ends it within 5 s (not only new channels), and exit 87 covers lockdown and `role_changed`.
+- Role edits end the running work they change (ADR-0067). Removing a capability a channel uses (`shell` or `pty` for a
+  shell, `exec`, `file-transfer`, `git-read`, `git-write`), the Git LFS opt-in, or a repository the channel covers,
+  and changing its remote user, recording settings, push rules or Git LFS limits, ends that channel within 5 s, with
+  exit 87 and the notice `access ended (role_changed)`. An identical re-save, a cosmetic edit, and changes to
+  `env_allow`, durations, approvals, retention and concurrency limits end nothing; `env_allow` applies when a session
+  starts.
+- An SSH or git channel that is refused at open because its role was edited meanwhile is now recorded with the role,
+  its version and a `role_changed` detail (`role_changed_detail` in the close data), instead of only "access ended
+  before the channel started". The agent still sees `access_ended` (exit 87).
+- API tunnels end per channel. A grant that ends or expires, or a role that loses the `api` capability, ends only the
+  tunnel channel of that access profile; the tunnel and its channels for other profiles keep working. A request of the
+  ended channel that is in flight is cancelled, and one still waiting for its response gets the usual "access ended"
+  response (HTTP 503 with `access_ended`, as a tunnel has no exit code). Triggers that concern the whole agent (a
+  revoked key, lockdown, a disabled agent) still end every channel of the tunnel.
+- API tunnels: a response that is already streaming when its access ends is cut off, never completed: a body that
+  ends after its request was cancelled is always aborted, so the agent sees a broken stream and the timeline records
+  the abort. Cutting a response closes the tunnel's connection, so the channels of the other access profiles end too,
+  are recorded with the close reason `response_aborted` (not `client_closed`), and the client reconnects.
+- Docs: the API descriptions of role edits and the `help exit-codes` text for exit 87 now match ADR-0067: a role edit
+  that changes a running channel ends it within 5 s (not only new channels), and exit 87 covers lockdown and
+  `role_changed`.
 
 ### Fixed
 
-- A termination arriving while a channel registers with the enforcer can no longer race the channel close when registration fails (exec and Git LFS).
-- API tunnels: when a response is cut mid-body the tunnel's connection closes, and the channels of the other access
-  profiles are now recorded with the close reason `response_aborted` instead of `client_closed`.
-- API tunnels: a streamed response whose access ended could, rarely, reach the agent as a complete response when the
-  API ended its stream in reaction to the cancelled request. A body that ends after its request was cancelled is now
-  always aborted, so the agent sees a broken stream and the timeline records the abort.
+- A termination arriving while a channel registers with the enforcer can no longer race the channel close when
+  registration fails (exec and Git LFS).
 - A Git LFS session no longer races its own termination notice at session end: the final half-close of the agent
   channel now waits (bounded to 2 s) for a notice still being written, as the other session paths already did, and a
   termination that arrives after the channel was finished writes no notice at all.
 
 ### Security
 
-- Role edits now end affected live channels (ADR-0067). `UpdateRole`, `SetRoleEnabled` and `DeleteRole` publish `role.changed`, and the enforcer re-checks the live channels of the changed role. A channel whose profile no longer allows what it does, or whose fingerprinted settings changed, ends within the 5 s enforcement bound with reason `role_changed` (gateway exit 87, notice `access ended (role_changed)`), an `activity.terminated` audit event by the system and a classified `detail` on the timeline's `channel.exited`. A check that fails or misses its deadline ends the channel (fail closed). A lost event is caught by a database cursor within one tick, but a failing reconciliation query is not fail-closed. An API tunnel channel ends alone, and the tunnel drops its cached access profiles on the change. Server-level settings are not keyed by role; the two host bullets below and THREAT_MODEL T-27 to T-29 describe them.
+- Role edits now end affected live channels (ADR-0067). `UpdateRole`, `SetRoleEnabled` and `DeleteRole` publish
+  `role.changed`, and the enforcer re-checks the live channels of the changed role. A channel whose profile no longer
+  allows what it does, or whose fingerprinted settings changed, ends within the 5 s enforcement bound with reason
+  `role_changed` (gateway exit 87), an `activity.terminated` audit event by the system and a classified `detail` on
+  the timeline's `channel.exited`. A check that fails or misses its deadline ends the channel (fail closed). A lost
+  event is caught by a database cursor within one tick, but a failing reconciliation query is not fail-closed. An API
+  tunnel drops its cached access profiles on the change. Server-level settings are not keyed by role; the two host
+  bullets below and THREAT_MODEL T-27 to T-29 describe them.
 - API tunnels: every request now checks that the target is still enabled and still covers the tunnel's host (the same
   check as at `CONNECT`), so a host removed from an API target is refused on the next request, within 2 s, instead of
   keeping the profile's credential flowing to it until the tunnel closes (R-19 (d)).
@@ -45,12 +81,7 @@ agent JSON schemas, the recording format and the database schema).
   Git LFS limits) and then approved it did not get the narrower rules for that command. The channel admission check
   now re-matches the repository against the profile as it is when the channel is registered, after the wait, and the
   push rules and Git LFS limits come from that same profile. A repository the profile no longer covers is refused like
-  an unknown one (exit 82, "repository not found or not permitted"). Running channels are re-checked after a profile edit too (ADR-0067).
-
-### Added
-
-- Enforcer re-check of live channels after a role edit (ADR-0067 T3, R-19): a coalescing re-check worker whose deadlines count from the edit (a pass that cannot finish within 2 s ends the unchecked channels, fail closed), the same admission check as for a new channel, a canonical fingerprint of the settings a running channel uses (an identical re-save ends nothing), and the end reason `role_changed`. New metrics: `hallpass_enforcer_role_rechecks_total`, `hallpass_enforcer_role_recheck_duration_seconds`, `hallpass_enforcer_role_recheck_queue` and `hallpass_enforcer_reconcile_errors_total` (failed reconciliation passes of every enforcer cursor).
-- Database: migration 0035 adds an index on `server_roles (updated_at, id)` for the role cursor.
+  an unknown one (exit 82, "repository not found or not permitted").
 
 ## [0.9.0] - 2026-12-04
 
@@ -509,7 +540,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.4...v0.8.0
