@@ -13,6 +13,17 @@ agent JSON schemas, the recording format and the database schema).
   channel now waits (bounded to 2 s) for a notice still being written, as the other session paths already did, and a
   termination that arrives after the channel was finished writes no notice at all.
 
+### Security
+
+- Git: a git command that waited for an access approval ran under the access profile as it was when the command
+  started, not as it was when the request was approved (HP-SSH-025, G-3). An operator who narrowed the profile while
+  the request was pending (removed the repository, forbade force-pushes, protected a branch, lowered or turned off the
+  Git LFS limits) and then approved it did not get the narrower rules for that command. The channel admission check
+  now re-matches the repository against the profile as it is when the channel is registered, after the wait, and the
+  push rules and Git LFS limits come from that same profile. A repository the profile no longer covers is refused like
+  an unknown one (exit 82, "repository not found or not permitted"). Live channels are still not re-checked when a
+  profile is edited (ADR-0067, proposed).
+
 ## [0.9.0] - 2026-12-04
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

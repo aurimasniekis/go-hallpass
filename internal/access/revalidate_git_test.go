@@ -2,6 +2,7 @@ package access
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,6 +184,65 @@ func TestRevalidateGit(t *testing.T) {
 		other.GrantID = "grt_other"
 		if _, err := f.svc.RevalidateGit(f.ctx, reg, other, inventory.CapGitRead); !IsNotFoundOrForbidden(err) {
 			t.Fatalf("RevalidateGit = %v, want not found", err)
+		}
+	})
+}
+
+// RegisterChannel (R-19 T2a, ADR-0067 §1): a git channel is admitted against the role row read in the registering
+// transaction, so a role edited after sshfront chose it (during an approval wait) applies: the repository patterns are
+// re-matched and the push rules are compiled from that row.
+func TestRegisterChannelGitRulesFromCurrentRole(t *testing.T) {
+	update := func(f *fx, reg *ChannelReg, rules *inventory.GitRules) {
+		f.t.Helper()
+		must(f.t, f.svc.CloseChannel(f.ctx, reg, CloseInfo{Reason: "exit"})) // free the role's only slot
+		f.updateRole(inventory.RoleInput{Git: rules})
+	}
+	t.Run("repository no longer covered", func(t *testing.T) {
+		f := newFx(t)
+		reg, in := f.gitPush(readWrite)
+		update(f, reg, &inventory.GitRules{Repos: []string{"acme/web"}, Push: gitproto.RefRules{Branches: []string{"**"}},
+			LFS: &inventory.GitLFSRules{Enabled: true}})
+		for _, c := range []struct{ svc, op string }{
+			{gitproto.ReceivePack, ""}, {gitproto.UploadPack, ""},
+			{gitproto.LFSTransfer, gitproto.LFSDownload}, {gitproto.LFSTransfer, gitproto.LFSUpload},
+		} {
+			in.GitService, in.GitLFSOperation = c.svc, c.op
+			reg, err := f.svc.RegisterChannel(f.ctx, in)
+			if err == nil { // admitted by mistake: free the role's only slot so the next case is not masked
+				must(t, f.svc.CloseChannel(f.ctx, reg, CloseInfo{Reason: "exit"}))
+			}
+			if !errors.Is(err, ErrNotFoundOrForbidden) {
+				t.Fatalf("%s %s: RegisterChannel = %v, want ErrNotFoundOrForbidden", c.svc, c.op, err)
+			}
+		}
+		in.GitService, in.GitLFSOperation, in.GitRepo = gitproto.UploadPack, "", "acme/web"
+		reg, err := f.svc.RegisterChannel(f.ctx, in)
+		must(t, err)
+		if reg.GitPush != nil {
+			t.Fatal("push rules on a fetch channel")
+		}
+	})
+	t.Run("push rules from the current row", func(t *testing.T) {
+		f := newFx(t)
+		reg, in := f.gitPush(readWrite)
+		update(f, reg, &inventory.GitRules{Repos: []string{"acme/*"}, Push: gitproto.RefRules{Branches: []string{"**"}, ProtectedBranches: []string{"main"}}})
+		reg, err := f.svc.RegisterChannel(f.ctx, in)
+		must(t, err)
+		u := gitproto.RefUpdate{Old: strings.Repeat("1", 40), New: strings.Repeat("2", 40), Ref: "refs/heads/main"}
+		if reg.GitPush == nil || reg.GitPush.Check(u) == nil {
+			t.Fatalf("push rules %+v allow a protected branch", reg.GitPush)
+		}
+		if u.Ref = "refs/heads/feature"; reg.GitPush.Check(u) != nil {
+			t.Fatal("push rules refuse an allowed branch")
+		}
+	})
+	t.Run("role without git rules", func(t *testing.T) {
+		f := newFx(t)
+		reg, in := f.gitPush(readWrite)
+		must(t, f.svc.CloseChannel(f.ctx, reg, CloseInfo{Reason: "exit"}))
+		must(t, f.svc.s.W().Exec(f.ctx, `UPDATE server_roles SET git_rules_json = NULL WHERE id = ?`, f.role.ID))
+		if _, err := f.svc.RegisterChannel(f.ctx, in); !errors.Is(err, ErrNotFoundOrForbidden) {
+			t.Fatalf("RegisterChannel = %v, want ErrNotFoundOrForbidden", err)
 		}
 	})
 }

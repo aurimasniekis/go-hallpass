@@ -17,6 +17,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/egress"
 	"github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs"
 	lfsupstream "github.com/aurimasniekis/go-hallpass/internal/gitproto/lfs/upstream"
+	"github.com/aurimasniekis/go-hallpass/internal/inventory"
 	"github.com/aurimasniekis/go-hallpass/internal/obs"
 	"github.com/aurimasniekis/go-hallpass/internal/obs/metrics"
 )
@@ -52,10 +53,6 @@ type LFSOptions struct {
 type LFSOp struct {
 	// Operation is gitproto.LFSDownload (git-read) or gitproto.LFSUpload (git-write), fixed by the command.
 	Operation string
-	// MaxObjectBytes is the access profile's own object limit (0: the gateway's).
-	MaxObjectBytes int64
-	// MaxBatches is the access profile's own batch-command limit (0: the gateway's).
-	MaxBatches int
 	// Hosts is the git remote's lfs.hosts (empty: any public host name).
 	Hosts []string
 }
@@ -278,15 +275,20 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		}
 		defer p.o.Enforcer.Unregister(reg.ChannelID)
 	}
+	// The profile's own limits, from the role row RegisterChannel checked (it required the LFS opt-in).
+	var prof inventory.GitLFSRules
+	if reg.Role.Git != nil && reg.Role.Git.LFS != nil {
+		prof = *reg.Role.Git.LFS
+	}
 	maxObj := o.MaxObjectBytes
-	if lim := s.Git.LFS.MaxObjectBytes; lim > 0 && (maxObj <= 0 || lim < maxObj) {
+	if lim := prof.MaxObjectBytes; lim > 0 && (maxObj <= 0 || lim < maxObj) {
 		maxObj = lim
 	}
 	if maxObj <= 0 {
 		maxObj = lfs.DefaultMaxObjectBytes
 	}
 	maxBatches := o.MaxBatches
-	if lim := s.Git.LFS.MaxBatches; lim > 0 && (maxBatches <= 0 || lim < maxBatches) {
+	if lim := prof.MaxBatches; lim > 0 && (maxBatches <= 0 || lim < maxBatches) {
 		maxBatches = lim
 	}
 	if maxBatches <= 0 {

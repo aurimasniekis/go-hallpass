@@ -149,12 +149,12 @@ type Session struct {
 }
 
 // GitOp is a git operation on a git remote. The service runs on the upstream host with the forwarded path; only
-// metadata is recorded (no pack data), and a push passes the ref policy before any of it reaches the host.
+// metadata is recorded (no pack data), and a push passes the ref policy before any of it reaches the host. The push
+// rules and Git LFS limits come from the role RegisterChannel read (access.ChannelReg), not from the caller.
 type GitOp struct {
 	Service string
-	Repo    string              // normalized repository, for the timeline and audit
-	Forward string              // path sent to the upstream host
-	Push    *gitproto.RefPolicy // receive-pack only
+	Repo    string // normalized repository, for the timeline and audit
+	Forward string // path sent to the upstream host
 	// LFS is set for git-lfs-transfer (Service gitproto.LFSTransfer): the gateway serves Git LFS itself.
 	LFS *LFSOp
 }
