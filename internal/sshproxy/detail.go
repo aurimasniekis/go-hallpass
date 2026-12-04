@@ -88,6 +88,17 @@ func roleEnd(res *Result, live *access.Live) {
 	}
 }
 
+// openRefusal attributes a channel that Enforcer.Register refused because its role was edited while it was opening
+// (ADR-0067 item 8): the refusal keeps its failed_before_start reason and exit code, and its close data names the role,
+// the version the re-check read and the role_changed detail. The agent is not told more than before.
+func openRefusal(res Result, live *access.Live) Result {
+	if re, ok := live.EndDetail(); ok {
+		res.Detail = "role changed while the channel was opening (" + access.ReasonRoleChanged + ")"
+		res.Data = map[string]any{"role_changed_detail": re.Detail, "role_id": re.RoleID, "role_version": re.RoleVersion}
+	}
+	return res
+}
+
 // terminationDetail describes why the gateway ended an active channel.
 func terminationDetail(reason string) string {
 	switch reason {

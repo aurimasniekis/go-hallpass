@@ -510,6 +510,18 @@ func TestGatewayRoleEditEndsLiveSSH(t *testing.T) {
 	if c := g.closedChannel(t, role); c.state != "failed" || c.reason != "failed_before_start" || c.gatewayCode != sshproxy.CodeAccessEnded {
 		t.Fatalf("refused channel %s: %s %q / %q, gateway exit %d", c.id, c.state, c.reason, c.detail, c.gatewayCode)
 	}
+	// ... and attributed to the role edit: the close data names the role, the version and the role_changed detail.
+	if c := g.closedChannel(t, role); !strings.Contains(c.detail, access.ReasonRoleChanged) || strings.Contains(c.detail, "access ended before") {
+		t.Fatalf("refused channel %s: detail %q lacks the role_changed attribution", c.id, c.detail)
+	}
+	var closed string
+	must(t, g.a.Store.ReadDB().QueryRowContext(context.Background(), `SELECT data_json FROM timeline_events
+		WHERE type = 'channel.failed' AND channel_id = ?`, g.closedChannel(t, role).id).Scan(&closed))
+	for _, want := range []string{`"reason":"failed_before_start"`, `"role_changed_detail":"capability_removed"`, `"role_id":"` + role + `"`, `"role_version":`} {
+		if !strings.Contains(closed, want) {
+			t.Errorf("refused channel's close data %s lacks %s", closed, want)
+		}
+	}
 	api.patchRole(t, role, restore)
 
 	// A server disable ends the channel through its grant (ADR-0067 item 12), not through a role pass.

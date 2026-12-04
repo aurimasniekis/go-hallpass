@@ -9,6 +9,7 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Changed
 
+- A channel that is refused at open because its role was edited meanwhile is now recorded with the role, its version and a `role_changed` detail (`role_changed_detail` in the close data), instead of only "access ended before the channel started". The agent still sees `access_ended` (exit 87).
 - Role edits end the running work they change (ADR-0067). Removing a capability a channel uses (`shell` or `pty` for a shell, `exec`, `file-transfer`, `git-read`, `git-write`), the Git LFS opt-in, or a repository the channel covers, and changing its remote user, recording settings, push rules or Git LFS limits, ends that channel within 5 s, with exit 87 and the notice `access ended (role_changed)`. An identical re-save, a cosmetic edit, and changes to `env_allow`, durations, approvals, retention and concurrency limits end nothing; `env_allow` applies when a session starts.
 - API tunnels that lose the `api` capability end only that profile's tunnel channel. A request of that channel still waiting for its response gets HTTP 503 with `access_ended` (a tunnel has no exit code), and the tunnel and its other profiles keep working. A response that is already streaming is cut off instead, which also closes the tunnel's connection and with it the other profiles' channels on it; the client reconnects.
 - API tunnels: a grant that ends (or expires) now ends only the tunnel channel of that grant. The tunnel and its

@@ -364,7 +364,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {
-			return fail(CodeAccessEnded, "access ended", err)
+			return openRefusal(fail(CodeAccessEnded, "access ended", err), live)
 		}
 		defer p.o.Enforcer.Unregister(reg.ChannelID)
 	}
