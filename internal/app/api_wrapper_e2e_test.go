@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -65,6 +66,14 @@ func fakeAPI(t *testing.T) (port int, pool *x509.CertPool, seen func() []string)
 		mu.Lock()
 		auth = append(auth, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
 		mu.Unlock()
+		if r.URL.Path == "/hang" { // a request that stays in flight until its context ends
+			_, _ = io.Copy(io.Discard, r.Body) // the server notices a closed connection only once the body is read
+			<-r.Context().Done()
+			mu.Lock()
+			auth = append(auth, "cancelled "+r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			return
+		}
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
