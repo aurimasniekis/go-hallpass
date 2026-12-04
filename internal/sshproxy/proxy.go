@@ -751,6 +751,10 @@ func (t *terminator) end(reason, notice string) {
 	}
 	t.why = reason
 	t.notified = make(chan struct{})
+	if t.done {
+		// The channel is already quiesced: the agent channel is being closed, and a notice written now would race that.
+		notice = ""
+	}
 	extra := t.extra
 	t.extra = nil
 	t.mu.Unlock()
@@ -770,7 +774,9 @@ func (t *terminator) end(reason, notice string) {
 		_ = t.sess.Signal(ssh.SIGHUP)
 		_ = t.sess.Close()
 	}
-	_ = t.client.Close() // unblocks pumps and Wait
+	if t.client != nil {
+		_ = t.client.Close() // unblocks pumps and Wait
+	}
 	// An output pump blocked on a full agent window (the agent stopped reading) would keep the channel open forever:
 	// close the agent side if the normal finish has not happened shortly (HP-SSH-012, HP-SSH-015).
 	time.AfterFunc(agentCloseGrace, func() {

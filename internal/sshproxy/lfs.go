@@ -264,6 +264,12 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		_ = pr.CloseWithError(errLFSEnded)
 	}}
 	term.Store(t)
+	// failQ is fail for returns after the enforcer may terminate the channel: the notice goroutine must be done before
+	// the caller closes the agent channel (x/crypto channels do not allow concurrent writes and close).
+	failQ := func(code int, stage string, err error) Result {
+		t.quiesce()
+		return fail(code, stage, err)
+	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
 		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
 	if p.o.Enforcer != nil {
@@ -289,7 +295,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	up, err := lfsupstream.New(lfsupstream.Options{Runner: sshRunner{client}, Path: s.Git.Forward, Operation: op, Guard: o.Guard,
 		Hosts: s.Git.LFS.Hosts, RootCAs: o.RootCAs, RequestTimeout: o.RequestTimeout, IdleTimeout: o.IdleTimeout, DialPort: o.DialPort})
 	if err != nil {
-		return fail(CodeInternal, "git lfs", err)
+		return failQ(CodeInternal, "git lfs", err)
 	}
 	defer up.Close()
 
@@ -298,7 +304,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	data := map[string]any{"kind": s.Kind, "pty": false, "credential_kind": credKind, "segment_id": "", "git_service": s.Git.Service,
 		"repo": s.Git.Repo, "operation": string(op)}
 	if err := p.o.Access.ActivateChannel(ctx, reg, credRef, data); err != nil {
-		return fail(CodeAccessEnded, "activate", err)
+		return failQ(CodeAccessEnded, "activate", err)
 	}
 	kind := metrics.ChannelKind(s.Kind)
 	p.o.Metrics.SSHChannel(kind, metrics.ChannelOpened)
@@ -396,15 +402,8 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		p.o.Logger.Info("git lfs session ended with an error", slog.String(obs.FieldChannelID, reg.ChannelID), obs.Err(serveErr))
 	}
 	res.ExitStatus = &status
-	// A termination notice may still be in flight (the agent-requests drain ends the channel when the agent leaves):
-	// x/crypto channels do not allow a write concurrent with CloseWrite, so wait for it (bounded) like finish does.
-	if !t.quiesce() {
-		res.Delivered = true
-		return res
-	}
-	_ = s.Agent.CloseWrite()
-	_, _ = s.Agent.SendRequest("exit-status", false, ExitStatusPayload(uint32(status))) //nolint:gosec // 0 or 1
-	_ = s.Agent.Close()
+	// finish waits (bounded) for a termination notice still in flight before the half-close.
+	t.finish(status)
 	res.Delivered = true
 	return res
 }
