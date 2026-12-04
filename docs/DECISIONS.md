@@ -1485,20 +1485,23 @@
   discount applies on top of whichever budget is in effect.
 - **Limitations (remaining):** (1) measurement granularity: a gap is seen at the tick granularity (5 ms) and only
   counted from 50 ms, so shorter stalls stay charged to the transaction and the discount can be off by about one
-  tick; (2) the CPU test is process-wide: other goroutines
-  burning less than 10 % of a gap's CPU while the transaction itself is stalled do not prevent the discount, and a
-  transaction that is slow while the rest of the process is idle-blocked and itself blocked (not using CPU) looks like
-  a stall; (3) a process starved by other *processes* shows little CPU and is excused, which is the intended case;
+  tick; (2) the CPU test is process-wide, so it cannot tell
+  the transaction's own CPU from anyone else's. Within a counted gap up to 10 % of the gap can be the transaction's own
+  work, and the whole gap is still subtracted. A transaction can therefore hide up to about 10 % of a counted gap as
+  its own work, and only when the process is starved below 10 % duty (for example an external SIGSTOP/SIGCONT cycle
+  at about 6 % duty); in any normal run a regression is still caught; (3) a process starved by other *processes* shows little CPU and is excused, which is the intended case;
   (4) the guard sees only stalls of the whole process,
   not per-transaction I/O waits, which still count against the budget; (5) the observer reads the clock after the
   commit, so time between commit and that read is charged to the transaction (theoretical; microseconds).
   The earlier limitation "single-P starvation under-reports slowness" is closed by the CPU cross-check.
 - **Tests:** a long busy-loop transaction with a short overlapping stall still fails; a short transaction with a
   long simulated stall passes; a real SIGSTOP stall passes; the oversubscription repro fails; unit tests for gap
-  clipping, a gap before the transaction, an in-progress gap and the CPU rule; stable with
+  clipping, a gap before the transaction, an in-progress gap and the CPU rule; `heartbeat.tick` (the body of the
+  live ticker) is unit-tested with a fake clock and fake CPU readings, including the 10 % boundary (just under and
+  just over); stable with
   `GOMAXPROCS=1 -race -count=50` (oversubscription test `-count=20`). Mutation checks: excusing on any gap, dropping
-  the in-progress branch, widening the window, subtracting the stall twice, and dropping the CPU test each make a
-  test fail.
+  the in-progress branch, widening the window, subtracting the stall twice, and dropping the CPU test at the `isStall` level each make a test fail; at the ticker level, passing CPU 0 instead
+  of the CPU delta to `record` and a `stallCPUDivisor` of 1 or 2 are killed by the deterministic `tick` unit tests.
 
 ## 2. Open review items (operator decisions required)
 

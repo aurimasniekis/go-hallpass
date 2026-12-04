@@ -126,15 +126,22 @@ func startHeartbeat(t testing.TB) *heartbeat {
 			case <-tk.C:
 				now := time.Now() // the tick's own timestamp is its scheduled time, not when it ran
 				cpu, ok := h.cpu()
-				h.mu.Lock()
-				h.record(h.last, now, cpu-h.lastCPU, ok)
-				h.last, h.lastCPU = now, cpu
-				h.mu.Unlock()
+				h.tick(now, cpu, ok)
 			}
 		}
 	}()
 	t.Cleanup(func() { close(done); <-stopped })
 	return h
+}
+
+// tick accounts for one heartbeat tick at time now, when the process had used cpu of total CPU time (cpuOK=false: no
+// reading). The gap since the previous tick is recorded if it is a counted stall. It is separate from the ticker
+// goroutine so that tests can drive it with a fake clock and fake CPU values.
+func (h *heartbeat) tick(now time.Time, cpu time.Duration, cpuOK bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.record(h.last, now, cpu-h.lastCPU, cpuOK)
+	h.last, h.lastCPU = now, cpu
 }
 
 // record stores the interval [start, end] if it is a counted stall; cpu is the CPU time the process used during it.

@@ -130,6 +130,58 @@ func fakeCPU(c time.Duration) func() (time.Duration, bool) {
 	return func() (time.Duration, bool) { return c, true }
 }
 
+// The live ticker only calls tick, so these rows pin the CPU delta it passes to record and the 10% threshold.
+func TestTickCPUDelta(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	base := time.Now()
+	cases := []struct {
+		name    string
+		start   time.Duration   // process CPU reading when the heartbeat started
+		cpu     []time.Duration // process CPU reading at each tick, 200 ms apart
+		ok      bool
+		wantGap []bool // whether the gap ending at each tick is recorded
+	}{
+		{"flat CPU is a stall", ms(1000), []time.Duration{ms(1000), ms(1000)}, true, []bool{true, true}},
+		{"CPU advanced 400ms is not a stall", ms(1000), []time.Duration{ms(1400), ms(1800)}, true, []bool{false, false}},
+		{"large absolute CPU, flat delta, is a stall", ms(5000), []time.Duration{ms(5000), ms(5000)}, true, []bool{true, true}},
+		{"delta just under 10% of the gap (19ms of 200ms)", 0, []time.Duration{ms(19), ms(38)}, true, []bool{true, true}},
+		{"delta at 10% of the gap (20ms of 200ms)", 0, []time.Duration{ms(20), ms(40)}, true, []bool{false, false}},
+		{"delta just over 10% of the gap (21ms of 200ms)", 0, []time.Duration{ms(21), ms(42)}, true, []bool{false, false}},
+		{"delta 20% of the gap", 0, []time.Duration{ms(40), ms(80)}, true, []bool{false, false}},
+		{"no CPU reading is strict", 0, []time.Duration{0, 0}, false, []bool{false, false}},
+		// lastCPU must advance on every tick: the second gap uses the delta from the first reading.
+		{"second tick uses delta from the first", 0, []time.Duration{ms(0), ms(400)}, true, []bool{true, false}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := &heartbeat{last: base, lastCPU: c.start}
+			for i, cpu := range c.cpu {
+				before := len(h.gaps)
+				h.tick(base.Add(time.Duration(i+1)*ms(200)), cpu, c.ok)
+				if got := len(h.gaps) > before; got != c.wantGap[i] {
+					t.Fatalf("tick %d: recorded=%v, want %v (gaps %v)", i, got, c.wantGap[i], h.gaps)
+				}
+			}
+			if h.last != base.Add(time.Duration(len(c.cpu))*ms(200)) || h.lastCPU != c.cpu[len(c.cpu)-1] {
+				t.Fatalf("last/lastCPU not advanced: %v %v", h.last, h.lastCPU)
+			}
+		})
+	}
+}
+
+// The threshold at the isStall level, just under and just over 10% for a gap that is not a round number.
+func TestIsStallThresholdBoundary(t *testing.T) {
+	d := 300 * time.Millisecond
+	for _, c := range []struct {
+		cpu  time.Duration
+		want bool
+	}{{0, true}, {29 * time.Millisecond, true}, {30 * time.Millisecond, false}, {31 * time.Millisecond, false}, {60 * time.Millisecond, false}} {
+		if got := isStall(d, c.cpu, true); got != c.want {
+			t.Errorf("isStall(%s, %s) = %v, want %v", d, c.cpu, got, c.want)
+		}
+	}
+}
+
 // A gap that ended long before the transaction started is not subtracted from it.
 func TestStallBeforeTransactionIgnored(t *testing.T) {
 	now := time.Now()
