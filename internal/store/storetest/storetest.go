@@ -13,7 +13,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
-// MaxTxDuration is the longest a write transaction may take in tests (HP-DB-004).
+// MaxTxDuration is the longest a write transaction or named read transaction may take in tests (HP-DB-004).
 // HP_TEST_TX_MAX overrides it for slow CI runners; the default matches the requirement.
 var MaxTxDuration = func() time.Duration {
 	if v, err := time.ParseDuration(os.Getenv("HP_TEST_TX_MAX")); err == nil && v > 0 {
@@ -32,7 +32,7 @@ func WithClock(c clock.Clock) Option { return func(o *store.Options) { o.Clock =
 func WithDir(dir string) Option { return func(o *store.Options) { o.DataDir = dir } }
 
 // Open opens a store in a new temporary data directory and closes it at test cleanup. Any successful write
-// transaction slower than MaxTxDuration fails the test, after discounting the time the whole test process was not
+// transaction or named read transaction (store.ReadTxNamed) slower than MaxTxDuration fails the test, after discounting the time the whole test process was not
 // scheduled while the transaction ran (ADR-0066).
 func Open(t testing.TB, opts ...Option) *store.Store {
 	t.Helper()
@@ -55,7 +55,7 @@ func open(t testing.TB, opts ...Option) (*store.Store, *heartbeat) {
 			if d-stall > MaxTxDuration {
 				mu.Lock()
 				defer mu.Unlock()
-				t.Errorf("write transaction %q took %s, %s after discounting %s of process stall (> %s, HP-DB-004)",
+				t.Errorf("transaction %q took %s, %s after discounting %s of process stall (> %s, HP-DB-004)",
 					name, d, d-stall, stall, MaxTxDuration)
 			}
 		},

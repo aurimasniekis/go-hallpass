@@ -101,7 +101,7 @@ func TestEnforcerLockdownCredentialAndShutdown(t *testing.T) {
 	r1, _ := f.register(conn, g.ID, KindExec, false)
 	l1 := rec.live(f, r1, conn, g.ExpiresAt)
 	l1.CredentialRef = "cred_A"
-	must(t, e.Register(l1))
+	must(t, e.Register(context.Background(), l1))
 	// Credential revocation event for an unknown credential is ignored; a lockdown event ends everything.
 	f.bus.Publish(eventbus.Event{Topic: eventbus.TopicCredentialChange, Key: "cred_unknown"})
 	f.bus.Publish(eventbus.Event{Topic: eventbus.TopicLockdown, Payload: true})
@@ -112,7 +112,7 @@ func TestEnforcerLockdownCredentialAndShutdown(t *testing.T) {
 	r2, err := f.register(conn, g.ID, KindExec, false)
 	must(t, err)
 	l2 := rec.live(f, r2, conn, g.ExpiresAt)
-	must(t, e.Register(l2))
+	must(t, e.Register(context.Background(), l2))
 	if e.Count() != 1 {
 		t.Fatalf("count %d", e.Count())
 	}
@@ -125,20 +125,20 @@ func TestEnforcerLockdownCredentialAndShutdown(t *testing.T) {
 	must(t, err)
 	l3 := rec.live(f, r3, conn, g.ExpiresAt)
 	l3.CredentialRef = "cred_other"
-	must(t, e.Register(l3))
+	must(t, e.Register(context.Background(), l3))
 	e.Unregister(r3.ChannelID)
 	r4, err := f.register(conn, g.ID, KindExec, false)
 	must(t, err)
 	{
 		l4 := rec.live(f, r4, conn, g.ExpiresAt)
 		l4.CredentialRef = "cred_other"
-		must(t, e.Register(l4))
+		must(t, e.Register(context.Background(), l4))
 		e.TerminateAll(ReasonShutdown)
 		if reason := rec.wait(t, r4.ChannelID, time.Second); reason != ReasonShutdown {
 			t.Fatalf("reason %q", reason)
 		}
 	}
-	if err := e.Register(rec.live(f, &ChannelReg{ChannelID: "chn_x", Grant: g}, conn, f.clk.Now().Add(-time.Second))); !errors.Is(err, ErrAccessEnded) {
+	if err := e.Register(context.Background(), rec.live(f, &ChannelReg{ChannelID: "chn_x", Grant: g}, conn, f.clk.Now().Add(-time.Second))); !errors.Is(err, ErrAccessEnded) {
 		t.Fatal("expired live registered")
 	}
 	live, err := f.svc.LiveChannels(f.ctx)

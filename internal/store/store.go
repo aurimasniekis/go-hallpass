@@ -45,7 +45,8 @@ type Options struct {
 	SkipMigrate bool
 	Logger      *slog.Logger
 	Clock       clock.Clock
-	// TxObserver, if set, receives the duration and outcome of every write transaction.
+	// TxObserver, if set, receives the duration and outcome of every write transaction and of every named read
+	// transaction (ReadTxNamed).
 	TxObserver TxObserver
 	// Metrics, if set, records write transaction duration and results, busy retries and writer wait time
 	// (HP-DB-003, HP-DB-004). Nil disables metrics.
@@ -266,6 +267,17 @@ func secureFiles(dir string) error {
 		}
 	}
 	return nil
+}
+
+// ReadTxNamed is ReadTx with a name: the transaction is timed and reported to Options.TxObserver like a write
+// transaction, so the HP-DB-004 test guard covers it (a read transaction held open also holds back WAL checkpoints).
+func (s *Store) ReadTxNamed(ctx context.Context, name string, fn func(q *db.Queries) error) error {
+	start := time.Now()
+	err := s.ReadTx(ctx, fn)
+	if s.writer != nil && s.writer.observer != nil {
+		s.writer.observer(name, time.Since(start), err)
+	}
+	return err
 }
 
 // ReadTx runs fn in a read-only transaction on the reader pool, giving fn a consistent snapshot of the database.

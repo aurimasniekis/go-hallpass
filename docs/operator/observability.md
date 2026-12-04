@@ -131,9 +131,13 @@ R-18 (ADR-0065). Recorded for `git-lfs-transfer` channels; `verify-object` comma
 | `hallpass_access_grants_ended_total` | counter | `reason` (end reasons, below) | Grants ended. |
 | `hallpass_enforcer_terminations_total` | counter | `reason` (end reasons, below) | Activity terminated by the enforcer. |
 | `hallpass_enforcer_latency_seconds` | histogram | – | Time from access ending (grant expiry, revocation, key or credential revocation, lockdown) until the enforcer terminates the activity. Shutdown terminations are not counted. Buckets 50 ms–60 s. |
+| `hallpass_enforcer_role_rechecks_total` | counter | `trigger` = `event`, `reconcile`, `register`, `other`; `result` = `pass`, `ended`, `error`, `other` | Re-checks of live channels after a role edit (ADR-0067). `error`: the check failed or missed its deadline and the role's unchecked channels were ended (fail closed). |
+| `hallpass_enforcer_role_recheck_duration_seconds` | histogram | – | Duration of one re-check pass. Buckets 50 ms–60 s. |
+| `hallpass_enforcer_role_recheck_queue` | gauge | – | Edited roles waiting for a re-check pass. |
+| `hallpass_enforcer_reconcile_errors_total` | counter | – | Failed database reconciliation passes of the enforcer (grants, keys, credentials, roles). While it keeps rising, a change whose in-process event was also lost is not enforced: alert on it. |
 
 End reasons: `expired`, `operator`, `agent`, `policy_changed`, `agent_disabled`, `key_revoked`, `target_disabled`,
-`credential_revoked`, `lockdown`, `shutdown`, `recording_failed`, `idle`, `other`.
+`credential_revoked`, `lockdown`, `shutdown`, `recording_failed`, `idle`, `role_changed`, `other`.
 
 ### Recording
 

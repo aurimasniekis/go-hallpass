@@ -132,6 +132,13 @@ UPDATE server_roles SET alias = ?, display_name = ?, description = ?, remote_use
   git_rules_json = ?, approvals_required = ?, version = version + 1, updated_at = ?, updated_by = ?
 WHERE id = ? AND version = ?;
 
+-- name: RolesChangedAfter :many
+-- Keyset page over (updated_at, id) for the enforcer's role cursor (ADR-0067 item 4): every committed role change bumps
+-- version and updated_at, so a role whose version is newer than the one the enforcer handled gets a re-check pass.
+SELECT id, version, updated_at FROM server_roles
+WHERE updated_at >= sqlc.arg(after_at) AND (updated_at > sqlc.arg(after_at) OR id > sqlc.arg(after_id))
+ORDER BY updated_at, id LIMIT sqlc.arg(lim);
+
 -- name: SetRoleEnabled :execrows
 UPDATE server_roles SET enabled = sqlc.arg(enabled), version = version + 1, updated_at = sqlc.arg(now), updated_by = sqlc.arg(actor)
 WHERE id = sqlc.arg(id) AND enabled != sqlc.arg(enabled);

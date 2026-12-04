@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aurimasniekis/go-hallpass/internal/eventbus"
@@ -27,13 +28,49 @@ type Live struct {
 	CredentialRef string
 	ExpiresAt     time.Time
 	// Terminate ends the channel; it must return promptly (run any blocking work in its own goroutine) and be
-	// idempotent. reason is one of the Reason* constants.
+	// idempotent. reason is one of the Reason* constants. For ReasonRoleChanged, EndDetail tells why.
 	Terminate func(reason string)
 
-	once sync.Once
+	// RoleID and RoleVersion are the channel's role and the server_roles.version read when it was registered;
+	// Input is the RegisterInput it was registered with and Settings the fingerprint of the role settings it runs under
+	// (ADR-0067 item 2). ChannelReg.FillLive sets all four. After Register the enforcer owns RoleVersion: it raises it
+	// when the channel passes a re-check. A channel with an empty RoleID is not re-checked on role changes.
+	RoleID      string
+	RoleVersion int64
+	Input       RegisterInput
+	Settings    string
+
+	once    sync.Once
+	roleEnd atomic.Pointer[RoleEnd]
 }
 
-func (l *Live) kill(reason string) { l.once.Do(func() { go l.Terminate(reason) }) }
+// RoleEnd describes a channel ended with ReasonRoleChanged (ADR-0067 item 11).
+type RoleEnd struct {
+	Detail string // one of the Detail* constants
+	RoleID string
+	// RoleVersion is the role version the re-check read (0 when the channel was ended without reading it).
+	RoleVersion int64
+}
+
+// EndDetail returns why the channel ended with ReasonRoleChanged; ok is false for any other end. It is set before
+// Terminate runs.
+func (l *Live) EndDetail() (RoleEnd, bool) {
+	if d := l.roleEnd.Load(); d != nil {
+		return *d, true
+	}
+	return RoleEnd{}, false
+}
+
+func (l *Live) kill(reason string) { l.end(reason, nil) }
+
+func (l *Live) end(reason string, re *RoleEnd) {
+	l.once.Do(func() {
+		if re != nil {
+			l.roleEnd.Store(re)
+		}
+		go l.Terminate(reason)
+	})
+}
 
 // Enforcer terminates live channels when their grant ends, their key or credential is revoked, or lockdown starts.
 // Inputs: in-process events (fast path), a ticker over grant expiries, and a periodic database reconciliation of
@@ -46,11 +83,26 @@ type Enforcer struct {
 
 	mu      sync.Mutex
 	byID    map[string]*Live
-	ended   map[string]endedGrant // recently ended grants → reason (guards registration races)
+	byRole  map[string]map[string]*Live // role ID → channel ID → live channel (channels with a RoleID)
+	ended   map[string]endedGrant       // recently ended grants → reason (guards registration races)
 	revKeys map[string]time.Time
 	revCred map[string]time.Time
+	// roleTomb is the newest version of each recently changed role the enforcer knows of (ADR-0067 items 6 and 8).
+	roleTomb map[string]roleTombstone
 
-	grantCursor, keyCursor, credCursor int64
+	grantCursor, keyCursor, credCursor, roleCursor int64
+	rolePage                                       int
+
+	// Role re-checks (ADR-0067 item 5): the loop only enqueues; one worker runs the passes.
+	queue   *recheckQueue
+	mono    monoClock     // pass deadlines
+	budget  time.Duration // pass budget, counted from the enqueue
+	recheck func(ctx context.Context, roleID string, chans []LiveCheck) (*RecheckResult, error)
+}
+
+type roleTombstone struct {
+	version int64
+	at      time.Time
 }
 
 type endedGrant struct {
@@ -64,18 +116,73 @@ func NewEnforcer(svc *Service, bus *eventbus.Bus, tick time.Duration) *Enforcer 
 		tick = time.Second
 	}
 	now := svc.opts.Clock.Now().UnixMicro()
-	return &Enforcer{
+	e := &Enforcer{
 		svc: svc, bus: bus, tick: tick, log: obs.Component(svc.opts.Logger, "enforcer"),
-		byID: map[string]*Live{}, ended: map[string]endedGrant{}, revKeys: map[string]time.Time{}, revCred: map[string]time.Time{},
-		grantCursor: now, keyCursor: now, credCursor: now,
+		byID: map[string]*Live{}, byRole: map[string]map[string]*Live{}, ended: map[string]endedGrant{},
+		revKeys: map[string]time.Time{}, revCred: map[string]time.Time{}, roleTomb: map[string]roleTombstone{},
+		grantCursor: now, keyCursor: now, credCursor: now, roleCursor: now, rolePage: rolePage,
+		mono: systemMono{}, budget: RecheckBudget, recheck: svc.RecheckLive,
 	}
+	e.queue = newRecheckQueue(e.m())
+	return e
 }
 
 // Register adds a live channel. It fails with ErrAccessEnded if the grant already ended, its expiry passed, or
 // its key or credential was revoked after RegisterChannel's transaction (closing the revocation race, PLAN §5.6).
-func (e *Enforcer) Register(l *Live) error {
+//
+// If the channel's role changed after RegisterChannel read it (a role tombstone newer than l.RoleVersion), Register
+// first runs the channel's check again (RecheckLive for this channel, outside the mutex, bounded by the pass budget)
+// and refuses the channel with ErrAccessEnded if the check fails, cannot finish in time, or the role changed once more
+// meanwhile (ADR-0067 item 8). Register can therefore wait up to RecheckBudget; canceling ctx ends the wait and
+// refuses the channel.
+func (e *Enforcer) Register(ctx context.Context, l *Live) error {
+	e.mu.Lock()
+	if err := e.admitLocked(l); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	if !e.roleStaleLocked(l) {
+		e.addLocked(l)
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	start := e.mono.Now()
+	res, err := e.runRecheck(ctx, start.Add(e.budget), l.RoleID, []LiveCheck{{ChannelID: l.ChannelID, Input: l.Input, Settings: l.Settings}})
+	passed := false
+	if res != nil {
+		for _, id := range res.Passed {
+			passed = passed || id == l.ChannelID
+		}
+	}
+	result := metrics.RecheckPass
+	switch {
+	case err != nil:
+		result = metrics.RecheckError
+	case !passed:
+		result = metrics.RecheckEnded
+	}
+	e.m().EnforcerRoleRecheck(metrics.RecheckRegister, result, e.mono.Now().Sub(start))
+	if err != nil || !passed {
+		e.log.Info("channel refused: its role changed during registration", slog.String("role_id", l.RoleID), obs.Err(err))
+		return ErrAccessEnded
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.admitLocked(l); err != nil {
+		return err
+	}
+	l.RoleVersion = max(l.RoleVersion, res.RoleVersion)
+	if e.roleStaleLocked(l) {
+		return ErrAccessEnded // the role changed again: refuse rather than loop
+	}
+	e.addLocked(l)
+	return nil
+}
+
+// admitLocked makes Register's in-memory checks: ended grant, revoked key or credential, expiry.
+func (e *Enforcer) admitLocked(l *Live) error {
 	if _, ok := e.ended[l.GrantID]; ok {
 		return ErrAccessEnded
 	}
@@ -88,14 +195,46 @@ func (e *Enforcer) Register(l *Live) error {
 	if !e.svc.opts.Clock.Now().Before(l.ExpiresAt) {
 		return ErrAccessEnded
 	}
-	e.byID[l.ChannelID] = l
 	return nil
+}
+
+// roleStaleLocked reports whether l's role changed after the version l was checked against.
+func (e *Enforcer) roleStaleLocked(l *Live) bool {
+	if l.RoleID == "" {
+		return false
+	}
+	t, ok := e.roleTomb[l.RoleID]
+	return ok && t.version > l.RoleVersion
+}
+
+func (e *Enforcer) addLocked(l *Live) {
+	e.byID[l.ChannelID] = l
+	if l.RoleID != "" {
+		m := e.byRole[l.RoleID]
+		if m == nil {
+			m = map[string]*Live{}
+			e.byRole[l.RoleID] = m
+		}
+		m[l.ChannelID] = l
+	}
+}
+
+func (e *Enforcer) removeLocked(l *Live) {
+	delete(e.byID, l.ChannelID)
+	if m := e.byRole[l.RoleID]; m != nil && m[l.ChannelID] == l {
+		delete(m, l.ChannelID)
+		if len(m) == 0 {
+			delete(e.byRole, l.RoleID)
+		}
+	}
 }
 
 // Unregister removes a channel (on normal close).
 func (e *Enforcer) Unregister(channelID string) {
 	e.mu.Lock()
-	delete(e.byID, channelID)
+	if l, ok := e.byID[channelID]; ok {
+		e.removeLocked(l)
+	}
 	e.mu.Unlock()
 }
 
@@ -110,10 +249,10 @@ func (e *Enforcer) Count() int {
 func (e *Enforcer) TerminateAll(reason string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for id, l := range e.byID {
+	for _, l := range e.byID {
 		l.kill(reason)
 		e.m().EnforcerTerminated(metrics.EndReason(reason))
-		delete(e.byID, id)
+		e.removeLocked(l)
 	}
 }
 
@@ -139,16 +278,21 @@ func (e *Enforcer) Terminate(channelID, reason string) bool {
 func (e *Enforcer) terminateWhere(reason string, ended func(*Live) time.Time, match func(*Live) bool) int {
 	n := 0
 	now := e.svc.opts.Clock.Now()
-	for id, l := range e.byID {
+	for _, l := range e.byID {
 		if match(l) {
-			l.kill(reason)
-			delete(e.byID, id)
-			e.m().EnforcerTerminated(metrics.EndReason(reason))
-			e.m().EnforcementLatency(now.Sub(ended(l)))
+			e.endLocked(l, reason, nil, now.Sub(ended(l)))
 			n++
 		}
 	}
 	return n
+}
+
+// endLocked kills one live channel and removes it from the index; latency is the enforcement latency.
+func (e *Enforcer) endLocked(l *Live, reason string, re *RoleEnd, latency time.Duration) {
+	l.end(reason, re)
+	e.removeLocked(l)
+	e.m().EnforcerTerminated(metrics.EndReason(reason))
+	e.m().EnforcementLatency(latency)
 }
 
 // grantEnded handles a grant that is no longer active.
@@ -224,6 +368,11 @@ func (e *Enforcer) expire(now time.Time) {
 	for id, at := range e.revCred {
 		if now.Sub(at) > 10*time.Minute {
 			delete(e.revCred, id)
+		}
+	}
+	for id, t := range e.roleTomb {
+		if now.Sub(t.at) > 10*time.Minute && !e.queue.waiting(id) {
+			delete(e.roleTomb, id)
 		}
 	}
 }
@@ -308,9 +457,18 @@ func (e *Enforcer) reconcile(ctx context.Context) error {
 func (e *Enforcer) Run(ctx context.Context) {
 	var sub *eventbus.Subscription
 	if e.bus != nil {
-		sub = e.bus.Subscribe(1024, eventbus.TopicGrantUpdated, eventbus.TopicAgentKeyRevoked, eventbus.TopicCredentialChange, eventbus.TopicLockdown)
+		sub = e.bus.Subscribe(1024, eventbus.TopicGrantUpdated, eventbus.TopicAgentKeyRevoked, eventbus.TopicCredentialChange, eventbus.TopicLockdown,
+			eventbus.TopicRoleChanged)
 		defer sub.Close()
 	}
+	// Role re-check passes run on their own worker, so their database reads never delay grant revocations,
+	// lockdown or expiry handled by this loop (ADR-0067 item 5).
+	worker := make(chan struct{})
+	go func() {
+		defer close(worker)
+		e.rechecker(ctx)
+	}()
+	defer func() { <-worker }()
 	t := time.NewTicker(e.tick)
 	defer t.Stop()
 	var events <-chan eventbus.Event
@@ -326,7 +484,12 @@ func (e *Enforcer) Run(ctx context.Context) {
 		case <-t.C:
 			e.expire(e.svc.opts.Clock.Now())
 			if err := e.reconcile(ctx); err != nil && ctx.Err() == nil {
+				e.m().EnforcerReconcileError()
 				e.log.Warn("enforcer reconciliation failed", obs.Err(err))
+			}
+			if err := e.reconcileRoles(ctx); err != nil && ctx.Err() == nil {
+				e.m().EnforcerReconcileError()
+				e.log.Warn("enforcer role reconciliation failed", obs.Err(err))
 			}
 		}
 	}
@@ -354,6 +517,11 @@ func (e *Enforcer) handle(ctx context.Context, ev eventbus.Event) {
 			if c, err := e.svc.s.R().GetLoginCredential(ctx, ev.Key); err == nil && c.State == "revoked" {
 				e.credentialRevoked(ev.Key, time.Time{})
 			}
+		}
+	case eventbus.TopicRoleChanged:
+		// Payload is the role's new version; a payload of another type is left to the role cursor.
+		if v, ok := ev.Payload.(int64); ok && ev.Key != "" {
+			e.roleChanged(ev.Key, v, metrics.RecheckEvent, e.svc.opts.Clock.Now())
 		}
 	case eventbus.TopicLockdown:
 		if on, _ := ev.Payload.(bool); on {

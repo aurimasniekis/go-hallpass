@@ -7,6 +7,9 @@ const (
 	TopicAgentKeyRevoked  = "agent.key.revoked"
 	TopicInventoryChanged = "inventory.changed"
 	TopicTargetDisabled   = "target.disabled"
+	// TopicRoleChanged is published after a committed role change (update, enable/disable, delete): Key is the role
+	// ID and Payload the role's new version (int64). The enforcer re-checks the role's live channels (ADR-0067).
+	TopicRoleChanged      = "role.changed"
 	TopicCredentialChange = "credential.changed" //nolint:gosec // G101 false positive: topic name
 	TopicPolicyChanged    = "policy.changed"
 	TopicRequestCreated   = "request.created"

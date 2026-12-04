@@ -68,6 +68,10 @@ type Metrics struct {
 	grantsEnded     *prometheus.CounterVec
 	enfTerminations *prometheus.CounterVec
 	enfLatency      prometheus.Histogram
+	enfRechecks     *prometheus.CounterVec
+	enfRecheckTime  prometheus.Histogram
+	enfRecheckQueue prometheus.Gauge
+	enfReconcileErr prometheus.Counter
 	recRecords      prometheus.Counter
 	recBytes        prometheus.Counter
 	recQueueDepth   prometheus.Gauge
@@ -143,6 +147,10 @@ func New() *Metrics {
 
 	m.enfTerminations = f.counterVec("enforcer_terminations_total", "Activity terminated by the enforcer by reason.", "reason")
 	m.enfLatency = f.histogram("enforcer_latency_seconds", "Time from access ending to its activity being terminated.", EnforcementBuckets)
+	m.enfRechecks = f.counterVec("enforcer_role_rechecks_total", "Live-channel re-checks after a role change by trigger and result.", "trigger", "result")
+	m.enfRecheckTime = f.histogram("enforcer_role_recheck_duration_seconds", "Duration of a live-channel re-check pass after a role change.", EnforcementBuckets)
+	m.enfRecheckQueue = f.gauge("enforcer_role_recheck_queue", "Changed roles waiting for a live-channel re-check pass.")
+	m.enfReconcileErr = f.counter("enforcer_reconcile_errors_total", "Failed enforcer database reconciliation passes (grant, key, credential and role cursors).")
 
 	m.recRecords = f.counter("recording_records_total", "Recording records written.")
 	m.recBytes = f.counter("recording_bytes_total", "Plaintext recording payload bytes written.")
@@ -394,6 +402,31 @@ func (m *Metrics) EnforcementLatency(d time.Duration) {
 		return
 	}
 	m.enfLatency.Observe(max(d, 0).Seconds())
+}
+
+// EnforcerRoleRecheck counts a live-channel re-check after a role change (ADR-0067 item 15).
+func (m *Metrics) EnforcerRoleRecheck(trigger RecheckTrigger, result RecheckResult, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.enfRechecks.WithLabelValues(enumRecheckTrig.norm(string(trigger)), enumRecheckRes.norm(string(result))).Inc()
+	m.enfRecheckTime.Observe(max(d, 0).Seconds())
+}
+
+// SetEnforcerRecheckQueue sets the number of changed roles waiting for a re-check pass.
+func (m *Metrics) SetEnforcerRecheckQueue(n int) {
+	if m == nil {
+		return
+	}
+	m.enfRecheckQueue.Set(float64(n))
+}
+
+// EnforcerReconcileError counts a failed enforcer reconciliation pass (the database safety net).
+func (m *Metrics) EnforcerReconcileError() {
+	if m == nil {
+		return
+	}
+	m.enfReconcileErr.Inc()
 }
 
 // --- Recording ---

@@ -50,7 +50,7 @@ func TestEnforcerSafetyNetPagesPastSameTimestamp(t *testing.T) {
 	must(t, err)
 	e := NewEnforcer(f.svc, nil, time.Hour) // no bus (lost events); reconcile driven manually
 	rec := newRecorder()
-	must(t, e.Register(rec.live(f, reg, conn, g.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, reg, conn, g.ExpiresAt)))
 
 	// A mass revocation: grantPage+50 ended grants stamped with one timestamp, written in small transactions to keep
 	// each within the HP-DB-004 budget (the fake clock does not move, so all rows share updated_at).

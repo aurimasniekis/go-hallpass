@@ -180,6 +180,27 @@ const (
 	EndShutdown          EndReason = "shutdown"
 	EndRecordingFailed   EndReason = "recording_failed"
 	EndIdle              EndReason = "idle"
+	EndRoleChanged       EndReason = "role_changed"
+)
+
+// RecheckTrigger is what started a live-channel re-check after a role change (ADR-0067 item 15).
+type RecheckTrigger string
+
+// Re-check triggers.
+const (
+	RecheckEvent     RecheckTrigger = "event"     // the role.changed event
+	RecheckReconcile RecheckTrigger = "reconcile" // the database cursor found the change
+	RecheckRegister  RecheckTrigger = "register"  // a channel registering under a role that changed since it was read
+)
+
+// RecheckResult is the outcome of a re-check pass.
+type RecheckResult string
+
+// Re-check results.
+const (
+	RecheckPass  RecheckResult = "pass"  // every checked channel may keep running
+	RecheckEnded RecheckResult = "ended" // at least one channel failed its check and was ended
+	RecheckError RecheckResult = "error" // the check failed or missed its deadline; the channels were ended (fail closed)
 )
 
 // RecordingStage is where a recording failure happened.
@@ -319,7 +340,7 @@ var (
 	enumDecChannel = newEnum(DecisionWeb, DecisionSlack, DecisionTelegram, DecisionAPI)
 	enumDecOutcome = newEnum(DecisionApproved, DecisionDenied, DecisionConflict, DecisionForbidden, DecisionError)
 	enumEndReason  = newEnum(EndExpired, EndOperator, EndAgent, EndPolicyChanged, EndAgentDisabled, EndKeyRevoked,
-		EndTargetDisabled, EndCredentialRevoked, EndLockdown, EndShutdown, EndRecordingFailed, EndIdle)
+		EndTargetDisabled, EndCredentialRevoked, EndLockdown, EndShutdown, EndRecordingFailed, EndIdle, EndRoleChanged)
 	enumRecStage  = newEnum(RecCreate, RecWrite, RecFsync, RecFinalize, RecQueueTimeout)
 	enumSegResult = newEnum(SegmentFinalized, SegmentInterrupted, SegmentFailed)
 	enumTxResult  = newEnum(TxOK, TxBusy, TxFull, TxIO, TxCorrupt, TxConstraint, TxConflict, TxNotFound, TxCanceled, TxError)
@@ -330,6 +351,9 @@ var (
 	enumLoginOut  = newEnum(LoginSuccess, LoginFailure, LoginDenied, LoginThrottled, LoginError)
 	enumVolume    = newEnum(VolumeData, VolumeRecordings, VolumeBackups)
 	enumJobResult = newEnum("ok", "error")
+
+	enumRecheckTrig = newEnum(RecheckEvent, RecheckReconcile, RecheckRegister)
+	enumRecheckRes  = newEnum(RecheckPass, RecheckEnded, RecheckError)
 )
 
 // bounded admits label values that match a pattern, up to a fixed number of distinct values; the rest map to
