@@ -1452,6 +1452,39 @@
   commands (`git.lfs.max_batches_per_channel`, default 64, profile may only lower it) answers further batches with 429. The new events are not
   published to Pulse yet.
 
+### ADR-0066 — HP-DB-004 test guard discounts measured process stalls (security-relevant change)
+
+- **Status:** accepted (operator decision 2026-12-04, option A from the PR #41 review).
+- **Context:** the HP-DB-004 guard in `internal/store/storetest` failed any write transaction slower than
+  `MaxTxDuration` (100 ms), measured by wall clock. On shared CI runners the whole test process is sometimes not
+  scheduled for tens or hundreds of milliseconds (CPU steal, a frozen VM), so correct transactions failed the build.
+  A first attempt excused a transaction when one stall gap was at least half the budget; the review found that too
+  lenient, since a transaction that really ran long was excused by a single moderate gap.
+- **Decision:** a heartbeat goroutine ticks every 5 ms and records every gap between ticks of at least
+  `heartbeatMin` = 50 ms. When a write transaction finishes, the guard computes
+  `effective = duration − Σ (parts of recorded gaps that overlap the transaction)` and fails the test when
+  `effective > MaxTxDuration`. Gaps are clipped to the transaction's window and summed once (they never overlap);
+  a stall still in progress when the transaction ends counts up to that moment. Gaps shorter than 50 ms are ordinary
+  jitter and are never subtracted. A gap never excuses a transaction by itself: only the overlapping time is
+  subtracted.
+- **Security-relevant change:** this relaxes a test guard for a stated requirement (HP-DB-004), so a transaction may
+  now wall-clock longer than 100 ms in a test if the heartbeat shows the process was descheduled for the excess.
+  Unchanged: the budget (100 ms; GOAL.md HP-DB-004), the `txscope` static analyzer (no network I/O, approval waits,
+  SSH traffic or fsyncs inside a transaction), and all production code. `storetest` is test-only.
+- **Existing override, recorded here (it had no entry):** `HP_TEST_TX_MAX` overrides `MaxTxDuration`. The race CI
+  job and the release workflow set `HP_TEST_TX_MAX=500ms` because the race detector slows SQLite transactions
+  several-fold on shared runners; the 100 ms guard is still enforced by the non-race coverage run. The heartbeat
+  discount applies on top of whichever budget is in effect.
+- **Limitations:** (1) single-P starvation: if a busy goroutine starves the heartbeat (for example `GOMAXPROCS=1`
+  and a long non-preemptible section), the starvation looks like a stall and is subtracted, so slowness that
+  starves the scheduler can be under-reported; (2) measurement granularity: a gap is only seen at the tick
+  granularity (5 ms) and only counted from 50 ms, so stalls shorter than that stay charged to the transaction and
+  the discount can be off by about one tick; (3) the guard detects only stalls of the whole process, not
+  per-transaction I/O waits, which still count against the budget.
+- **Tests:** a long busy-loop transaction with a short overlapping stall still fails; a short transaction with a
+  long simulated stall passes; stable with `GOMAXPROCS=1 -race -count=50`. Mutation check: excusing a
+  transaction on any gap instead of subtracting makes the long-transaction test fail.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
