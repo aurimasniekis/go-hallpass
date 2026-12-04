@@ -98,6 +98,13 @@ func TestRewrapTornWrite(t *testing.T) {
 	full := readFile(t, path)
 	newSlot := full[l.slotB : l.slotB+SlotSize]
 	for _, cut := range []int{1, 64, SlotSize / 2, SlotSize - 1} {
+		// Slot B was never written, so the torn image is only torn while some byte of the unwritten tail differs
+		// from zero. The slot ends in a SHA-256 checksum; when its last byte is 0x00 (1 run in 256) the cut at
+		// SlotSize-1 produces a complete, valid slot, which recovery rightly picks (gen 2). That is not a torn write.
+		if isZero(newSlot[cut:]) {
+			t.Logf("cut %d: unwritten tail is all zero, so the slot is complete, not torn; skipped", cut)
+			continue
+		}
 		torn := bytes.Clone(orig)
 		copy(torn[l.slotB:], newSlot[:cut])
 		if err := os.WriteFile(path, torn, 0o600); err != nil {

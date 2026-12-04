@@ -277,10 +277,37 @@ func TestLoginThrottlingAndEnumeration(t *testing.T) {
 	}
 	op, _ := f.s.R().GetOperatorByEmail(f.ctx, nullStr("admin@example.com"))
 	must(t, f.svc.ClearThrottle(f.ctx, audit.System, op.ID))
-	// Timing: unknown accounts do comparable work (dummy hash). Medians must be within 25% (HP-AUTH-005).
+}
+
+// HP-AUTH-005: an unknown account must cost about as much as a known one (the dummy hash).
+//
+// The package-wide test parameters (8 MiB, t=1) make a hash take ~3 ms, the same order as the fixed per-attempt
+// cost (SQLite transaction and fsync, audit append) and as shared-runner jitter. A 1.7 ms scheduling blip then
+// moves the ratio by 40% and the check flaked under coverage in CI without any leak. This test therefore uses a
+// heavier parameter set (~10x the hash cost) so the hash dominates the attempt, as it does with production
+// parameters, and the 25% median bound keeps its original tightness. A missing dummy hash would still show as a
+// ratio well above 2 here, so detection power is not reduced.
+// It mutates the package globals CurrentParams/ParamSets, which is safe because nothing in this package uses t.Parallel.
+func TestLoginTimingParity(t *testing.T) {
 	if testing.Short() {
-		return
+		t.Skip("timing check skipped in -short mode")
 	}
+	prevCur, prevSet := CurrentParams, ParamSets[3]
+	ParamSets[3] = Params{Version: 3, Memory: 32 * 1024, Time: 2, Threads: 1, KeyLen: 32, SaltLen: 16}
+	CurrentParams = ParamSets[3]
+	t.Cleanup(func() {
+		CurrentParams = prevCur
+		if prevSet.Version == 0 {
+			delete(ParamSets, 3)
+		} else {
+			ParamSets[3] = prevSet
+		}
+		dummyMu.Lock()
+		delete(dummyByVersion, 3)
+		dummyMu.Unlock()
+	})
+	f := newFx(t)
+	f.bootstrap()
 	// Interleave the two kinds of attempts so load drift on the machine (CI runners) affects both alike.
 	var kd, ud []time.Duration
 	for i := range 21 {
