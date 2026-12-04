@@ -1506,7 +1506,7 @@
 
 ### ADR-0067 — Enforcer: re-check live channels when a role is edited (security-related)
 
-- **Status:** **proposed** (2026-12-04, design only, nothing implemented; review item R-19). Revised after the
+- **Status:** **accepted 2026-12-04 (operator)** (design; implementation pending, nothing implemented yet; review item R-19; the operator accepted it with the recommended answers to the open questions below). Revised after the
   [design review](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187427940) (B1–B5), and
   again after the [re-review](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878) (N1:
   the bound with several roles queued; monotonic tombstones; tunnel termination; host identity; R-19 (d)).
@@ -1588,13 +1588,13 @@
      grants through the disable hooks; the re-check is a second path. A channel is **ended** when the admission check
      fails or its settings fingerprint differs. A widening change to a fingerprinted setting (for example adding a
      branch pattern) also ends the channels that use it: with a canonical fingerprint only real changes count, and
-     comparing pattern sets for "stricter" is error-prone (proposed answer to R-19 (a)). Fields that are not in the
+     comparing pattern sets for "stricter" is error-prone (decided for R-19 (a)). Fields that are not in the
      table do not end live channels: names, description, labels and notes (labels change policy, which reaches grants
      through `ReconcilePolicy`), approval settings, durations (`max_duration` already clamps grants, and the clamp
      reaches the enforcer as a new expiry), `env_allow` (applied once when a session starts; operators who need a
-     running shell gone terminate it, proposed answer to R-19 (b)), `retention_class`, `thin_push_bases` (item 2) and
+     running shell gone terminate it, decided for R-19 (b)), `retention_class`, `thin_push_bases` (item 2) and
      the concurrency limits (lowering them refuses new channels; ending running ones to fit would pick victims
-     arbitrarily, proposed answer to R-19 (c)).
+     arbitrarily, decided for R-19 (c)).
   4. **Notification path.** `UpdateRole`, `SetRoleEnabled` and `DeleteRole` publish a new `role.changed` event after
      commit (key: role ID, payload: the new version). The enforcer subscribes to it next to its current topics. The
      safety net is a fourth reconciliation cursor: `RolesChangedAfter(updated_at, id)`, paged with the same
@@ -1729,7 +1729,7 @@
         the server but does not re-check that it still covers that host, and API rules with empty `hosts` match any
         host. **Residual today:** after a host is removed, an open tunnel keeps sending the profile's credential to it
         until the tunnel closes (low severity: it needs a tunnel that was legitimately open and grants nothing beyond
-        what was allowed at `CONNECT`). **Proposed fix (R-19 (d), in T4):** `candidates()` re-reads the server
+        what was allowed at `CONNECT`). **Decided fix (R-19 (d), in T4):** `candidates()` re-reads the server
         (`Inventory.GetServer`) and applies the **same predicate as `target()`** (`Kind == api`, `Enabled`,
         `API.Covers(host)`), shared as one function, and refuses the request when it fails. A server edit publishes no
         `role.changed`, so this reaches new requests within `candidateTTL` (2 s), not at once.
@@ -1794,16 +1794,16 @@
   should edit git profiles while no push is running if they want to avoid interruptions. THREAT_MODEL T-27, T-28 and
   T-29 and docs/security-guarantees.md lose "role edits affect new channels only" and gain the residual risks of
   item 4 (failing reconciliation) and item 12 (server-level settings).
-- **Open questions for the operator (R-19)**, with the design review's recommendations as proposed answers:
-  - (a) End channels on a widening change to fingerprinted settings? **Proposed: yes**, given the canonical
+- **Open questions (R-19), decided 2026-12-04 by the operator with the recommended answers (a yes, b no, c no, d yes):**
+  - (a) End channels on a widening change to fingerprinted settings? **Decided: yes**, given the canonical
     fingerprint and the identical-save test.
-  - (b) Should `env_allow` changes end live shell and exec channels? **Proposed: no**; `env_allow` applies when a
+  - (b) Should `env_allow` changes end live shell and exec channels? **Decided: no**; `env_allow` applies when a
     session starts, and this is documented.
-  - (c) Should lowering `max_concurrent` end channels above the new limit? **Proposed: no.**
+  - (c) Should lowering `max_concurrent` end channels above the new limit? **Decided: no.** Lowering `max_concurrent` ends nothing.
   - (d) Add the server-keyed trigger of item 12 (LFS and API hosts), or at least the per-request API host check?
-    **Proposed:** the per-request API host check now (in T4, the predicate shared with `target()`), plus an optional
+    **Decided: yes:** the per-request API host check now (in T4, the predicate shared with `target()`), plus an optional
     per-batch LFS host re-read in `runLFS` (in T4); the `server.changed` trigger is deferred.
-  The operator decides.
+  The operator decided on 2026-12-04. Implementation is pending (T2a to T6).
 - **Proposed task split** (tiers: **hard** = security-critical core, separate security review before merge;
   **medium** = wiring with tests; **easy** = docs). **Risky** parts are marked.
   - **T1 (design, this ADR)** — docs only.
@@ -1878,4 +1878,4 @@
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
 | R-17 | **Thin pushes whose new commits are deltas against host commits** (ADR-0063, security-relevant). | Today the update is refused and the agent is told to push with `--no-thin`. **Designed in ADR-0064 (implemented, T-pre to T6; design, threat analysis and task split in [security/thin-push-bases.md](security/thin-push-bases.md)):** while the pack checksum is withheld, fetch the missing commit delta bases from the host over a second upload-pack session on the same connection with the same profile, only when the profile has opted in (off by default) and `git-read` is in the grant and the current role, verify their IDs, rebuild the commits and prove the fast-forward as usual; otherwise refuse with the hint. ADR-0064 accepted 2026-11-20. Implemented (tasks in security/thin-push-bases.md §6.4): T-pre, T0 and T1–T6 done. T1 the proof core is in PR #27; T3 the gateway integration and the OpenSSH interop case (`TestOpenSSHGitThinPush`) are in PR #30; T5 (negative end-to-end cases) is in PR #33; T6 (docs and status) is in the change that adds this text. Review: the design was revised after an internal security review (2026-11-20). T1 and T3 were each independently security-reviewed and re-reviewed before merge: T1 in [PR #27](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6172600380) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128)), T3 in [PR #30](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6174647590) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785)). Opt-in per profile, off by default. **Resolved 2026-12-04 (operator decision):** the operator closed R-17 without a separate hosted-service verification; the OpenSSH interop test `TestOpenSSHGitThinPush` and the end-to-end tests cover it. Released in 0.9.0. | Resolved |
 | R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | **Implemented (ADR-0065, T0–T6, 2026-12-04; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)) and externally verified against GitHub ([evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md)):** the gateway terminates git-lfs's pure SSH protocol (`git-lfs-transfer`) and acts as the LFS client towards the host with the profile's SSH credential (`git-lfs-authenticate` upstream, then the host's HTTPS batch API), `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. `git-lfs-authenticate` from agents is refused (exit 81); profiles that have not opted in get exit 82. Tests: security e2e tests in `internal/app/git_lfs_e2e_security_test.go` and the package tests (TEST_STRATEGY.md, R-18). Operator note: git-lfs runs 8 concurrent transfers by default and the role default `max_concurrent_per_agent` is 2, so agents set `lfs.concurrenttransfers 1` or operators raise the limit for roles that use LFS. Open: the Terraform provider's `lfs` block (separate repository), locks and relaying to hosts that serve `git-lfs-transfer` (T7), other hosts than GitHub, and whether to close R-18 as resolved. | — |
-| R-19 | **Role edits end affected live channels** (ADR-0067, proposed, security-related; from the PR #31 security review; revised after the design review). | Today a role edit that keeps the role requestable affects new SSH channels only. Proposal: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions with deadlines anchored to the enqueue time (the 5 s bound holds with many roles queued), monotonic role-version tombstones, a per-channel terminate for API tunnel channels, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk (including a host key retired after a compromise). Open questions (a)–(d) with proposed answers in ADR-0067: (a) yes, (b) no, (c) no, (d) the per-request API host check now (T4), an optional per-batch LFS host re-read (T4), the `server.changed` trigger deferred. Re-reviewed in [PR #49](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878). | — |
+| R-19 | **Role edits end affected live channels** (ADR-0067, accepted 2026-12-04, implementation pending, security-related; from the PR #31 security review; revised after the design review). | Today a role edit that keeps the role requestable affects new SSH channels only. Proposal: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions with deadlines anchored to the enqueue time (the 5 s bound holds with many roles queued), monotonic role-version tombstones, a per-channel terminate for API tunnel channels, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk (including a host key retired after a compromise). Decided 2026-12-04 in ADR-0067 (operator, recommended answers): (a) yes, (b) no, (c) no, (d) yes: the per-request API host check (T4) and an optional per-batch LFS host re-read (T4); the `server.changed` trigger is deferred. Implementation pending. Re-reviewed in [PR #49](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878). | — |
