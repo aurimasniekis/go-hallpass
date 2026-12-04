@@ -7,65 +7,75 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+This release adds two git features, thin-push base fetch (ADR-0064, R-17) and Git LFS through git remotes (ADR-0065,
+R-18). **Both are opt-in per access profile and off by default**: a profile that does not enable them behaves as in
+0.8.1 (thin pushes that cannot be proved are refused; Git LFS is refused).
+
 ### Added
 
-- Thin-push base fetch, **off by default and opt-in per access profile** (ADR-0064, R-17). After a repack with bitmaps
-  (`git gc`, `git maintenance`), git can send new commits as a thin pack, and a push of a branch update that
-  HallPass cannot prove from the pushed commits used to be refused. With the profile's `thin_push_bases` opt-in (it
-  needs `git-read` and `git-write`), HallPass now fetches the missing commit delta bases from the git host over a
-  second session on the same connection (protocol v2, `filter tree:0`, `deepen 1`), proves the fast-forward and lets the
-  push through. Any other outcome is refused as before, with the `--no-thin` hint. The outcome is recorded on the push
+- Thin-push base fetch (ADR-0064, R-17), opt-in per access profile and off by default. After a repack with bitmaps
+  (`git gc`, `git maintenance`), git can send new commits as a thin pack, and a push of a branch update that HallPass
+  cannot prove from the pushed commits used to be refused. With the profile's `thin_push_bases` opt-in (it needs
+  `git-read` and `git-write`), HallPass fetches the missing commit delta bases from the git host over a second session
+  on the same connection (protocol v2, `filter tree:0`, `deepen 1`), proves the fast-forward and lets the push
+  through. Any other outcome is refused as before, with the `--no-thin` hint. The outcome is recorded on the push
   event as `base_fetch` and in `hallpass_git_base_fetch_total`.
-  - Configuration: the `git.thin_push_bases` section and the per-profile `thin_push_bases` field were added in 0.8.0 and now
-    take effect. The section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`, `max_concurrent`,
+  - Configuration: the `git.thin_push_bases` section and the per-profile `thin_push_bases` field were added in 0.8.0
+    and now take effect. The section (`enabled`, `max_bases`, `max_fetch_bytes`, `timeout`, `max_concurrent`,
     `max_concurrent_per_agent`) is validated at load; the field is set in the REST API and the web console. See
     docs/operator/configuration.md and docs/operator/observability.md.
   - Metrics: `hallpass_git_base_fetch_total`, `hallpass_git_base_fetch_duration_seconds` and
-    `hallpass_git_base_fetch_bytes` (registered in 0.8.0, not yet emitted then) are now emitted.
-- Git LFS through git remotes, **the opt-in is available in the web console and through the REST API; the Terraform provider follows**
-  (ADR-0065, R-18, implemented; tested with git-lfs 3 against a local LFS server and verified against GitHub, see
-  docs/evidence/r18-lfs-github-2026-12-04.md):
+    `hallpass_git_base_fetch_bytes` (registered in 0.8.0, not emitted then) are now emitted.
+- Git LFS through git remotes (ADR-0065, R-18), opt-in per access profile and off by default. It is tested with
+  git-lfs 3 against a local LFS server and verified against GitHub (see docs/evidence/r18-lfs-github-2026-12-04.md).
+  The opt-in is available in the web console and through the REST API; the Terraform provider follows.
   - The gateway serves `git-lfs-transfer <remote>/<owner>/<repo>.git download|upload` and acts as the LFS client
     towards the host: it runs `git-lfs-authenticate` there over the profile's SSH connection and calls the host's
     batch API and storage URLs itself, through a public-only egress guard. Host tokens and URLs never reach the agent
     or the records.
-  - Access: the profile's `git.lfs.enabled` opt-in (default off; accepted by the REST API, which documents it in the OpenAPI schema), `git-read` for downloads, `git-write` for
-    uploads. The profile may lower the object limit, and the git remote may restrict LFS and storage host names
-    (`lfs.hosts`). Database migration 0034 adds both, with the channel's LFS operation.
-  - The `git.lfs` config section: `enabled` (default true), `max_object_bytes` (2 GiB), `max_batch_objects`
-    (100), `max_batches_per_channel` (64; a profile may lower it with `git.lfs.max_batches`), `max_bytes_per_channel` (10 GiB), `request_timeout` and `idle_timeout` (1m), `allow_cidrs` and
-    `allow_special_cidrs`.
-  - `git.lfs.batch` is also published to Pulse as `evt.hallpass.session.git.lfs.batch` (counts, sizes and status only; no URLs,
-    headers or tokens). `git.lfs.object` stays in the timeline, like `file.operation`.
-  - Timeline events `git.lfs.batch` and `git.lfs.object` (OIDs, sizes, results, storage host names) and the metrics
-    `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total`.
-
-### Fixed
-
-- Git LFS upstream authentication: `git-lfs-authenticate` sent the repository path in single quotes, which GitHub rejects
-  (`invalid repository`, exit 1), so LFS through the gateway failed against GitHub (found by the R-18 T5b external check).
-  The path is now sent bare, and only after it matches a strict allowlist (letters, digits, `.`, `_`, `-`, `/`; no `..`,
-  no segment starting with `-`); anything else is refused before the command is built.
+  - Access: the profile's `git.lfs.enabled` opt-in (default off; accepted by the REST API and documented in the
+    OpenAPI schema), `git-read` for downloads and `git-write` for uploads. The profile may lower the object limit,
+    and the git remote may restrict LFS and storage host names (`lfs.hosts`). Database migration 0034 adds both,
+    with the channel's LFS operation.
+  - The `git.lfs` config section: `enabled` (default true), `max_object_bytes` (2 GiB), `max_batch_objects` (100),
+    `max_batches_per_channel` (64; a profile may lower it with `git.lfs.max_batches`), `max_bytes_per_channel`
+    (10 GiB), `request_timeout` and `idle_timeout` (1m), `allow_cidrs` and `allow_special_cidrs`.
+  - `git.lfs.batch` is also published to Pulse as `evt.hallpass.session.git.lfs.batch` (counts, sizes and status
+    only; no URLs, headers or tokens). `git.lfs.object` stays in the timeline, like `file.operation`.
+  - Timeline events `git.lfs.batch` and `git.lfs.object` (OIDs, sizes, results, storage host names) and the
+    metrics `hallpass_git_lfs_objects_total` and `hallpass_git_lfs_bytes_total`.
+  - **Concurrency note.** git-lfs runs up to 8 concurrent transfers by default, for downloads as well as pushes, while
+    the role default `max_concurrent_per_agent` is 2. A multi-object upload or download can therefore fail with
+    `concurrency limit reached for this role`. Agents can run `git config lfs.concurrenttransfers 1`, or operators
+    can raise the limit for roles that use LFS.
 
 ### Changed
 
-- Docs, Git LFS: ADR-0065 is marked implemented and the GitHub verification is linked; the threat model, security
-  guarantees, test strategy and the design document are brought up to date. Operator and agent docs now explain that
-  git-lfs runs up to 8 concurrent transfers by default, for downloads as well as pushes, while the role default
-  `max_concurrent_per_agent` is 2, so a multi-object upload or download can fail with `concurrency limit reached for
-  this role` unless agents run `git config lfs.concurrenttransfers 1` or operators raise the limit for roles that use
-  LFS.
-- Git LFS: with `git.lfs.enabled` true (the default), `git-lfs-transfer` now gets exit 82 (`repository not found
-  or not permitted`) unless a profile has opted in, instead of the "not supported" message. Set `git.lfs.enabled:
-  false` to keep that message. `git-lfs-authenticate` from agents is still refused, now with a hint to use git-lfs
-  3.0 or newer.
+- Git LFS: with `git.lfs.enabled` true (the default), `git-lfs-transfer` now gets exit 82 (`repository not found or
+  not permitted`) unless a profile has opted in, instead of the "not supported" message. Set `git.lfs.enabled: false`
+  to keep that message. `git-lfs-authenticate` from agents is still refused, now with a hint to use git-lfs 3.0 or
+  newer.
+- Docs: the threat model, security guarantees, test strategy and the Git LFS design document are brought up to date,
+  and the operator and agent docs explain the LFS concurrency limit above.
+
+### Fixed
+
+- Git LFS upstream authentication: `git-lfs-authenticate` sent the repository path in single quotes, which GitHub
+  rejects (`invalid repository`, exit 1), so LFS through the gateway failed against GitHub. The path is now sent bare,
+  and only after it matches a strict allowlist (letters, digits, `.`, `_`, `-`, `/`). A path containing `..`, a
+  segment that is `.` or a segment starting with `-` is refused before the command is built.
 
 ### Security
 
-- Pack scanning memory budget: a delta that waits for its base is charged to the 64 MiB commit-data budget by the result
-  size it declares before it is applied, and a delta that fails to apply is charged too, so candidate deltas cannot
-  allocate past the budget. The change was made within the thin-push work and no release contains the code without it.
-
+- Pack scanning memory budget: a delta that waits for its base is charged to the 64 MiB commit-data budget by the
+  result size it declares before it is applied, and a delta that fails to apply is charged too, so candidate deltas
+  cannot allocate past the budget. The change was made within the thin-push work and no release contains the code
+  without it.
 
 ## [0.8.1] - 2026-12-03
 
@@ -454,7 +464,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/aurimasniekis/go-hallpass/compare/v0.7.3...v0.7.4
