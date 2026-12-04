@@ -1504,6 +1504,190 @@
   the in-progress branch, widening the window, subtracting the stall twice, and dropping the CPU test at the `isStall` level each make a test fail; at the ticker level, passing CPU 0 instead
   of the CPU delta to `record` and a `stallCPUDivisor` of 1 or 2 are killed by the deterministic `tick` unit tests.
 
+### ADR-0067 — Enforcer: re-check live channels when a role is edited (security-related)
+
+- **Status:** **proposed** (2026-12-04, design only, nothing implemented; review item R-19). **Security-related:** it closes an
+  enforcement gap, so it only tightens behaviour and relaxes no requirement. It is not a "security-relevant change"
+  in the sense of AGENTS.md. Found by the [PR #31 security review](https://github.com/aurimasniekis/go-hallpass/pull/31#pullrequestreview-6175315957).
+- **Context:**
+  - The enforcer (`internal/access/enforcer.go`, ADR-0018, HP-GRT-008) ends live channels when a grant ends, a key or a
+    login credential is revoked, lockdown starts or the time-authoritative expiry passes. It learns about these
+    through in-process events (`grant.updated`, `agent_key.revoked`, `credential.changed`, `lockdown`), a 1 s ticker
+    and a database reconciliation of rows changed since a cursor (the safety net for dropped events). Policy changes
+    reach it only through grants: `ReconcilePolicy` revokes grants that are no longer requestable (a disabled or
+    deleted role, a rule that no longer allows the agent) and clamps grants to a shorter `max_duration`.
+  - **A role edit that keeps the role requestable reaches no live channel.** `inventory.UpdateRole` (used by the REST
+    API `PUT /roles/{id}`, the web console and the Terraform provider, which all go through the API) bumps the
+    policy version and publishes `inventory.changed` keyed by the server. Nothing re-checks live channels against the
+    new role row. Removing `git-read` or `git-write`, narrowing the repository patterns, turning `git.lfs` off,
+    removing `shell`, `exec`, `pty`, `file-transfer` or `api`, tightening push rules or API rules, or changing the
+    remote user therefore only affects new channels. A live git fetch, push or LFS transfer, an API tunnel or a shell
+    keeps running under the old role until it ends by itself or its grant ends. Grants snapshot their capabilities, so
+    the grant stays active too. New channels are refused because `checkChannel` requires the capability in both the
+    grant snapshot and the current role.
+  - **Related open-time gap.** `sshfront` picks the git access profile and compiles its repository patterns, push
+    rules and LFS limits from a role read **before** `obtainGrant`, which can wait for an approval for minutes.
+    `RegisterChannel`'s `checkChannel` then re-reads the role for the capability and the LFS opt-in, but not for the
+    repository patterns, and the push rules and LFS limits used by the channel are the earlier ones. `RevalidateGit`
+    (ADR-0064) re-reads the patterns, but only for the thin-push base fetch.
+  - HallPass runs as one active instance per data directory (ADR-0001, `flock`). The event bus is in-process, and
+    every security consumer also reconciles from the database (`internal/eventbus`).
+- **Decision (proposed):**
+  1. **One check, at open and live.** `checkChannel` becomes the complete per-channel check, so that `RegisterChannel`,
+     `RevalidateGit` and the live re-check run the same code. It gains what is checked elsewhere today:
+     the repository pattern match (`role.Git.Compile()` on the current row; an unreadable rule set fails), and for
+     `git-receive-pack` and `git-lfs-transfer` channels the compiled push rules and LFS limits returned with the
+     role. `ChannelReg.Role` (the row read in the registering transaction) becomes the only source of the push rules
+     and LFS limits a channel runs under. `sshfront` keeps its pre-grant read only to choose the profile and to
+     answer "not found". `RevalidateGit` keeps only what is specific to it (the base-fetch capability). The
+     concurrency limits and the storage reserve stay open-time only (HP-GRT-006; a full disk must not end live
+     channels, HP-OPS-006 only refuses new activity).
+  2. **What a live channel remembers.** `access.Live` gains `RoleID`, `RoleVersion` (the `server_roles.version`
+     read at registration), the `RegisterInput` the channel was opened with (kind, PTY, git service, repository, LFS
+     operation, subsystem, API host, agent session, operator) and a `Settings` fingerprint: a hash, computed by
+     `inventory`, of the role fields the running channel uses and **cannot adopt mid-channel**:
+     | Channel | Admission re-checked (`checkChannel`) | Fingerprinted settings |
+     |---|---|---|
+     | shell, exec | `shell`/`exec`, `pty` if a PTY | `remote_user`, `recording_mode`, `record_input` |
+     | SFTP / scp | `file-transfer` | `remote_user`, `recording_mode` |
+     | git fetch, archive | `git-read`, repository patterns | `remote_user` |
+     | git push | `git-write`, repository patterns | `remote_user`, push rules (ref rules, `allow_force_push`) |
+     | Git LFS | `git-read` (download) or `git-write` (upload), repository patterns, `git.lfs.enabled` | `remote_user`, `git.lfs` limits |
+     | API tunnel | `api` | `api` rules |
+     | web terminal (ADR-0055) | as shell, with the console checks | as shell |
+     Every channel also re-runs the rest of `checkChannel`: grant, lockdown, policy decision (disabled or deleted
+     objects), agent key or operator, open session.
+  3. **Which role changes trigger a re-check.** Any committed change to a role row: `UpdateRole` (including its API
+     rules, written in the same transaction), `SetRoleEnabled` and `DeleteRole`. Disable and delete already end
+     grants through the disable hooks; the re-check is a second path. A channel is **ended** when the admission check
+     fails or its settings fingerprint differs. Fields that are not in the table do not end live channels:
+     names, description, labels and notes (labels change policy, which reaches grants through `ReconcilePolicy`),
+     approval settings, durations (`max_duration` already clamps grants, and the clamp reaches the enforcer as a new
+     expiry), `env_allow` (applied once when the session starts), `retention_class`, and the concurrency limits
+     (lowering them refuses new channels; ending running ones to fit would pick victims arbitrarily). Widening a
+     fingerprinted setting (for example adding a ref rule) also ends the channels that use it: comparing rule sets
+     for "stricter" is error-prone, and role edits are rare operator actions.
+  4. **Notification path.** `UpdateRole`, `SetRoleEnabled` and `DeleteRole` publish a new `role.changed` event after
+     commit (key: role ID, payload: the new version). The enforcer subscribes to it next to its current topics. The
+     safety net is a fourth reconciliation cursor: `RolesChangedAfter(updated_at, id)`, paged with the same
+     compound keyset, overlap and clock-step clamp as the grant cursor. Each role whose version is newer than the
+     version the enforcer last handled is re-checked.
+  5. **Finding the channels.** The enforcer keeps a `byRole` index next to `byID`. A pass selects the live channels
+     of the role whose `RoleVersion` is older than the changed version. The pass takes a `match` predicate, so a
+     later trigger can select by agent and role (for example agent-specific rules). Today agent-level policy changes
+     reach channels through grant revocation, and this ADR does not change that.
+  6. **How a pass runs.** The pass copies the selected `Live` entries under the enforcer mutex, then releases it, and runs the
+     checks against **one read transaction** on a reader connection with the current policy snapshot. It never
+     runs in the writer transaction: the role's channels could be many, and HP-DB-004 limits writer transactions to
+     100 ms. Channels that fail are ended through the existing `terminateWhere` path (idempotent `kill`). A channel
+     that passes with an unchanged fingerprint gets the new `RoleVersion`. The pass has a deadline of 2 s, and
+     channels not checked by then are ended (fail closed).
+  7. **Race with channel open.** The enforcer keeps the latest version it knows of each changed role for 10 minutes
+     (like the ended-grant and revoked-key tombstones). `Register` compares it with the channel's `RoleVersion`.
+     If the role changed after `RegisterChannel` read it, `Register` runs the same check (outside the mutex, with
+     a bound) before inserting the channel and refuses it with `ErrAccessEnded` if the check fails. After the check
+     it compares the version again under the mutex, and on a further change it refuses rather than loop. The proxies
+     register before the destination session starts, so no data flows under a role that changed before
+     registration. An edit that commits after the channel is in `byID` is handled by the normal pass.
+  8. **Channel kinds and transfers in progress.** All gateway-managed channels are in scope: shell, exec, SFTP/scp,
+     git (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`), Git LFS, API tunnels and web terminals.
+     Termination uses each channel's existing `Terminate`, exactly as for a revoked grant:
+     - *git fetch/archive:* the destination session is closed, and the agent's git sees a truncated stream and fails.
+       Nothing changes on the host.
+     - *git push:* while the push gate still withholds the pack checksum (fast-forward proof, thin-push base fetch),
+       the trailer is not written after termination, so the host gets a truncated pack and changes no ref. A push whose
+       pack already reached the host completely may still be applied by the host. As for every revocation, HallPass
+       guarantees that no further data flows, not that the host rolls back.
+     - *Git LFS:* `onEnd` cancels the protocol server and the upstream requests. A partial upload is not completed
+       (the storage request is cut before its declared length), and the object is recorded with the result `aborted`.
+     - *API tunnel:* the tunnel's `kill` cancels in-flight requests and closes the tunnel, including the channels of
+       other profiles in the same tunnel (today's behaviour for grant revocation). The agent's client reconnects, and
+       the next requests are evaluated against the new rules.
+     - *shell, exec, SFTP:* SIGHUP and close (as today). A partially written remote file stays, as on revocation.
+  9. **Bound.** Termination happens within **5 s** of the role change being committed (`EnforcementBound`,
+     HP-GRT-008): through the event, at once; through a lost event, within one tick plus a reconciliation pass and the
+     pass deadline. The latency, measured from the role's `updated_at`, goes into the existing
+     `enforcer_latency_seconds` histogram, and the tests assert the bound.
+  10. **Reason shown and recorded.** A new end reason `role_changed` (`access.ReasonRoleChanged`, `metrics.EndRoleChanged`):
+      - *agent:* the usual notice `access ended (role_changed)` and gateway exit code 87. The agent is not told which
+        check failed: the reason stays generic (like exit 82 for a repository that is not covered).
+      - *timeline:* `channel.exited` with `reason: role_changed` and a classified `detail` from a fixed set:
+        `capability_removed`, `repository_not_covered`, `lfs_disabled`, `settings_changed`, `access_ended` (another
+        part of `checkChannel` failed) and `check_failed` (fail closed). It also records the role version.
+      - *audit:* `activity.terminated` (the action an operator's termination already uses), actor `system`, target
+        the channel, details `{reason, detail, role_id, role_version}`. The role edit itself stays audited as
+        `role.updated`.
+      - *Pulse:* both reach Pulse through the existing outbox (every audit event, and timeline lifecycle events,
+        ADR-0057). No new subject is needed.
+  11. **Failure modes (fail closed).** An error during a pass triggered by a known change (a reader error, a role row
+      that cannot be read or whose rules do not compile, the pass deadline) ends the affected channels with
+      `detail: check_failed`. A failed reconciliation query keeps its cursor, and the next tick retries (as for grants).
+      A dropped `role.changed` event is covered by the cursor. The enforcer never extends anything. With no live
+      channels, a pass costs one indexed query.
+  12. **Multi-instance / HA.** Not applicable: one active instance per data directory (ADR-0001). A restore or cold
+      standby starts with no live channels (`ReconcileStartup` interrupts earlier boots' channels). If HallPass ever
+      runs several instances, the database cursor (item 4) is already the cross-process path, and the in-process event
+      only lowers the latency.
+  13. **Metrics.** `enforcer_terminations_total{reason="role_changed"}`, the existing latency histogram, and new
+      `enforcer_role_rechecks_total{trigger="event|reconcile|register", result="pass|ended|error"}` and
+      `enforcer_role_recheck_duration_seconds`. The labels are bounded enums and carry no IDs.
+- **Alternatives:**
+  - *End every live channel of an edited role:* simple, but any cosmetic edit (a description) would end running
+    work. Rejected.
+  - *Revoke the grant when its capability snapshot no longer matches the role:* reuses the grant path, but repository
+    patterns, LFS and push rules are not in the grant, and it ends access the agent may still have. Rejected. Narrowing
+    grant snapshots on role edits could be a separate decision.
+  - *Re-check every live channel on every `policy.changed`:* simpler selection, but every policy change (a label,
+    any server) would cost a full sweep. Keying by role is enough because the role row holds everything checked here.
+  - *Apply new settings to live channels instead of ending them* (for example swap push rules mid-push): rules are
+    compiled into running state at several points (push gate, LFS server, tunnel candidates). Ending is simpler and
+    fail-closed.
+  - *Compare old and new settings for "stricter" and end only on narrowing:* fewer interruptions, but subtle and
+    error-prone for pattern sets. Rejected in favour of the fingerprint.
+- **Effect on the contract:** HP-GRT-008 and G-4 gain "role edits that remove or change what a live channel uses" next to
+  expiry, revocation, disablement and lockdown. This needs a GOAL.md wording change (the requirement ID stays) once the
+  decision is accepted. HP-SSH-025 is met more fully at open (item 1). No requirement is relaxed.
+- **Consequences:** a role edit that removes or changes what a live channel uses ends that channel within 5 s with
+  `role_changed`. Agents retry and get the new behaviour (often exit 82 or an approval prompt). Operators should edit
+  git or API profiles while no push is running if they want to avoid interruptions. THREAT_MODEL T-27, T-28 and T-29
+  and docs/security-guarantees.md lose "role edits affect new channels only".
+- **Open questions for the operator (R-19):** (a) Is ending channels on a widening change to fingerprinted settings
+  acceptable? (b) Should `env_allow` changes end live shell and exec channels too? (c) Should lowering
+  `max_concurrent` end channels above the new limit (proposed: no)?
+- **Proposed task split** (tiers: **hard** = security-critical core, separate security review before merge;
+  **medium** = wiring with tests; **easy** = docs):
+  - **T1 (design, this ADR)** — docs only.
+  - **T2 (hard, risky core): one channel check.** Move the repository match and the push-rule and LFS-limit compilation
+    into `checkChannel`. Return them with `ChannelReg`, and make `sshproxy` (push gate, `runLFS`) use
+    `reg.Role`'s compiled rules instead of `sshfront`'s pre-grant read. Simplify `RevalidateGit` onto it. Add a
+    read-only entry point (`RecheckLive`) that runs the same check in a reader transaction for a batch of channels and
+    classifies the failure. Add the settings fingerprint in `inventory`. Unit tests: every row of the table (admission
+    and fingerprint), the open-time gap (a role narrowed during an approval wait refuses the channel), and the same
+    results from `RegisterChannel`, `RevalidateGit` and `RecheckLive` for the same inputs.
+  - **T3 (hard, risky core): enforcer.** `Live` fields (`RoleID`, `RoleVersion`, `Input`, `Settings`), the `byRole`
+    index, role-version tombstones, `role.changed` subscription, the `RolesChangedAfter` cursor (sqlc query, compound
+    keyset, overlap, clamp), the pass with its deadline and fail-closed handling, the re-check in `Register`, the
+    reason `role_changed` and metrics. Unit tests with a fake clock: the event path, the lost-event path, the
+    edit-during-open race (an edit between `RegisterChannel` and `Register`), errors that fail closed, the deadline,
+    a page boundary of the cursor, a clock step, and the bound (latency ≤ 5 s).
+  - **T4 (medium): call sites and wiring.** Publish `role.changed` from `UpdateRole`, `SetRoleEnabled` and
+    `DeleteRole`. Fill the new `Live` fields in `sshproxy` (`proxy.go`, `lfs.go`), `apiproxy` (`tunnel.go`) and
+    web terminals. Add the `activity.terminated` audit and the timeline `detail`, `terminationDetail`, the metrics
+    enums, and the app wiring. Tests: an audit, timeline and Pulse outbox record for an ended channel, and the agent
+    notice with exit 87.
+  - **T5 (hard, tests): end-to-end.** In `internal/app`: a live git fetch and a push in progress (checksum
+    withheld) ended by removing `git-read`/`git-write` through the REST API, with no ref changed on the host; a
+    narrowed repository pattern; `git.lfs` turned off during an LFS upload; an API tunnel whose profile loses `api`;
+    a shell whose role loses `shell`; a cosmetic edit that ends nothing; and a role edit during channel open. Each
+    asserts the 5 s bound, exit 87 and the recorded reason. Fault test in `test/fault`: dropped events (bus full) still
+    end within the bound.
+  - **T6 (easy): docs.** THREAT_MODEL (T-27, T-28, T-29 residual risks, and a note under the enforcement mitigation),
+    docs/security-guarantees.md, GOAL.md HP-GRT-008/G-4 wording (after acceptance), the operator docs on roles and
+    access profiles (what an edit does to running work), TEST_STRATEGY.md, CHANGELOG (Security/Changed), and this ADR's
+    status and R-19.
+  - Order: T2 → T3 → T4 → T5 → T6. T2 and T3 can be developed in parallel against an agreed `RecheckLive` signature.
+    T2 alone already closes the open-time gap and can ship first.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
@@ -1526,3 +1710,4 @@
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
 | R-17 | **Thin pushes whose new commits are deltas against host commits** (ADR-0063, security-relevant). | Today the update is refused and the agent is told to push with `--no-thin`. **Designed in ADR-0064 (implemented, T-pre to T6; design, threat analysis and task split in [security/thin-push-bases.md](security/thin-push-bases.md)):** while the pack checksum is withheld, fetch the missing commit delta bases from the host over a second upload-pack session on the same connection with the same profile, only when the profile has opted in (off by default) and `git-read` is in the grant and the current role, verify their IDs, rebuild the commits and prove the fast-forward as usual; otherwise refuse with the hint. ADR-0064 accepted 2026-11-20. Implemented (tasks in security/thin-push-bases.md §6.4): T-pre, T0 and T1–T6 done. T1 the proof core is in PR #27; T3 the gateway integration and the OpenSSH interop case (`TestOpenSSHGitThinPush`) are in PR #30; T5 (negative end-to-end cases) is in PR #33; T6 (docs and status) is in the change that adds this text. Review: the design was revised after an internal security review (2026-11-20). T1 and T3 were each independently security-reviewed and re-reviewed before merge: T1 in [PR #27](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6172600380) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128)), T3 in [PR #30](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6174647590) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785)). Opt-in per profile, off by default. **Resolved 2026-12-04 (operator decision):** the operator closed R-17 without a separate hosted-service verification; the OpenSSH interop test `TestOpenSSHGitThinPush` and the end-to-end tests cover it. Released in 0.9.0. | Resolved |
 | R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | **Implemented (ADR-0065, T0–T6, 2026-12-04; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)) and externally verified against GitHub ([evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md)):** the gateway terminates git-lfs's pure SSH protocol (`git-lfs-transfer`) and acts as the LFS client towards the host with the profile's SSH credential (`git-lfs-authenticate` upstream, then the host's HTTPS batch API), `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. `git-lfs-authenticate` from agents is refused (exit 81); profiles that have not opted in get exit 82. Tests: security e2e tests in `internal/app/git_lfs_e2e_security_test.go` and the package tests (TEST_STRATEGY.md, R-18). Operator note: git-lfs runs 8 concurrent transfers by default and the role default `max_concurrent_per_agent` is 2, so agents set `lfs.concurrenttransfers 1` or operators raise the limit for roles that use LFS. Open: the Terraform provider's `lfs` block (separate repository), locks and relaying to hosts that serve `git-lfs-transfer` (T7), other hosts than GitHub, and whether to close R-18 as resolved. | — |
+| R-19 | **Role edits end affected live channels** (ADR-0067, proposed, security-related; from the PR #31 security review). | Today a role edit that keeps the role requestable affects new channels only. Proposal: one shared channel check at open and live, a `role.changed` event plus a database cursor, a re-check of the role's live channels within the 5 s bound, end reason `role_changed`, fail closed. Open questions (a)–(c) in ADR-0067. | — |
