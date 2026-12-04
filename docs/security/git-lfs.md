@@ -256,7 +256,7 @@ write, gateway availability, the host's storage quota.
 | 10 | **Unrecorded content.** LFS content is not in the recording. | Same deviation as git packs (ADR-0047): the host keeps the content; OIDs and sizes are recorded so the exact objects can be retrieved from the host. |
 
 **Residual risks.** HallPass handles LFS content in memory (it could read it; it already could read git packs).
-Host-issued tokens are held by HallPass for their lifetime. A host that scopes its LFS token per repository but not per
+HallPass holds host-issued tokens in memory for the channel, renewing each 30 s before their stated expiry. A host that scopes its LFS token per repository but not per
 operation still relies on HallPass's operation check. Locks are not supported: the `locking` capability is not
 advertised in the first version.
 
@@ -297,7 +297,7 @@ advertised in the first version.
   the git remote. **No API target changes** are needed: do not add `github.com` or storage hosts to API targets for
   LFS. If the gateway's own network egress is filtered, allow HTTPS to the host's LFS and storage host names found in
   T0. Policy rules, roles and approvals are unchanged; agents need git-lfs ≥ 3.0.
-- **Concurrency.** git-lfs runs 8 concurrent transfers by default, each a `git-lfs-transfer` channel next to the push's own channel, and every channel counts against the role's `max_concurrent_per_agent` (default 2). Without a change a push fails with `concurrency limit reached for this role` (seen against GitHub, evidence file). Agents set `git config lfs.concurrenttransfers 1` (a push then needs two channels: `git-receive-pack` and one LFS channel), or operators raise `max_concurrent_per_agent` on roles that use LFS.
+- **Concurrency.** git-lfs runs up to 8 concurrent transfers by default, for downloads as well as pushes. Each concurrent transfer is a `git-lfs-transfer` channel that counts against the role's `max_concurrent_per_agent` (default 2) next to the git channel, and that limit counts all of an agent's concurrent channels for the role. A multi-object transfer can therefore fail with `concurrency limit reached for this role`, depending on timing (observed on a push to GitHub, evidence file). Agents set `git config lfs.concurrenttransfers 1` (a push then needs two channels: `git-receive-pack` and one LFS channel), or operators raise `max_concurrent_per_agent` on roles that use LFS.
 
 
 ## T0 findings (2026-12-01)
