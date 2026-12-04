@@ -1547,7 +1547,7 @@
     every security consumer also reconciles from the database (`internal/eventbus`).
   - GOAL.md HP-DB-004: no transaction is held across network I/O, and tests fail if a transaction exceeds 100 ms.
     The requirement covers every transaction, not only writes.
-- **Decision (proposed):**
+- **Decision:**
   1. **One check, at open and live.** `checkChannel` becomes the complete per-channel check, so that `RegisterChannel`,
      `RevalidateGit` and the live re-check run the same code. It gains what is checked elsewhere today:
      the repository pattern match (`role.Git.Compile()` on the current row; an unreadable rule set fails), and for
@@ -1804,7 +1804,7 @@
     **Decided: yes:** the per-request API host check now (in T4, the predicate shared with `target()`), plus an optional
     per-batch LFS host re-read in `runLFS` (in T4); the `server.changed` trigger is deferred.
   The operator decided on 2026-12-04. Implementation is pending (T2a to T6).
-- **Proposed task split** (tiers: **hard** = security-critical core, separate security review before merge;
+- **Task split** (tiers: **hard** = security-critical core, separate security review before merge;
   **medium** = wiring with tests; **easy** = docs). **Risky** parts are marked.
   - **T1 (design, this ADR)** — docs only.
   - **T2a (hard, risky): the open-time repository and push/LFS rule check** — **being split out (in progress; no PR
