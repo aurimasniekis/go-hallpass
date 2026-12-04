@@ -69,6 +69,27 @@ func (f *fx) removeAPICapability(roleID string) {
 		time.Now().UnixMicro(), roleID))
 }
 
+// waitUpstreamPath returns once the fake upstream has received a request for path. The upstream records a request
+// before it blocks, so this is the point where the request is in flight.
+func (f *fx) waitUpstreamPath(path string) {
+	f.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		f.mu.Lock()
+		for _, s := range f.seen {
+			if s.Path == path {
+				f.mu.Unlock()
+				return
+			}
+		}
+		f.mu.Unlock()
+		if time.Now().After(deadline) {
+			f.t.Fatalf("the upstream never received %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // ADR-0067 item 9: when a role change fails one profile's channel, only that channel ends; the tunnel and the other
 // profile's channel keep working.
 func TestTunnelRoleChangeEndsOnlyThatProfilesChannel(t *testing.T) {
@@ -135,7 +156,7 @@ func TestTunnelChannelEndCancelsItsRequests(t *testing.T) {
 		st, e, _ := f.tryDo(c, "GET", "/hang", "")
 		res <- out{st, e}
 	}()
-	time.Sleep(200 * time.Millisecond) // in flight
+	f.waitUpstreamPath("/hang") // admitted and in flight at the fake upstream
 	f.removeAPICapability(f.read.ID)
 	select {
 	case o := <-res:
