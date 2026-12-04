@@ -71,15 +71,22 @@ func open(t testing.TB, opts ...Option) (*store.Store, *heartbeat) {
 	return s, hb
 }
 
-// heartbeat measures how long the test process as a whole was not scheduled (CPU steal, a frozen VM, a noisy
-// neighbour on a shared CI runner). A goroutine that only ticks records every gap between ticks of at least
-// heartbeatMin. A transaction's duration is then reduced by the sum of the gap time that overlaps it (ADR-0066): the
-// remainder is time the transaction really spent. A single gap never excuses a transaction by itself; only the
-// overlapping time is subtracted, so a transaction that is slow because of its own work still fails.
+// heartbeat measures how long the test process as a whole was not scheduled (CPU steal, a frozen VM, SIGSTOP, a
+// noisy neighbour on a shared CI runner). A goroutine that only ticks records every gap between ticks of at least
+// heartbeatMin in which the process made almost no CPU progress. A transaction's duration is then reduced by the sum
+// of the gap time that overlaps it (ADR-0066): the remainder is time the transaction really spent. A single gap never
+// excuses a transaction by itself; only the overlapping time is subtracted, so a transaction that is slow because of
+// its own work still fails.
+//
+// The CPU cross-check separates a stalled process from an oversubscribed one. If many busy goroutines starve the
+// heartbeat goroutine, the gap looks the same as a freeze, but the process was running (its CPU time advanced by
+// roughly gap*GOMAXPROCS), so it is not a stall and is not subtracted. A stalled process gets (almost) no CPU time.
 type heartbeat struct {
-	mu   sync.Mutex
-	gaps []gap     // non-overlapping, oldest first
-	last time.Time // the last tick, to account for a stall that has not ended yet
+	mu      sync.Mutex
+	gaps    []gap     // non-overlapping, oldest first
+	last    time.Time // the last tick, to account for a stall that has not ended yet
+	lastCPU time.Duration
+	cpu     func() (time.Duration, bool) // process CPU time (user+sys); ok=false when unavailable
 }
 
 type gap struct {
@@ -90,10 +97,22 @@ const (
 	heartbeatEvery = 5 * time.Millisecond
 	// heartbeatMin is the smallest gap counted. Smaller gaps are ordinary scheduling jitter and are never excused.
 	heartbeatMin = 50 * time.Millisecond
+	// stallCPUDivisor sets the CPU threshold: a gap is a stall only if the process used less than 1/stallCPUDivisor
+	// (10%) of the gap as CPU time. A frozen or descheduled process uses about 0%; a process that is running, even
+	// on a single P with a non-preemptible section, uses about 100% or more. 10% leaves wide margin on both sides
+	// of the 0%/100% split, including for the coarse (scheduler-tick) CPU accounting some kernels use.
+	stallCPUDivisor = 10
 )
 
+// isStall reports whether a gap of length d in which the process used cpu of CPU time is a counted stall. Without a
+// CPU reading (no getrusage on this platform) no stall is counted, which is the strict behaviour.
+func isStall(d, cpu time.Duration, cpuOK bool) bool {
+	return cpuOK && d >= heartbeatMin && cpu < d/stallCPUDivisor
+}
+
 func startHeartbeat(t testing.TB) *heartbeat {
-	h := &heartbeat{last: time.Now()}
+	c, _ := processCPU()
+	h := &heartbeat{last: time.Now(), lastCPU: c, cpu: processCPU}
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -106,9 +125,10 @@ func startHeartbeat(t testing.TB) *heartbeat {
 				return
 			case <-tk.C:
 				now := time.Now() // the tick's own timestamp is its scheduled time, not when it ran
+				cpu, ok := h.cpu()
 				h.mu.Lock()
-				h.record(h.last, now)
-				h.last = now
+				h.record(h.last, now, cpu-h.lastCPU, ok)
+				h.last, h.lastCPU = now, cpu
 				h.mu.Unlock()
 			}
 		}
@@ -117,9 +137,10 @@ func startHeartbeat(t testing.TB) *heartbeat {
 	return h
 }
 
-// record stores the interval [start, end] if it is long enough to count. The caller holds h.mu.
-func (h *heartbeat) record(start, end time.Time) {
-	if end.Sub(start) < heartbeatMin {
+// record stores the interval [start, end] if it is a counted stall; cpu is the CPU time the process used during it.
+// The caller holds h.mu.
+func (h *heartbeat) record(start, end time.Time, cpu time.Duration, cpuOK bool) {
+	if !isStall(end.Sub(start), cpu, cpuOK) {
 		return
 	}
 	h.gaps = append(h.gaps, gap{start: start, end: end})
@@ -129,13 +150,15 @@ func (h *heartbeat) record(start, end time.Time) {
 }
 
 // stallWithin returns the total counted stall time overlapping the last d (the window of a transaction that just
-// finished), each gap clipped to the window. A stall still in progress (no tick since) counts up to now.
+// finished), each gap clipped to the window. A stall still in progress (no tick since) counts up to now, if the
+// process made no CPU progress since the last tick.
 func (h *heartbeat) stallWithin(d time.Duration) time.Duration {
+	cpu, ok := h.cpu()
 	now := time.Now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	gaps := h.gaps
-	if now.Sub(h.last) >= heartbeatMin {
+	if isStall(now.Sub(h.last), cpu-h.lastCPU, ok) {
 		gaps = append(gaps[:len(gaps):len(gaps)], gap{start: h.last, end: now})
 	}
 	return overlap(gaps, now.Add(-d), now)

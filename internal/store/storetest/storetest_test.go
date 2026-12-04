@@ -3,7 +3,9 @@ package storetest
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,12 +56,13 @@ func busyTx(t *testing.T, s *store.Store, work time.Duration, during func()) {
 
 // A transaction that is slow because of work inside it still fails, even when a short stall overlaps it.
 func TestSlowTransactionWithShortStallStillFails(t *testing.T) {
-	withBudget(t, 60*time.Millisecond)
+	withBudget(t, 100*time.Millisecond)
 	rec := &recorder{TB: t}
 	s, hb := open(rec)
-	// 250 ms of work, 60 ms of it reported as a stall: 190 ms remain, over the 60 ms budget. The stall is
-	// at least the budget, so a rule that excused the transaction on any large gap would pass it.
-	busyTx(t, s, 250*time.Millisecond, func() { hb.inject(60 * time.Millisecond) })
+	// 250 ms of work, 120 ms of it reported as a stall: at least 130 ms remain, over the 100 ms budget. The stall
+	// exceeds the budget, so a rule that excused the transaction on any large gap, or subtracted the stall twice,
+	// would pass it.
+	busyTx(t, s, 250*time.Millisecond, func() { hb.inject(120 * time.Millisecond) })
 	if n := rec.count(); n != 1 {
 		t.Fatalf("slow transaction reported %d times, want 1: %q", n, rec.errs)
 	}
@@ -67,11 +70,11 @@ func TestSlowTransactionWithShortStallStillFails(t *testing.T) {
 
 // A transaction slow only because the process was stalled passes.
 func TestStalledTransactionPasses(t *testing.T) {
-	withBudget(t, 60*time.Millisecond)
+	withBudget(t, 100*time.Millisecond)
 	rec := &recorder{TB: t}
 	s, hb := open(rec)
-	// 200 ms elapsed, 180 ms of it a simulated stall: 20 ms remain.
-	busyTx(t, s, 200*time.Millisecond, func() { hb.inject(180 * time.Millisecond) })
+	// 250 ms elapsed, 200 ms of it a simulated stall: 50 ms remain (budget 100 ms).
+	busyTx(t, s, 250*time.Millisecond, func() { hb.inject(200 * time.Millisecond) })
 	if n := rec.count(); n != 0 {
 		t.Fatalf("stalled transaction reported: %q", rec.errs)
 	}
@@ -107,12 +110,79 @@ func TestOverlapClipsAndSums(t *testing.T) {
 func TestRecordIgnoresSmallGaps(t *testing.T) {
 	h := &heartbeat{}
 	now := time.Now()
-	h.record(now, now.Add(heartbeatMin-time.Millisecond))
+	h.record(now, now.Add(heartbeatMin-time.Millisecond), 0, true)
 	if len(h.gaps) != 0 {
 		t.Fatalf("gap below heartbeatMin recorded: %v", h.gaps)
 	}
-	h.record(now, now.Add(heartbeatMin))
+	h.record(now, now.Add(heartbeatMin), 0, true)
 	if len(h.gaps) != 1 {
 		t.Fatalf("gap at heartbeatMin not recorded: %v", h.gaps)
+	}
+	// A gap in which the process was running is not a stall; without a CPU reading nothing is counted.
+	h.record(now, now.Add(time.Second), time.Second, true)
+	h.record(now, now.Add(time.Second), 0, false)
+	if len(h.gaps) != 1 {
+		t.Fatalf("running or unmeasured gap recorded: %v", h.gaps)
+	}
+}
+
+func fakeCPU(c time.Duration) func() (time.Duration, bool) {
+	return func() (time.Duration, bool) { return c, true }
+}
+
+// A gap that ended long before the transaction started is not subtracted from it.
+func TestStallBeforeTransactionIgnored(t *testing.T) {
+	now := time.Now()
+	h := &heartbeat{last: now, cpu: fakeCPU(0)}
+	h.gaps = []gap{{now.Add(-600 * time.Millisecond), now.Add(-500 * time.Millisecond)}}
+	if got := h.stallWithin(100 * time.Millisecond); got != 0 {
+		t.Fatalf("stall before the window counted: %s", got)
+	}
+}
+
+// A stall that has not ended (no tick since h.last) is counted up to now.
+func TestStallInProgressCounted(t *testing.T) {
+	h := &heartbeat{last: time.Now().Add(-200 * time.Millisecond), cpu: fakeCPU(0)}
+	got := h.stallWithin(300 * time.Millisecond)
+	if got < 190*time.Millisecond || got > 400*time.Millisecond {
+		t.Fatalf("in-progress stall = %s, want about 200ms", got)
+	}
+	// The same silence with the process running is not a stall.
+	h = &heartbeat{last: time.Now().Add(-200 * time.Millisecond), cpu: fakeCPU(time.Second)}
+	if got := h.stallWithin(300 * time.Millisecond); got != 0 {
+		t.Fatalf("in-progress gap with CPU progress counted: %s", got)
+	}
+	// And without a CPU reading nothing is counted.
+	h = &heartbeat{last: time.Now().Add(-200 * time.Millisecond), cpu: func() (time.Duration, bool) { return 0, false }}
+	if got := h.stallWithin(300 * time.Millisecond); got != 0 {
+		t.Fatalf("unmeasured gap counted: %s", got)
+	}
+}
+
+// The reviewer's oversubscription repro: ~600 ms of work in the transaction while 32 busy goroutines on 2 Ps starve
+// the heartbeat goroutine. The gaps this causes are not stalls (the process is running), so the guard must fail.
+func TestOversubscriptionStillFails(t *testing.T) {
+	if _, ok := processCPU(); !ok {
+		t.Skip("no process CPU time on this platform: the guard is strict anyway")
+	}
+	withBudget(t, 100*time.Millisecond)
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	rec := &recorder{TB: t}
+	s, _ := open(rec) // before the spinners start, so opening is not starved
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+			}
+		}()
+	}
+	defer func() { stop.Store(true); wg.Wait() }()
+	busyTx(t, s, 600*time.Millisecond, nil)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("oversubscribed slow transaction reported %d times, want 1: %q", n, rec.errs)
 	}
 }
