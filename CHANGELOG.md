@@ -18,6 +18,7 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Fixed
 
+- A termination arriving while a channel registers with the enforcer can no longer race the channel close when registration fails (exec and Git LFS).
 - API tunnels: when a response is cut mid-body the tunnel's connection closes, and the channels of the other access
   profiles are now recorded with the close reason `response_aborted` instead of `client_closed`.
 - API tunnels: a streamed response whose access ended could, rarely, reach the agent as a complete response when the
