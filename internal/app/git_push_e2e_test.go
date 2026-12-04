@@ -259,7 +259,42 @@ func setupThinPush(t *testing.T, o thinPushOpts) *thinPushEnv {
 	e.run("merge", "-q", "--no-edit", "other")
 	e.merge = e.run("rev-parse", "HEAD")
 	e.run("repack", "-q", "-a", "-d", "-f", "-b")
+
+	// The host must really have what the push is "thin" against: the thin cases below are meaningless otherwise.
+	if got := e.hostRef("other"); got != e.run("rev-parse", "other") {
+		t.Fatalf("host other = %q, want %q", got, e.run("rev-parse", "other"))
+	}
+	e.requireThinPack()
 	return e
+}
+
+// requireThinPack fails the fixture when the pack git would send for the push is not thin. A thin pack holds a
+// REF_DELTA against a base outside it, which a stand-alone index-pack cannot resolve; a self-contained pack indexes
+// cleanly. It fails instead of skipping: a skip would let the thin-push coverage vanish silently on a git that packs
+// differently, while a failure names the git version to look at.
+func (e *thinPushEnv) requireThinPack() {
+	e.t.Helper()
+	ver, _ := e.git(e.repo, nil, "version")
+	ver = strings.TrimSpace(ver)
+	cmd := exec.Command("git", "pack-objects", "--thin", "--stdout", "--revs", "-q") //nolint:noctx // local, bounded
+	cmd.Dir = e.repo
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	cmd.Stdin = strings.NewReader(e.merge + "\n^" + e.old + "\n^" + e.run("rev-parse", "other") + "\n")
+	var pack, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &pack, &stderr
+	if err := cmd.Run(); err != nil {
+		e.t.Fatalf("fixture: git pack-objects: %v %s", err, stderr.String())
+	}
+	scratch := e.t.TempDir()
+	if out, code := e.git(scratch, nil, "init", "-q", "--bare", "."); code != 0 {
+		e.t.Fatalf("fixture: init scratch repository: %s", out)
+	}
+	idx := exec.Command("git", "index-pack", "--stdin") //nolint:noctx // local, bounded
+	idx.Dir, idx.Stdin = scratch, bytes.NewReader(pack.Bytes())
+	idx.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	if out, err := idx.CombinedOutput(); err == nil || !strings.Contains(string(out), "unresolved delta") {
+		e.t.Fatalf("fixture: pack not thin (%s): index-pack: %v %s", ver, err, out)
+	}
 }
 
 // refusedThin checks that the default (thin) push was refused with the --no-thin hint, main is unchanged on the host
@@ -268,6 +303,10 @@ func (e *thinPushEnv) refusedThin(out string, code int, result string) map[strin
 	e.t.Helper()
 	if code == 0 || !strings.Contains(out, "hallpass: push refused: refs/heads/main: cannot prove a fast-forward") ||
 		!strings.Contains(out, "push again with git push --no-thin") {
+		if code == 0 {
+			// The push was accepted: show what the gateway recorded (base_fetch, thin) to tell why.
+			e.t.Logf("git.push event: %v", e.lastEvent("git.push"))
+		}
 		e.t.Fatalf("thin push: %d %s", code, out)
 	}
 	if got := e.hostRef("main"); got != e.old {
