@@ -1507,7 +1507,9 @@
 ### ADR-0067 — Enforcer: re-check live channels when a role is edited (security-related)
 
 - **Status:** **proposed** (2026-12-04, design only, nothing implemented; review item R-19). Revised after the
-  [design review](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187427940) (B1–B5).
+  [design review](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187427940) (B1–B5), and
+  again after the [re-review](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878) (N1:
+  the bound with several roles queued; monotonic tombstones; tunnel termination; host identity; R-19 (d)).
   **Security-related:** it closes an enforcement gap, so it only tightens behaviour and relaxes no requirement. It
   is not a "security-relevant change" in the sense of AGENTS.md. Found by the
   [PR #31 security review](https://github.com/aurimasniekis/go-hallpass/pull/31#pullrequestreview-6175315957).
@@ -1551,7 +1553,7 @@
      the repository pattern match (`role.Git.Compile()` on the current row; an unreadable rule set fails), and for
      `git-receive-pack` and `git-lfs-transfer` channels the compiled push rules and LFS limits returned with the
      role. `ChannelReg.Role` (the row read in the registering transaction) becomes the only source of the push rules
-     and LFS limits a channel runs under. This open-time part is **T2a**, already split out as its own PR. The live
+     and LFS limits a channel runs under. This open-time part is **T2a**, being split out as its own change (in progress; no PR exists yet). The live
      entry point (`RecheckLive`, item 7) calls the same function. `RevalidateGit` keeps only what is specific to it
      (the base-fetch capability and `thin_push_bases`). The concurrency limits and the storage reserve stay
      open-time only (HP-GRT-006; a full disk must not end live channels, HP-OPS-006 only refuses new activity).
@@ -1607,13 +1609,20 @@
   5. **Separate worker, the enforcer loop only enqueues.** `Enforcer.Run` stays the single goroutine for events and
      ticks and never does a role pass itself: grant revocations, lockdown and expiry must not wait behind database
      reads. On `role.changed`, or when the cursor finds a changed role, the loop records the role-version tombstone
-     (items 6 and 8) and puts the role ID into a **coalescing queue** (a set keyed by role ID plus a wake-up channel of
-     size 1). One worker goroutine (`rechecker`) takes role IDs from it; at most one pass per role is in flight, and
-     further changes to a role while its pass runs are merged into one follow-up pass, which reads the newest version.
-     The queue holds at most one entry per role, so it cannot grow beyond the number of roles. A pass that ends a
+     (items 6 and 8) and puts the role ID into a **coalescing queue** (a map keyed by role ID plus a wake-up channel of
+     size 1). Each entry carries its **deadline**, fixed when the entry is created: the enqueue time on the enforcer's
+     monotonic clock plus the pass budget (item 7). Merging a further change into an entry that is still waiting keeps
+     the earlier deadline (the oldest unhandled change sets it). One worker goroutine (`rechecker`) takes role IDs from
+     it, earliest deadline first, and after each wake-up **drains the queue until it is empty**, so a wake-up merged
+     into the size-1 channel is never lost. At most one pass per role is in flight; further changes to a role while its
+     pass runs create one new entry (with its own deadline) for a follow-up pass, which reads the newest version. The
+     queue holds at most one waiting entry per role, so it cannot grow beyond the number of roles. A pass that ends a
      channel uses the same `terminateWhere`/`kill` path (idempotent) as the loop, under the enforcer mutex.
   6. **Finding the channels.** The enforcer keeps a `byRole` index next to `byID`. When the loop handles a change it
-     takes the mutex, **records the role-version tombstone first**, and only then is the role queued; the worker
+     takes the mutex, **records the role-version tombstone first**, and only then is the role queued.
+     The tombstone is **monotonic**: `tombstone = max(current, new)`. `role.changed` is published after commit from
+     the editing request's goroutine, so two concurrent edits can deliver v3 before v2; the late v2 neither lowers the
+     tombstone nor matters, because the pass reads the current row anyway. Then the worker
      selects, under the same mutex, the live channels of the role whose `RoleVersion` is older than the tombstone's
      version, and copies them out. Because the tombstone is set before any selection, a `Register` that lands between
      the tombstone and the selection is either selected by the pass or caught by `Register`'s own check (item 8). The
@@ -1632,8 +1641,20 @@
      them. No transaction is held across a channel termination.
      After a pass, a channel that passed with an unchanged fingerprint gets `RoleVersion` set to **the version read
      in step 1**, not the version carried by the event, so a change committed after step 1 is never marked as
-     handled. The whole pass, including restarts, has a deadline of 2 s; channels not checked by then are ended with
-     `detail: check_failed` (fail closed).
+     handled. The update happens under the mutex, only for channels still in `byID`, and only **raises** the value
+     (`RoleVersion = max(RoleVersion, step-1 version)`), so a slow pass can never mark a channel as older than a newer
+     pass or `Register` already did.
+     **Deadline (N1).** The pass budget is 2 s, but the deadline is the queue entry's (item 5), **anchored to when the
+     change was enqueued**, not to when the pass starts. A pass, including its restarts, stops at that deadline and ends
+     the channels it has not checked with `detail: check_failed` (fail closed). If the deadline has already passed
+     when the worker takes the entry (other roles' passes ran first), the worker ends the role's selected channels at
+     once without reading the database. So with k roles edited at once (a Terraform apply) against a slow reader, the
+     last role's channels still end within the bound, regardless of k.
+     *Why anchoring and not a pool of workers:* a pool of p workers still misses the bound once k > p, needs a size to
+     tune, and puts p concurrent passes on the reader pool exactly when it is slow (which makes every pass slower).
+     Anchoring keeps one worker, one reader connection for passes and a bound that does not depend on k. Its cost is
+     that under a slow database a multi-role edit ends more channels (as `check_failed`) than a pool would; that fails
+     closed and is already accepted under consequences. A pool can be added later without changing the deadline rule.
   8. **Race with channel open.** The enforcer keeps the latest version it knows of each changed role for 10 minutes
      (like the ended-grant and revoked-key tombstones). `Register` compares it with the channel's `RoleVersion`.
      If the role changed after `RegisterChannel` read it, `Register` runs the same check (`RecheckLive` for this one
@@ -1657,11 +1678,20 @@
        guarantees that no further data flows, not that the host rolls back.
      - *Git LFS:* `onEnd` cancels the protocol server and the upstream requests. A partial upload is not completed
        (the storage request is cut before its declared length), and the object is recorded with the result `aborted`.
-     - *API tunnels:* the tunnel is **not** fingerprinted and **not** killed for a role change. The rules, the `api`
+     - *API tunnels:* the tunnel is **not** fingerprinted and **not** killed for a role change.
+       **Today a tunnel channel's `Live.Terminate` is `t.kill`**, which ends the whole tunnel. T4 therefore changes it
+       explicitly to a **per-channel** terminate: cancel that channel's request context and close the channel, leaving
+       the tunnel and its other channels running. This applies to every termination path, not only role passes, so a
+       **behaviour change** follows: a grant that ends (or expires) now ends only the tunnel channel of that grant,
+       and the tunnel's channels for other profiles and grants keep running. Triggers that affect the whole agent
+       (a revoked key, lockdown, a disabled agent) still end every channel of the tunnel, each through its own
+       terminate; a tunnel with no channel left keeps no access and opens a channel again only through a new grant
+       check. The proxy's own `kill` (the tunnel's connection closes) is unchanged. The rules, the `api`
        capability and the credential already apply per request (`candidates()`, at most 2 s old). The re-check adds
        two things: on `role.changed` the enforcer drops the candidate cache of every tunnel with a channel of that
        role, so the next request uses the new role at once instead of within 2 s; and when the **admission** check of
-       a tunnel channel fails (the profile lost `api`, the grant ended, lockdown), only that channel is ended: its
+       a tunnel channel fails (the profile lost `api`, the grant ended, lockdown), only that channel is ended
+       (through the per-channel terminate above): its
        in-flight requests are cancelled (each request runs under a per-channel context) and the channel is closed
        with `role_changed`. The tunnel itself and the channels of other profiles on it keep running. A request that
        was admitted before an API rule change and is still running completes under the rules it was admitted with; a
@@ -1670,8 +1700,9 @@
        terminates the tunnel.
      - *shell, exec, SFTP:* SIGHUP and close (as today). A partially written remote file stays, as on revocation.
   10. **Bound.** Termination happens within **5 s** of the role change being committed (`EnforcementBound`,
-      HP-GRT-008): through the event, at once plus the pass (at most its 2 s deadline); through a lost event, within one
-      tick plus a reconciliation query plus the pass. Because passes run on their own worker, they add nothing to the
+      HP-GRT-008): through the event, at most the 2 s pass budget after the enqueue, which is at once; through a lost
+      event, within one tick plus a reconciliation query, then at most 2 s after that enqueue. The deadline is anchored
+      to the enqueue (item 7), so the bound holds however many roles are queued at once. Because passes run on their own worker, they add nothing to the
       bound of other triggers. The latency, measured from the role's `updated_at`, goes into the existing
       `enforcer_latency_seconds` histogram, and the tests assert the bound.
   11. **Reason shown and recorded.** A new end reason `role_changed` (`access.ReasonRoleChanged`, `metrics.EndRoleChanged`):
@@ -1695,18 +1726,28 @@
         their channels. Covered.
       - *API credential rotation:* the credential is loaded per request. Covered within one request.
       - *API hosts* (`servers.api_hosts_json`): a tunnel's host is fixed at `CONNECT`, and `candidates()` re-resolves
-        the server but does not re-check that it still covers that host. **Residual:** after a host is removed, an open
-        tunnel to it keeps working until it closes. A per-request host check in `candidates()` is a one-line
-        follow-up and is proposed as R-19 (d).
+        the server but does not re-check that it still covers that host, and API rules with empty `hosts` match any
+        host. **Residual today:** after a host is removed, an open tunnel keeps sending the profile's credential to it
+        until the tunnel closes (low severity: it needs a tunnel that was legitimately open and grants nothing beyond
+        what was allowed at `CONNECT`). **Proposed fix (R-19 (d), in T4):** `candidates()` re-reads the server
+        (`Inventory.GetServer`) and applies the **same predicate as `target()`** (`Kind == api`, `Enabled`,
+        `API.Covers(host)`), shared as one function, and refuses the request when it fails. A server edit publishes no
+        `role.changed`, so this reaches new requests within `candidateTTL` (2 s), not at once.
       - *LFS host allow-list* (`servers.git_remote_json`): copied into the LFS operation at open. **Residual:** a
         running LFS channel may keep using a removed storage host for the rest of the channel (bounded by the
-        channel's batch limit and lifetime).
+        channel's batch limit and lifetime). **Optional fix (in T4):** `runLFS` re-reads the server's LFS host list
+        before each batch request instead of using the copy taken at open, and refuses the batch when the server is
+        gone, disabled or no longer lists the host. That closes this residual for new batches without a server-keyed
+        trigger; a transfer already in progress finishes.
       - *Server address/port and host identity* (host CA, retired host keys): they matter when the destination
-        session is set up. A live session is already connected and verified; a retired host key does not make an
-        existing connection unsafe retroactively. Not a live-channel concern.
+        session is set up. A live session is already connected and verified, and routine rotation does not make it
+        unsafe. **Residual:** an operator who retires a host key **because it is compromised** may want sessions that
+        were set up with it gone; HallPass does not end them on that edit. Operators terminate such sessions (or start
+        lockdown); this is documented (T6).
       A server-keyed trigger (`server.changed`, the same worker and pass with a `match` predicate by server ID and a
-      server-level fingerprint for LFS and API hosts) fits this design without changes to items 5–7. Whether to add
-      it is R-19 (d). The residual risks are recorded in THREAT_MODEL (T6).
+      server-level fingerprint for LFS and API hosts) fits this design without changes to items 5–7. It is
+      **deferred** (R-19 (d)): the per-request API host check and the per-batch LFS host re-read cover the two
+      host residuals more cheaply. The residual risks are recorded in THREAT_MODEL (T6).
   13. **Failure modes (fail closed).** An error during a pass triggered by a known change (a reader error, a role row
       that cannot be read or whose rules do not compile, a fingerprint that cannot be computed, the pass deadline)
       ends the affected channels with `detail: check_failed`. A full queue cannot occur (item 5). The enforcer never
@@ -1748,7 +1789,8 @@
 - **Consequences:** a role edit that removes or changes what a live SSH channel uses ends that channel within 5 s with
   `role_changed`; an identical re-save or a cosmetic edit ends nothing. Agents retry and get the new behaviour (often
   exit 82 or an approval prompt). API tunnels keep running and apply the new rules to the next request at once. Under a
-  slow database a pass that misses its deadline ends the role's checked channels, even for a cosmetic edit. Operators
+  slow database a pass that misses its deadline ends the role's unchecked channels, even for a cosmetic edit, and with
+  several roles edited at once (a Terraform apply) later roles' channels may be ended unchecked to keep the bound. Operators
   should edit git profiles while no push is running if they want to avoid interruptions. THREAT_MODEL T-27, T-28 and
   T-29 and docs/security-guarantees.md lose "role edits affect new channels only" and gain the residual risks of
   item 4 (failing reconciliation) and item 12 (server-level settings).
@@ -1759,12 +1801,14 @@
     session starts, and this is documented.
   - (c) Should lowering `max_concurrent` end channels above the new limit? **Proposed: no.**
   - (d) Add the server-keyed trigger of item 12 (LFS and API hosts), or at least the per-request API host check?
-    **Proposed:** the per-request API host check now (small, in T4); the server-keyed trigger later if wanted.
+    **Proposed:** the per-request API host check now (in T4, the predicate shared with `target()`), plus an optional
+    per-batch LFS host re-read in `runLFS` (in T4); the `server.changed` trigger is deferred.
   The operator decides.
 - **Proposed task split** (tiers: **hard** = security-critical core, separate security review before merge;
   **medium** = wiring with tests; **easy** = docs). **Risky** parts are marked.
   - **T1 (design, this ADR)** — docs only.
-  - **T2a (hard, risky): the open-time repository and push/LFS rule check** — **already split out as its own PR.**
+  - **T2a (hard, risky): the open-time repository and push/LFS rule check** — **being split out (in progress; no PR
+    yet).**
     `checkChannel` matches the repository; the `sshproxy` push gate and `runLFS` use rules compiled from
     `reg.Role`; tests for a profile narrowed during an approval wait. Closes the open-time gap on its own.
   - **T3 (hard, risky core): live re-check and enforcer.** `RecheckLive` (the same check as `RegisterChannel` in
@@ -1778,17 +1822,24 @@
     fingerprint normalization (reordered and duplicated patterns, absent vs default LFS and booleans: same hash; each
     real change: different hash), an identical re-save ends nothing, the event path, the lost-event path, the
     edit-during-open race (an edit between `RegisterChannel` and `Register`, and between tombstone and selection),
-    coalescing (many edits, one follow-up pass), a slow pass that does not delay a grant revocation or lockdown,
+    coalescing (many edits, one follow-up pass; the worker drains the queue until empty), **out-of-order events** (v3
+    delivered before v2: the tombstone stays at v3, and a slow pass never lowers a channel's `RoleVersion`),
+    **several roles queued (N1):** k roles edited at once with a slow reader, every affected channel ended within 5 s
+    of its change (late passes end unchecked channels as `check_failed`), a slow pass that does not delay a grant revocation or lockdown,
     a version move between batches (restart), errors that fail closed, the deadline, a page boundary of the cursor, a
     clock step, the HP-DB-004 guard on the reader transactions, and the bound (latency ≤ 5 s).
   - **T4 (medium): call sites and wiring.** Publish `role.changed` from `UpdateRole`, `SetRoleEnabled` and
     `DeleteRole`. Fill the new `Live` fields in `sshproxy` (`proxy.go`, `lfs.go`) and web terminals. In
     `apiproxy` (**risky part**): a per-channel request context so one channel's in-flight requests can be cancelled
-    without killing the tunnel, the candidate-cache drop on `role.changed`, and (if R-19 (d) is accepted) the
-    per-request API host check. Add the `activity.terminated` audit and the timeline `detail`, the exit-87
+    without killing the tunnel, **the tunnel channel's `Live.Terminate` switched from `t.kill` to that per-channel
+    terminate** (item 9; a grant end then stops killing other profiles' channels on the tunnel, a behaviour change
+    with its own test), the candidate-cache drop on `role.changed`, and (R-19 (d)) the per-request API host check
+    with the `Kind`/`Enabled`/`API.Covers` predicate shared with `target()`. In `sshproxy` (optional, R-19 (d)):
+    the per-batch LFS host re-read in `runLFS`. Add the `activity.terminated` audit and the timeline `detail`, the exit-87
     description, the metrics enums and the app wiring. Tests: an audit, timeline and Pulse outbox record for an ended
-    channel, the agent notice with exit 87, and an API tunnel with two profiles where only the changed one's channel
-    ends.
+    channel, the agent notice with exit 87, an API tunnel with two profiles where only the changed one's channel
+    ends, a grant end on such a tunnel that ends only its own channel, a removed API host refused on the next request
+    within 2 s, and (if done) a removed LFS host refused on the next batch.
   - **T5 (hard, tests): end-to-end.** In `internal/app`: a live git fetch and a push in progress (checksum withheld)
     ended by removing `git-read`/`git-write` through the REST API, with no ref changed on the host; a narrowed
     repository pattern; `git.lfs` turned off during an LFS upload; an API tunnel channel whose profile loses `api`
@@ -1827,4 +1878,4 @@
 | R-16 | **Built-in reverse-tunnel connector** for destinations behind NAT (operator request). | Today: Tailscale, WireGuard or reverse SSH tunnels (docs/operator/remote-networks.md). Proposal: a `hallpass-connector` that dials out over mutually authenticated TLS or SSH with an enrolled Ed25519 identity, is bound to an explicit set of servers, carries only TCP to those servers' port 22 (host keys still pinned end to end), and has every stream audited. Needs operator approval of scope before implementation. | Before 1.0 or later |
 | R-17 | **Thin pushes whose new commits are deltas against host commits** (ADR-0063, security-relevant). | Today the update is refused and the agent is told to push with `--no-thin`. **Designed in ADR-0064 (implemented, T-pre to T6; design, threat analysis and task split in [security/thin-push-bases.md](security/thin-push-bases.md)):** while the pack checksum is withheld, fetch the missing commit delta bases from the host over a second upload-pack session on the same connection with the same profile, only when the profile has opted in (off by default) and `git-read` is in the grant and the current role, verify their IDs, rebuild the commits and prove the fast-forward as usual; otherwise refuse with the hint. ADR-0064 accepted 2026-11-20. Implemented (tasks in security/thin-push-bases.md §6.4): T-pre, T0 and T1–T6 done. T1 the proof core is in PR #27; T3 the gateway integration and the OpenSSH interop case (`TestOpenSSHGitThinPush`) are in PR #30; T5 (negative end-to-end cases) is in PR #33; T6 (docs and status) is in the change that adds this text. Review: the design was revised after an internal security review (2026-11-20). T1 and T3 were each independently security-reviewed and re-reviewed before merge: T1 in [PR #27](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6172600380) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128)), T3 in [PR #30](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6174647590) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785)). Opt-in per profile, off by default. **Resolved 2026-12-04 (operator decision):** the operator closed R-17 without a separate hosted-service verification; the OpenSSH interop test `TestOpenSSHGitThinPush` and the end-to-end tests cover it. Released in 0.9.0. | Resolved |
 | R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | **Implemented (ADR-0065, T0–T6, 2026-12-04; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)) and externally verified against GitHub ([evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md)):** the gateway terminates git-lfs's pure SSH protocol (`git-lfs-transfer`) and acts as the LFS client towards the host with the profile's SSH credential (`git-lfs-authenticate` upstream, then the host's HTTPS batch API), `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. `git-lfs-authenticate` from agents is refused (exit 81); profiles that have not opted in get exit 82. Tests: security e2e tests in `internal/app/git_lfs_e2e_security_test.go` and the package tests (TEST_STRATEGY.md, R-18). Operator note: git-lfs runs 8 concurrent transfers by default and the role default `max_concurrent_per_agent` is 2, so agents set `lfs.concurrenttransfers 1` or operators raise the limit for roles that use LFS. Open: the Terraform provider's `lfs` block (separate repository), locks and relaying to hosts that serve `git-lfs-transfer` (T7), other hosts than GitHub, and whether to close R-18 as resolved. | — |
-| R-19 | **Role edits end affected live channels** (ADR-0067, proposed, security-related; from the PR #31 security review; revised after the design review). | Today a role edit that keeps the role requestable affects new SSH channels only. Proposal: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk. Open questions (a)–(d) with proposed answers in ADR-0067: (a) yes, (b) no, (c) no, (d) per-request API host check now. | — |
+| R-19 | **Role edits end affected live channels** (ADR-0067, proposed, security-related; from the PR #31 security review; revised after the design review). | Today a role edit that keeps the role requestable affects new SSH channels only. Proposal: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions with deadlines anchored to the enqueue time (the 5 s bound holds with many roles queued), monotonic role-version tombstones, a per-channel terminate for API tunnel channels, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk (including a host key retired after a compromise). Open questions (a)–(d) with proposed answers in ADR-0067: (a) yes, (b) no, (c) no, (d) the per-request API host check now (T4), an optional per-batch LFS host re-read (T4), the `server.changed` trigger deferred. Re-reviewed in [PR #49](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878). | — |
