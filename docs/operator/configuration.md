@@ -41,7 +41,7 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 | `ssh.keepalive_interval` / `ssh.keepalive_max_missed` | `30s` / `3` | Keepalive probes on both SSH legs. |
 | `ssh.idle_timeout` | `30m` | Close sessions with no traffic in either direction. |
 | `ssh.dial_timeout` | `10s` | Outbound destination dial and handshake timeout. |
-| `ssh.env_allow` | `TERM, LANG, LC_*` | Environment variables forwarded to destinations. Roles can extend it. |
+| `ssh.env_allow` | `TERM, LANG, LC_*` | Environment variables forwarded to destinations. Roles can extend it; a role edit to its `env_allow` applies to sessions that start after it. |
 | `http.listen` | `:8080` | Web console, API and webhooks. |
 | `http.tls_cert_file` / `http.tls_key_file` | — | Native TLS. Otherwise terminate TLS at a reverse proxy. |
 | `http.trusted_proxies` | `[]` | CIDRs allowed to set `X-Forwarded-For`/`X-Forwarded-Proto`. |

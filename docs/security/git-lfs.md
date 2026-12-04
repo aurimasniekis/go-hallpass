@@ -459,9 +459,7 @@ What T4a does:
 - **Access.** Profile choice, requests, approvals and grants are git's. Only profiles whose `git.lfs.enabled` is true are
   candidates; `download` needs `git-read`, `upload` `git-write`. The channel row stores service
   `git-lfs-transfer` and the operation (migration 0034), and registration re-checks both. As with every git channel, the
-  enforcer ends a live channel on grant revocation, key or credential revocation, lockdown and expiry; it does **not**
-  end it when the role is edited, so a profile that loses the opt-in, the capability, a repository pattern or an
-  `lfs.hosts` entry affects new channels only (live termination on role edits would be a separate task).
+  enforcer ends a live channel on grant revocation, key or credential revocation, lockdown and expiry; since ADR-0067 it also ends a live channel when a role edit removes or changes what the channel uses (the opt-in, the capability, a repository pattern, `remote_user`, the LFS limits), and a removed `lfs.hosts` entry is refused from the next batch (ADR-0067 item 12).
   Role edits through the REST API replace the profile's `git` block as a whole: a client must send `git.lfs` again,
   or the profile is off.
 - **Upstream.** `git-lfs-authenticate` runs in a new session on the profile's existing SSH connection to the host (one

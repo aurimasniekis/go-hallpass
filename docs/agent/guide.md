@@ -69,7 +69,7 @@ ssh center help exec
 - When policy requires a reason and you gave none, the gateway prompts for it on a PTY. Without a PTY the command
   exits 90. Pass `--reason`.
 - A grant lasts from approval for its duration. Reconnecting never extends it. When it expires or is revoked, running
-  sessions end with exit 87 and a notice on stderr.
+  sessions end with exit 87 and a notice on stderr. If an operator edits the access profile of a running session so that it no longer allows what the session does (for example it removes a capability or narrows the repositories), the session ends the same way within about 5 seconds, with the notice `access ended (role_changed)`. Retrying runs under the new profile: it may be refused (exit 82) or need approval.
 - Unknown servers and servers you may not see give the same answer: exit 82, "not found or not permitted".
 
 ## Git and file transfer

@@ -121,6 +121,10 @@ destroys its credential.
 | Basic | `Authorization: Basic …` from a username and the secret |
 | Google service account | HallPass signs in as the service account and sends short-lived access tokens for the scopes you list (default `cloud-platform`) |
 
+### Editing a profile
+
+The rules, the `api` capability and the credential are checked for each request; the profile list the gateway keeps is at most 2 seconds old, and a role edit drops it at once. A request already in flight finishes under the rules it was admitted with. When an edit removes `api` from a profile, that profile's tunnel channel ends within 5 seconds. Its requests still waiting for a response get HTTP 503 with `access_ended`, and the other profiles on the same tunnel keep working. A response already streaming is cut off, which closes the tunnel's connection for every profile on it. A host removed from the API target is refused on the next request, within 2 seconds.
+
 ## Examples
 
 ### GitHub
