@@ -103,7 +103,7 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 
 ## Git LFS (R-18)
 
-The gateway wiring, limits and recording are implemented (unreleased, not externally verified). An access profile uses
+The gateway wiring, limits, recording, web console and REST API are implemented and tested, and the feature was verified against GitHub (ADR-0065; [evidence](../evidence/r18-lfs-github-2026-12-04.md)). An access profile uses
 Git LFS only when its `git.lfs.enabled` is true (`download` needs git-read, `upload` git-write); a git remote may list
 the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`). Both are set in the web console (the profile form and the git remote's **Git LFS hosts** card) or through the REST API
 (the fields are in the OpenAPI schema); the Terraform provider follows separately. How-to:
@@ -111,7 +111,9 @@ the LFS and storage host names it allows (`lfs.hosts`, exact names or `*.domain`
 is off unless it sets `git.lfs.enabled: true` explicitly, so agents get exit 82 for `git-lfs-transfer` on every
 profile that has not opted in. Set `git.lfs.enabled: false` to keep the clearer "not supported" answer.
 `git.lfs.max_batches_per_channel` (default 64, 1–10000; a profile may only lower it with `git.lfs.max_batches`) bounds the
-batch commands of one channel, since each is an authenticated call to the host; further batches get status 429. Design and limits:
+batch commands of one channel, since each is an authenticated call to the host; further batches get status 429.
+
+**Concurrency.** git-lfs runs 8 concurrent transfers by default, each a `git-lfs-transfer` channel that counts against the role's `max_concurrent_per_agent` (default 2, `internal/inventory/roles.go`) next to the push's own channel. Without a change a push fails with `concurrency limit reached for this role`. Agents should run `git config lfs.concurrenttransfers 1`, or raise `max_concurrent_per_agent` (it must not exceed `max_concurrent`) on roles that use LFS. Design and limits:
 [security/git-lfs.md](../security/git-lfs.md).
 
 ## Thin-push base fetch (R-17)

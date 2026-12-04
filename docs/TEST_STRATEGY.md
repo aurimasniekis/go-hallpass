@@ -421,6 +421,22 @@ R-17 is a review item, not a GOAL.md requirement, so these rows have no HP-ID. T
 | Metrics | `hallpass_git_base_fetch_*` in `internal/obs/metrics` tests | U |
 | External verification against a hosted git service | none recorded in `docs/evidence/` | — |
 
+#### R-18 — Git LFS through git remotes (ADR-0065; `internal/gitproto/lfs`, `internal/sshproxy`, `internal/app`)
+
+R-18 is a review item, not a GOAL.md requirement, so these rows have no HP-ID. The design and the task split are in [security/git-lfs.md](security/git-lfs.md) §4 and §6. Layer codes as in §2.
+
+| Area | Tests | Layers |
+|---|---|---|
+| Agent-side protocol server, bounded parsers | package tests in `internal/gitproto/lfs`, `TestRealGitLFS` (real git-lfs 3), fuzz targets for the pkt-line reader | U, I, Z |
+| Upstream client: authenticate, batch, tokens, redirects, egress guard, DNS rebinding | package tests in `internal/gitproto/lfs/upstream` against `lfstest`; fuzz targets for the batch and authenticate parsers; the `git-lfs-authenticate` path allowlist (`authCommand`) | U, I, Z |
+| End to end with real git-lfs (push, clone, access, limits, revocation) | `TestGatewayGitLFSEndToEnd`, `TestGatewayGitLFSAccess`, `TestGatewayGitLFSChannelByteLimit`, `TestGatewayGitLFSRevocationMidTransfer`, `TestGatewayGitLFSIdleTimeout`, `TestGatewayGitLFSDownloadFailures`, `TestGatewayGitLFSBatchCap` (`internal/app/git_lfs_e2e_test.go`) | I |
+| Security cases (T5a): other repository, object size limit, OID mismatch, SSRF hrefs, redirects, DNS rebinding, event keys, read-only push | `TestGatewayGitLFSOtherRepository`, `…MaxObjectBytes`, `…ObjectMismatch`, `…SSRFHrefs`, `…Redirects`, `…DNSRebinding`, `…BatchEventKeys`, `…ReadOnlyPushRealClient` (`internal/app/git_lfs_e2e_security_test.go`) | I |
+| REST API and profile rules | `TestGitLFSAPI` and the `git.lfs` cases in `internal/inventory` | U, I |
+| Metrics and events | `hallpass_git_lfs_*` in `internal/obs/metrics` tests, timeline checks in the e2e tests | U, I |
+| External verification against a hosted git service (T5b) | [evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md): push with a write deploy key, clone with a read-only key, refused upload, recorded events, against GitHub (**externally verified**; other hosts, revocation and size limits on a hosted service not run) | — |
+
+The end-to-end tests fail instead of skipping when `CI` is set and `git-lfs` is missing.
+
 ### 3.1 Brief §23 coverage map
 
 | Brief test topic | Requirements |

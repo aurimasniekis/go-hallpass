@@ -162,6 +162,11 @@ denied unless listed in `git.lfs.allow_special_cidrs`), separately from `egress.
   the profile's login key must be allowed to use LFS there. A read-only deploy key on GitHub can download but not
   upload.
 - File locking is not supported; git-lfs prints that and carries on.
+- **Concurrency.** git-lfs runs 8 concurrent transfers by default, and each is a `git-lfs-transfer` channel that counts
+  against the role's `max_concurrent_per_agent` (default 2) next to the push's own `git-receive-pack` channel. Without a
+  change, pushes of several objects fail with `concurrency limit reached for this role` (seen against GitHub). Either have
+  agents run `git config lfs.concurrenttransfers 1` (at most the role limit minus one for a push), or raise
+  `max_concurrent_per_agent` (and `max_concurrent` if needed) on the roles that use LFS.
 - Editing a profile affects new channels only; a channel that is already open continues until its grant ends.
 - Through the REST API, a role edit replaces the whole `git` block, so send `git.lfs` again or the profile turns off.
   The web form keeps it (and every other git field) when you save.
