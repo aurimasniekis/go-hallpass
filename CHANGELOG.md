@@ -16,9 +16,12 @@ agent JSON schemas, the recording format and the database schema).
   channels for other access profiles keep running; a request of the ended channel that is in flight is cancelled and
   answered with the usual "access ended" response. Triggers that concern the whole agent (a revoked key, lockdown, a
   disabled agent) still end every channel of the tunnel.
+- Docs: the API descriptions of role edits and the `help exit-codes` text for exit 87 now match ADR-0067: a role edit that
+  changes a running channel ends it within 5 s (not only new channels), and exit 87 covers lockdown and `role_changed`.
 
 ### Fixed
 
+- A termination arriving while a channel registers with the enforcer can no longer race the channel close when registration fails (exec and Git LFS).
 - API tunnels: when a response is cut mid-body the tunnel's connection closes, and the channels of the other access
   profiles are now recorded with the close reason `response_aborted` instead of `client_closed`.
 - API tunnels: a streamed response whose access ended could, rarely, reach the agent as a complete response when the

@@ -43,7 +43,7 @@ var exitCodes = []struct {
 	{ExitExpired, "expired", "Request expired before a decision."},
 	{ExitCanceled, "canceled", "Request canceled."},
 	{ExitWaitTimeout, "wait_timeout", "Still pending after the wait timeout."},
-	{ExitAccessEnded, "access_ended", "Grant expired, revoked or disabled, or its access profile changed, during or before activity."},
+	{ExitAccessEnded, "access_ended", "Grant expired, revoked or disabled before or during the activity; lockdown; or the access profile changed before or during the activity (a running activity gets the notice 'access ended (role_changed)')."},
 	{ExitDestinationUnavailable, "destination_unavailable", "Destination dial, host-key verification or authentication failed."},
 	{ExitLimitExceeded, "limit_exceeded", "Rate limit, concurrency limit or too many pending requests."},
 	{ExitInputRequired, "input_required", "Required input missing without a PTY."},

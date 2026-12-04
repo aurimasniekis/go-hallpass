@@ -2618,6 +2618,8 @@ components:
         What an access profile on a git remote covers. Repository patterns match the repository path without ".git",
         case-insensitively: * matches within one segment, ** across segments, ? one character, {a,b} alternatives.
         Push rules apply with the git-write capability; branch and tag patterns are relative to refs/heads/ and refs/tags/.
+        A role edit that removes or changes what a running git channel uses ends it within 5 seconds; cosmetic edits
+        end nothing (ADR-0067).
       required: [repos]
       properties:
         repos: {type: array, items: {type: string}}
@@ -2646,8 +2648,9 @@ components:
         Git LFS settings of an access profile (ADR-0065). Git LFS is off for a profile unless it sets enabled to true:
         an omitted block, an omitted enabled and enabled false all mean off, and a profile never gains LFS without
         this explicit opt-in. With it, git-read allows LFS downloads and git-write allows LFS uploads. The gateway's
-        own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. Role edits apply
-        to new channels; channels that are already open continue until their grant ends.
+        own switch (git.lfs.enabled in the configuration) can still turn LFS off for every profile. A role edit that
+        removes or changes what a running LFS channel uses (the opt-in, git-read or git-write, a repository pattern,
+        remote_user or the LFS limits) ends that channel within 5 seconds; cosmetic edits end nothing (ADR-0067).
       properties:
         enabled: {type: boolean, description: "Opt this profile into Git LFS. Absent means false."}
         max_object_bytes:
