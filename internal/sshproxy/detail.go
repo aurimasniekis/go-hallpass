@@ -76,6 +76,18 @@ func isAuthError(err error) bool {
 	return errors.As(err, &se) || strings.Contains(err.Error(), "unable to authenticate")
 }
 
+// roleEnd adds the classified detail and the role version of a role_changed end to res (ADR-0067 item 11). The agent is
+// told only the reason; the detail is for the timeline.
+func roleEnd(res *Result, live *access.Live) {
+	if res.Reason != access.ReasonRoleChanged {
+		return
+	}
+	if re, ok := live.EndDetail(); ok {
+		res.Detail = re.Detail
+		res.Data = map[string]any{"role_id": re.RoleID, "role_version": re.RoleVersion}
+	}
+}
+
 // terminationDetail describes why the gateway ended an active channel.
 func terminationDetail(reason string) string {
 	switch reason {

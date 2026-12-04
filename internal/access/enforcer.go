@@ -30,6 +30,9 @@ type Live struct {
 	// Terminate ends the channel; it must return promptly (run any blocking work in its own goroutine) and be
 	// idempotent. reason is one of the Reason* constants. For ReasonRoleChanged, EndDetail tells why.
 	Terminate func(reason string)
+	// OnRoleChanged, when set, is called (outside the enforcer mutex, promptly) when a newer version of the channel's
+	// role is known, before its re-check pass. The API proxy drops its cached access profiles in it.
+	OnRoleChanged func()
 
 	// RoleID and RoleVersion are the channel's role and the server_roles.version read when it was registered;
 	// Input is the RegisterInput it was registered with and Settings the fingerprint of the role settings it runs under

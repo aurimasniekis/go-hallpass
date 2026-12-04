@@ -62,7 +62,7 @@ type Options struct {
 // sequentially); its state is also guarded for concurrent use.
 type Client struct {
 	o         Options
-	policy    urlPolicy
+	policy    atomic.Pointer[urlPolicy] // lfs.hosts; SetHosts replaces it
 	transport *http.Transport
 	http      *http.Client
 
@@ -105,7 +105,8 @@ func New(o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{o: o, policy: p, objs: map[string]*entry{}}
+	c := &Client{o: o, objs: map[string]*entry{}}
+	c.policy.Store(&p)
 	c.transport = &http.Transport{
 		// Never an environment proxy: LFS hosts are dialed directly, through the egress policy.
 		Proxy:                  nil,
@@ -124,6 +125,20 @@ func New(o Options) (*Client, error) {
 	return c, nil
 }
 
+// pol returns the current URL policy.
+func (c *Client) pol() urlPolicy { return *c.policy.Load() }
+
+// SetHosts replaces the LFS host list (the git remote's lfs.hosts) for the requests that follow: a request already
+// in flight keeps the list it was checked with. It fails, changing nothing, on an invalid pattern.
+func (c *Client) SetHosts(hosts []string) error {
+	p, err := newURLPolicy(hosts)
+	if err != nil {
+		return err
+	}
+	c.policy.Store(&p)
+	return nil
+}
+
 // Close releases idle connections.
 func (c *Client) Close() { c.transport.CloseIdleConnections() }
 
@@ -131,7 +146,7 @@ func (c *Client) Close() { c.transport.CloseIdleConnections() }
 // the checked one (the check is on the dialed IP: DNS rebinding cannot move the connection).
 func (c *Client) dial(ctx context.Context, _, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port != "443" || !validHostname(host) || !c.policy.allowed(host) {
+	if err != nil || port != "443" || !validHostname(host) || !c.pol().allowed(host) {
 		return nil, fail(502, nil, "%s", errBadURL)
 	}
 	conn, err := c.o.Guard.Dial(ctx, host, c.o.DialPort)
@@ -162,7 +177,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 		return fail(502, nil, "the LFS host redirected an upload")
 	}
 	req.Header.Del("Referer")
-	host, err := c.policy.check(req.URL)
+	host, err := c.pol().check(req.URL)
 	if err != nil {
 		return err
 	}
@@ -180,7 +195,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 // send makes one request to u (a URL of t's host) with t's host-issued headers.
 func (c *Client) send(ctx context.Context, method string, t *target, u *url.URL, body io.Reader, length int64,
 	set func(http.Header)) (*http.Response, error) {
-	if _, err := c.policy.check(u); err != nil {
+	if _, err := c.pol().check(u); err != nil {
 		return nil, err
 	}
 	if !strings.EqualFold(u.Hostname(), t.host) {
@@ -335,7 +350,7 @@ func (c *Client) batch(ctx context.Context, ref string, objs []lfs.Object) (map[
 		if code != http.StatusOK {
 			return nil, hostStatus("batch", code)
 		}
-		return parseBatchResponse(data, c.o.Operation, objs, c.policy, c.o.Clock.Now())
+		return parseBatchResponse(data, c.o.Operation, objs, c.pol(), c.o.Clock.Now())
 	}
 }
 

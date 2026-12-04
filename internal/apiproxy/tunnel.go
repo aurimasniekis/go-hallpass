@@ -19,6 +19,7 @@ import (
 
 	"github.com/aurimasniekis/go-hallpass/internal/access"
 	"github.com/aurimasniekis/go-hallpass/internal/apirules"
+	"github.com/aurimasniekis/go-hallpass/internal/apperr"
 	"github.com/aurimasniekis/go-hallpass/internal/inventory"
 	"github.com/aurimasniekis/go-hallpass/internal/obs"
 	"github.com/aurimasniekis/go-hallpass/internal/policy"
@@ -41,20 +42,29 @@ type tunnel struct {
 	// agentSession is the agent session the tunnel's requests and grants belong to ("" = shared default).
 	agentSession string
 
-	mu        sync.Mutex
-	chans     map[string]*tunnelChannel // grant ID → channel
-	cands     []candidate
-	candsAt   time.Time
-	endReason string
-	closed    bool
+	mu      sync.Mutex
+	chans   map[string]*tunnelChannel // grant ID → channel
+	cands   []candidate
+	candsAt time.Time
+	candGen uint64 // bumped by dropCandidates: a fill that read the profiles before a drop must not store them
+	closed  bool
 }
 
-// tunnelChannel is the channel record of a grant used by the tunnel.
+// tunnelChannel is the channel record of a grant used by the tunnel. Its requests run under ctx, so ending the channel
+// (the enforcer's per-channel terminate) cancels them without touching the tunnel or the channels of other grants.
 type tunnelChannel struct {
-	reg                *access.ChannelReg
-	requests, refused  int
-	bytesIn, bytesOut  int64
-	registeredWithLive bool
+	reg    *access.ChannelReg
+	grant  string
+	live   *access.Live
+	ctx    context.Context
+	cancel context.CancelFunc
+	// The fields below are guarded by tunnel.mu.
+	requests, refused int
+	bytesIn, bytesOut int64
+	registered        bool // in the enforcer
+	inserted          bool // in tunnel.chans: its record is closed by endChannel or tunnel.close
+	ended             bool // endChannel or tunnel.close took over closing the record
+	endReason         string
 }
 
 // candidate is an access profile the agent can use on the target.
@@ -75,20 +85,55 @@ func (c candidate) rank() int {
 	return 2
 }
 
-// kill ends the tunnel because access ended (enforcer) — at most once.
-func (t *tunnel) kill(reason string) {
+// dropCandidates forgets the cached access profiles, so the next request reads them again (a role of the tunnel
+// changed, ADR-0067 item 9).
+func (t *tunnel) dropCandidates() {
 	t.mu.Lock()
-	if t.endReason == "" {
-		t.endReason = reason
-	}
+	t.cands = nil
+	t.candGen++
 	t.mu.Unlock()
-	t.cancel()
-	if t.closeRaw != nil {
-		t.closeRaw()
+}
+
+// endChannel is a channel's Live.Terminate (the enforcer ended its grant, key, role...): it cancels the requests of
+// that channel and records its end. The tunnel and the channels of other grants keep running: a tunnel whose channels
+// all ended has no access and opens a channel again only through a new grant check. It is idempotent.
+func (t *tunnel) endChannel(ch *tunnelChannel, reason string) {
+	t.mu.Lock()
+	if ch.ended {
+		t.mu.Unlock()
+		return
+	}
+	ch.ended, ch.endReason = true, reason
+	if t.chans[ch.grant] == ch {
+		delete(t.chans, ch.grant)
+	}
+	record := ch.inserted
+	t.mu.Unlock()
+	ch.cancel()
+	if record { // otherwise t.channel is still setting it up and closes the record itself
+		t.closeRecord(context.WithoutCancel(t.ctx), ch)
 	}
 }
 
-// close records the end of every channel the tunnel used.
+// closeRecord records the end of a channel the tunnel no longer tracks (ended by endChannel or by close).
+func (t *tunnel) closeRecord(ctx context.Context, ch *tunnelChannel) {
+	t.mu.Lock()
+	reason := cmp.Or(ch.endReason, "client_closed")
+	registered := ch.registered
+	data := map[string]any{"api_host": t.host, "requests": ch.requests, "refused": ch.refused, "bytes_in": ch.bytesIn, "bytes_out": ch.bytesOut}
+	t.mu.Unlock()
+	ci := access.CloseInfo{Reason: reason, Data: data}
+	if re, ok := ch.live.EndDetail(); ok && reason == access.ReasonRoleChanged {
+		ci.Detail = re.Detail
+		data["role_id"], data["role_version"] = re.RoleID, re.RoleVersion
+	}
+	if registered {
+		t.p.o.Enforcer.Unregister(ch.reg.ChannelID)
+	}
+	_ = t.p.o.Access.CloseChannel(ctx, ch.reg, ci)
+}
+
+// close records the end of every channel the tunnel still tracks.
 func (t *tunnel) close(ctx context.Context) {
 	t.mu.Lock()
 	if t.closed {
@@ -96,8 +141,13 @@ func (t *tunnel) close(ctx context.Context) {
 		return
 	}
 	t.closed = true
-	reason := cmp.Or(t.endReason, "client_closed")
-	chans := t.chans
+	var chans []*tunnelChannel
+	for _, ch := range t.chans {
+		if !ch.ended {
+			ch.ended = true
+			chans = append(chans, ch)
+		}
+	}
 	t.mu.Unlock()
 	t.cancel()
 	if t.closeRaw != nil {
@@ -105,16 +155,16 @@ func (t *tunnel) close(ctx context.Context) {
 	}
 	ctx = context.WithoutCancel(ctx)
 	for _, ch := range chans {
-		if ch.registeredWithLive {
-			t.p.o.Enforcer.Unregister(ch.reg.ChannelID)
-		}
-		_ = t.p.o.Access.CloseChannel(ctx, ch.reg, access.CloseInfo{Reason: reason, Data: map[string]any{
-			"api_host": t.host, "requests": ch.requests, "refused": ch.refused, "bytes_in": ch.bytesIn, "bytes_out": ch.bytesOut}})
+		ch.cancel()
+		t.closeRecord(ctx, ch)
 	}
 }
 
 // candidates returns the agent's usable access profiles on the target, refreshed every candidateTTL.
 func (t *tunnel) candidates(ctx context.Context, fresh bool) ([]candidate, error) {
+	t.mu.Lock()
+	gen := t.candGen
+	t.mu.Unlock()
 	now := t.p.o.Clock.Now()
 	t.mu.Lock()
 	if !fresh && t.cands != nil && now.Sub(t.candsAt) < candidateTTL {
@@ -128,6 +178,17 @@ func (t *tunnel) candidates(ctx context.Context, fresh bool) ([]candidate, error
 	}
 	vs, err := snap.ResolveServer(t.cl.AgentID, t.srv.Alias)
 	if err != nil || vs.Server.ID != t.srv.ID {
+		return nil, policy.ErrNotFoundOrForbidden
+	}
+	// The tunnel's host was fixed at CONNECT: the target must still be enabled and cover it (R-19 (d), the predicate of
+	// target()), or the profile's credential would keep going to a host that was removed from the target.
+	srv, err := t.p.o.Inventory.GetServer(ctx, t.srv.ID)
+	if apperr.CodeOf(err) == apperr.CodeNotFound {
+		return nil, policy.ErrNotFoundOrForbidden
+	} else if err != nil {
+		return nil, err
+	}
+	if !coversHost(srv, t.host) {
 		return nil, policy.ErrNotFoundOrForbidden
 	}
 	grants, err := t.p.o.Access.ActiveGrantsForAgent(ctx, t.cl.AgentID, t.agentSession)
@@ -162,7 +223,9 @@ func (t *tunnel) candidates(ctx context.Context, fresh bool) ([]candidate, error
 		return cmp.Or(cmp.Compare(a.rank(), b.rank()), cmp.Compare(a.role.Alias, b.role.Alias))
 	})
 	t.mu.Lock()
-	t.cands, t.candsAt = out, now
+	if t.candGen == gen { // a role changed while this list was read: the next request reads it again
+		t.cands, t.candsAt = out, now
+	}
 	t.mu.Unlock()
 	return out, nil
 }
@@ -355,45 +418,92 @@ func (t *tunnel) fileRequest(ctx context.Context, c candidate, rq apirules.Reque
 }
 
 // channel returns the tunnel's channel record for a grant, registering it (and the enforcer hook) on first use.
+// The tunnel's lock is not held while the channel registers: Enforcer.Register can wait for a role re-check
+// (up to RecheckBudget), and the tunnel's other requests and its termination must not queue behind it.
 func (t *tunnel) channel(ctx context.Context, g *access.Grant, cred *Credential) (*tunnelChannel, error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
 		return nil, access.ErrAccessEnded
 	}
 	if ch := t.chans[g.ID]; ch != nil {
+		t.mu.Unlock()
 		return ch, nil
 	}
-	reg, err := t.p.o.Access.RegisterChannel(ctx, access.RegisterInput{ConnectionID: t.cl.ConnectionID, AgentID: t.cl.AgentID,
-		KeyID: t.cl.KeyID, GrantID: g.ID, Kind: access.KindExec, APIHost: t.host, AgentSession: t.agentSession})
+	t.mu.Unlock()
+	in := access.RegisterInput{ConnectionID: t.cl.ConnectionID, AgentID: t.cl.AgentID,
+		KeyID: t.cl.KeyID, GrantID: g.ID, Kind: access.KindExec, APIHost: t.host, AgentSession: t.agentSession}
+	reg, err := t.p.o.Access.RegisterChannel(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	ch := &tunnelChannel{reg: reg}
-	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: t.cl.ConnectionID, AgentID: t.cl.AgentID, KeyID: t.cl.KeyID,
-		GrantID: g.ID, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.kill}
-	if err := t.p.o.Enforcer.Register(ctx, live); err != nil {
+	cctx, cancel := context.WithCancel(t.ctx)
+	ch := &tunnelChannel{reg: reg, grant: g.ID, ctx: cctx, cancel: cancel}
+	ch.live = &access.Live{ChannelID: reg.ChannelID, ConnectionID: t.cl.ConnectionID, AgentID: t.cl.AgentID, KeyID: t.cl.KeyID,
+		GrantID: g.ID, ExpiresAt: reg.Grant.ExpiresAt, Terminate: func(reason string) { t.endChannel(ch, reason) }, //nolint:contextcheck // a termination callback has no request context
+		OnRoleChanged: t.dropCandidates}
+	reg.FillLive(ch.live, in)
+	abandon := func(err error) (*tunnelChannel, error) {
+		cancel()
+		t.mu.Lock()
+		registered := ch.registered
+		t.mu.Unlock()
+		if registered {
+			t.p.o.Enforcer.Unregister(reg.ChannelID)
+		}
 		_ = t.p.o.Access.CloseChannel(context.WithoutCancel(ctx), reg, access.CloseInfo{Failed: true, Reason: "access_ended"})
 		return nil, err
 	}
-	ch.registeredWithLive = true
+	if err := t.p.o.Enforcer.Register(ctx, ch.live); err != nil {
+		return abandon(err)
+	}
+	t.mu.Lock()
+	ch.registered = true
+	t.mu.Unlock()
 	data := map[string]any{"api_host": t.host, "api_target": t.srv.Alias}
 	if t.command != "" {
 		data["command"] = t.command
 	}
 	if err := t.p.o.Access.ActivateChannel(ctx, reg, cred.Ref(), data); err != nil {
-		t.p.o.Enforcer.Unregister(reg.ChannelID)
-		_ = t.p.o.Access.CloseChannel(context.WithoutCancel(ctx), reg, access.CloseInfo{Failed: true, Reason: "access_ended"})
-		return nil, err
+		return abandon(err)
 	}
+	t.mu.Lock()
+	switch {
+	case ch.ended:
+		// The enforcer ended the channel while it was being set up: it left the record to us.
+		t.mu.Unlock()
+		t.closeRecord(context.WithoutCancel(ctx), ch)
+		return nil, access.ErrAccessEnded
+	case t.closed:
+		ch.ended = true
+		t.mu.Unlock()
+		return abandon(access.ErrAccessEnded)
+	case t.chans[g.ID] != nil:
+		// Another request of the tunnel registered a channel for this grant first: keep that one.
+		other := t.chans[g.ID]
+		ch.ended = true
+		t.mu.Unlock()
+		_, _ = abandon(nil)
+		return other, nil
+	}
+	ch.inserted = true
 	t.chans[g.ID] = ch
+	t.mu.Unlock()
 	return ch, nil
 }
 
 // forward sends the request upstream with the profile's credential and streams the response back.
 func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQuery string, cred *secretCredential, ch *tunnelChannel,
 	ev map[string]any, start time.Time) {
-	ctx := r.Context()
+	// The request runs under its channel's context too: ending the channel cancels it (and only it, not the tunnel).
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(ch.ctx, cancel)() //nolint:contextcheck // the channel's context only cancels this request
+	if ch.ctx.Err() != nil {
+		t.record(ctx, ch, ev, start, 0, 0, http.StatusServiceUnavailable, "access_ended")
+		t.respondError(w, http.StatusServiceUnavailable, "access_ended", "the request was canceled")
+		return
+	}
 	// The path goes upstream exactly as the agent escaped it, the form the rules were checked against.
 	u := &url.URL{Scheme: "https", Host: t.host, RawPath: rawPath, RawQuery: rawQuery}
 	u.Path, _ = url.PathUnescape(rawPath)
@@ -444,8 +554,16 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	removeHop(h)
 	h.Del("Alt-Svc") // keep clients on this tunnel
 	w.WriteHeader(resp.StatusCode)
-	n, _ := copyFlush(w, resp.Body)
+	n, err := copyFlush(w, resp.Body)
+	if err != nil {
+		// The body was cut (the channel ended, the upstream failed, the agent left): the agent must see a broken
+		// response, not a body that ends cleanly, and the timeline must not show a complete one.
+		ev["aborted"] = true
+	}
 	t.record(ctx, ch, ev, start, in.n, n, resp.StatusCode, "")
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // record appends the request to the timeline of the grant's session and updates the channel counters.
