@@ -191,7 +191,7 @@ func TestEnforcerRevocationBound(t *testing.T) {
 	defer cancel()
 	go e.Run(ctx)
 	rec := newRecorder()
-	must(t, e.Register(rec.live(f, reg, conn, g.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, reg, conn, g.ExpiresAt)))
 	time.Sleep(20 * time.Millisecond)
 	start := time.Now()
 	_, err = f.svc.RevokeGrant(f.ctx, f.approver, g.ID, "")
@@ -202,7 +202,7 @@ func TestEnforcerRevocationBound(t *testing.T) {
 	if d := rec.at[reg.ChannelID].Sub(start); d > time.Second {
 		t.Fatalf("event-path termination took %s", d)
 	}
-	if err := e.Register(rec.live(f, &ChannelReg{ChannelID: "chn_late", Grant: g}, conn, g.ExpiresAt)); !errors.Is(err, ErrAccessEnded) {
+	if err := e.Register(context.Background(), rec.live(f, &ChannelReg{ChannelID: "chn_late", Grant: g}, conn, g.ExpiresAt)); !errors.Is(err, ErrAccessEnded) {
 		t.Fatal("registration after revocation accepted")
 	}
 }
@@ -219,7 +219,7 @@ func TestEnforcerReconcilesWithoutEvents(t *testing.T) {
 	defer cancel()
 	go e.Run(ctx)
 	rec := newRecorder()
-	must(t, e.Register(rec.live(f, reg, conn, g.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, reg, conn, g.ExpiresAt)))
 	_, err = f.agents.SetEnabled(f.ctx, admin, f.agent.ID, false, "")
 	must(t, err)
 	if reason := rec.wait(t, reg.ChannelID, EnforcementBound); reason != ReasonAgentDisabled {
@@ -238,7 +238,7 @@ func TestEnforcerExpiryAndKeyRevocation(t *testing.T) {
 	defer cancel()
 	go e.Run(ctx)
 	rec := newRecorder()
-	must(t, e.Register(rec.live(f, r1, conn, g.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, r1, conn, g.ExpiresAt)))
 	f.clk.Advance(15 * time.Minute)
 	if reason := rec.wait(t, r1.ChannelID, EnforcementBound); reason != ReasonExpired {
 		t.Fatalf("reason %q", reason)
@@ -248,7 +248,7 @@ func TestEnforcerExpiryAndKeyRevocation(t *testing.T) {
 	g2 := f.grant(time.Hour)
 	r2, err := f.register(conn, g2.ID, KindExec, false)
 	must(t, err)
-	must(t, e.Register(rec.live(f, r2, conn, g2.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, r2, conn, g2.ExpiresAt)))
 	_, err = f.agents.AddKey(f.ctx, admin, f.agent.ID, newKeyLine(t))
 	must(t, err)
 	_, err = f.agents.RevokeKey(f.ctx, admin, f.agent.ID, f.keyID, "")

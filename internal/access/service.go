@@ -68,6 +68,9 @@ type Service struct {
 
 	mu    sync.RWMutex
 	hooks []RequestHook
+
+	// recheckStep, if set (tests only), runs in RecheckLive after step 1 and after each batch, outside any transaction.
+	recheckStep func(step int)
 }
 
 // New returns an access service.
@@ -152,12 +155,8 @@ func (svc *Service) withPolicy(ctx context.Context, name string, fn func(tx *sto
 			return err
 		}
 		err = svc.s.W().TxNamed(ctx, name, func(tx *store.Tx) error {
-			ps, err := tx.Q.GetPolicyState(ctx)
-			if err != nil {
+			if err := samePolicy(ctx, tx.Q, snap); err != nil {
 				return err
-			}
-			if ps.Version != snap.Version || (ps.Lockdown == 1) != snap.Lockdown {
-				return errPolicyMoved
 			}
 			return fn(tx, snap)
 		})

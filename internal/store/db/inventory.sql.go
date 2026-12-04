@@ -1098,6 +1098,49 @@ func (q *Queries) RetireHostIdentity(ctx context.Context, arg RetireHostIdentity
 	return result.RowsAffected()
 }
 
+const rolesChangedAfter = `-- name: RolesChangedAfter :many
+SELECT id, version, updated_at FROM server_roles
+WHERE updated_at >= ?1 AND (updated_at > ?1 OR id > ?2)
+ORDER BY updated_at, id LIMIT ?3
+`
+
+type RolesChangedAfterParams struct {
+	AfterAt int64
+	AfterID string
+	Lim     int64
+}
+
+type RolesChangedAfterRow struct {
+	ID        string
+	Version   int64
+	UpdatedAt int64
+}
+
+// Keyset page over (updated_at, id) for the enforcer's role cursor (ADR-0067 item 4): every committed role change bumps
+// version and updated_at, so a role whose version is newer than the one the enforcer handled gets a re-check pass.
+func (q *Queries) RolesChangedAfter(ctx context.Context, arg RolesChangedAfterParams) ([]RolesChangedAfterRow, error) {
+	rows, err := q.db.QueryContext(ctx, rolesChangedAfter, arg.AfterAt, arg.AfterID, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RolesChangedAfterRow{}
+	for rows.Next() {
+		var i RolesChangedAfterRow
+		if err := rows.Scan(&i.ID, &i.Version, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setRoleAPIRules = `-- name: SetRoleAPIRules :exec
 UPDATE server_roles SET api_rules_json = ? WHERE id = ?
 `

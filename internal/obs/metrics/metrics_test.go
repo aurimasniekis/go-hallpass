@@ -38,6 +38,9 @@ func exercise(m *Metrics) {
 	m.SetGrantsActive(1)
 	m.EnforcerTerminated(EndOperator)
 	m.EnforcementLatency(300 * time.Millisecond)
+	m.EnforcerRoleRecheck(RecheckEvent, RecheckPass, 10*time.Millisecond)
+	m.SetEnforcerRecheckQueue(0)
+	m.EnforcerReconcileError()
 	m.RecordingWritten(5, 1024)
 	m.RecordingQueueAdd(4)
 	m.RecordingFailed(RecWrite)
@@ -115,6 +118,10 @@ func TestCatalogGolden(t *testing.T) {
 		"hallpass_access_grants_ended_total":                    "counter:reason",
 		"hallpass_enforcer_terminations_total":                  "counter:reason",
 		"hallpass_enforcer_latency_seconds":                     "histogram:",
+		"hallpass_enforcer_role_rechecks_total":                 "counter:result,trigger",
+		"hallpass_enforcer_role_recheck_duration_seconds":       "histogram:",
+		"hallpass_enforcer_role_recheck_queue":                  "gauge:",
+		"hallpass_enforcer_reconcile_errors_total":              "counter:",
 		"hallpass_recording_records_total":                      "counter:",
 		"hallpass_recording_bytes_total":                        "counter:",
 		"hallpass_recording_queue_depth":                        "gauge:",

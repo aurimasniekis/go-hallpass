@@ -1,6 +1,7 @@
 package access
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -107,7 +108,7 @@ func TestEnforcerMetrics(t *testing.T) {
 	must(t, err)
 	e := NewEnforcer(f.svc, f.bus, time.Hour) // ticks driven manually
 	rec := newRecorder()
-	must(t, e.Register(rec.live(f, r1, conn, g.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, r1, conn, g.ExpiresAt)))
 	f.clk.Advance(15*time.Minute + 2*time.Second)
 	e.expire(f.clk.Now())
 	if reason := rec.wait(t, r1.ChannelID, time.Second); reason != ReasonExpired {
@@ -130,14 +131,14 @@ func TestEnforcerMetrics(t *testing.T) {
 	g2 := f.grant(time.Hour)
 	r2, err := f.register(conn, g2.ID, KindShell, false)
 	must(t, err)
-	must(t, e.Register(rec.live(f, r2, conn, g2.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, r2, conn, g2.ExpiresAt)))
 	if !e.Terminate(r2.ChannelID, ReasonOperator) || e.Terminate(r2.ChannelID, ReasonOperator) {
 		t.Fatal("operator terminate")
 	}
 	must(t, f.svc.CloseChannel(f.ctx, r2, CloseInfo{Reason: ReasonOperator}))
 	r3, err := f.register(conn, g2.ID, KindShell, false)
 	must(t, err)
-	must(t, e.Register(rec.live(f, r3, conn, g2.ExpiresAt)))
+	must(t, e.Register(context.Background(), rec.live(f, r3, conn, g2.ExpiresAt)))
 	e.TerminateAll(ReasonShutdown)
 	if v := val(t, m, "hallpass_enforcer_terminations_total"); v != 3 {
 		t.Errorf("total terminations = %v", v)

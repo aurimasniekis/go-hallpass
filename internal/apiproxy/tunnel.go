@@ -372,7 +372,7 @@ func (t *tunnel) channel(ctx context.Context, g *access.Grant, cred *Credential)
 	ch := &tunnelChannel{reg: reg}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: t.cl.ConnectionID, AgentID: t.cl.AgentID, KeyID: t.cl.KeyID,
 		GrantID: g.ID, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.kill}
-	if err := t.p.o.Enforcer.Register(live); err != nil {
+	if err := t.p.o.Enforcer.Register(ctx, live); err != nil {
 		_ = t.p.o.Access.CloseChannel(context.WithoutCancel(ctx), reg, access.CloseInfo{Failed: true, Reason: "access_ended"})
 		return nil, err
 	}

@@ -21,7 +21,7 @@ const (
 	txMaxBackoff  = time.Second
 )
 
-// TxObserver receives the duration and final error of each write transaction.
+// TxObserver receives the duration and final error of each write transaction and named read transaction.
 type TxObserver func(name string, d time.Duration, err error)
 
 // Writer is the single write connection. All mutations go through Tx.

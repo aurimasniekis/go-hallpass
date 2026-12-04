@@ -270,7 +270,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
 		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
 	if p.o.Enforcer != nil {
-		if err := p.o.Enforcer.Register(live); err != nil {
+		if err := p.o.Enforcer.Register(ctx, live); err != nil {
 			return fail(CodeAccessEnded, "access ended", err)
 		}
 		defer p.o.Enforcer.Unregister(reg.ChannelID)

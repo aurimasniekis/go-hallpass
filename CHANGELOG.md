@@ -24,6 +24,20 @@ agent JSON schemas, the recording format and the database schema).
   an unknown one (exit 82, "repository not found or not permitted"). Live channels are still not re-checked when a
   profile is edited (ADR-0067, proposed).
 
+### Added
+
+- Enforcer core for ending live channels after a role or access profile edit (ADR-0067 T3, R-19). **Not active
+  yet:** the gateway does not yet give the enforcer the role of a live channel, and role edits do not yet publish the
+  `role.changed` event (both follow in ADR-0067 T4), so role edits still reach running channels only through their
+  grants. What is in place: a `role.changed` subscription and a role reconciliation cursor, a coalescing queue with
+  one re-check worker whose deadlines are counted from the edit (a pass that cannot finish within 2 s ends the
+  unchecked channels, fail closed), and a re-check that runs the same admission check as a new channel plus a
+  canonical fingerprint of the settings a running channel uses (an identical re-save ends nothing). Channels it ends
+  get the reason `role_changed`. New metrics: `hallpass_enforcer_role_rechecks_total`,
+  `hallpass_enforcer_role_recheck_duration_seconds`, `hallpass_enforcer_role_recheck_queue` and
+  `hallpass_enforcer_reconcile_errors_total` (failed reconciliation passes of every enforcer cursor).
+- Database: migration 0035 adds an index on `server_roles (updated_at, id)` for the role cursor.
+
 ## [0.9.0] - 2026-12-04
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

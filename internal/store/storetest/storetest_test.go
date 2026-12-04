@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aurimasniekis/go-hallpass/internal/store"
+	"github.com/aurimasniekis/go-hallpass/internal/store/db"
 )
 
 // recorder captures Errorf so a test can assert whether the HP-DB-004 guard fires.
@@ -65,6 +67,35 @@ func TestSlowTransactionWithShortStallStillFails(t *testing.T) {
 	busyTx(t, s, 250*time.Millisecond, func() { hb.inject(120 * time.Millisecond) })
 	if n := rec.count(); n != 1 {
 		t.Fatalf("slow transaction reported %d times, want 1: %q", n, rec.errs)
+	}
+}
+
+// HP-DB-004 covers read transactions too (ADR-0067 item 7): a slow named read transaction fails the guard, a short
+// one passes.
+func TestSlowReadTransactionFails(t *testing.T) {
+	withBudget(t, 100*time.Millisecond)
+	rec := &recorder{TB: t}
+	s, _ := open(rec)
+	read := func(work time.Duration) {
+		err := s.ReadTxNamed(context.Background(), "test.read", func(q *db.Queries) error {
+			if _, err := q.GetPolicyState(context.Background()); err != nil {
+				return err
+			}
+			for start := time.Now(); time.Since(start) < work; {
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(0)
+	if n := rec.count(); n != 0 {
+		t.Fatalf("short read transaction reported: %q", rec.errs)
+	}
+	read(250 * time.Millisecond)
+	if n := rec.count(); n != 1 || !strings.Contains(rec.errs[0], "test.read") {
+		t.Fatalf("slow read transaction reported %d times, want 1: %q", n, rec.errs)
 	}
 }
 
