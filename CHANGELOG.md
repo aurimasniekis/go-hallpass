@@ -15,17 +15,17 @@ agent JSON schemas, the recording format and the database schema).
 This release makes role edits take effect on live work (ADR-0067, R-19): removing a capability or repository a running
 channel uses, or changing its remote user, recording or push settings, now ends that channel within 5 seconds instead of
 only affecting new ones. API tunnels also end per channel, so a grant that ends or a role that loses `api` no longer
-takes down the tunnel's other profiles.
+takes down the tunnel's other profiles unless one of its responses is still streaming (the client then reconnects).
 
 ### Added
 
-- Enforcer re-check of live channels after a role edit (ADR-0067 T3, R-19): a coalescing re-check worker whose
-  deadlines count from the edit (a pass that cannot finish within 2 s ends the unchecked channels, fail closed), the
-  same admission check as for a new channel, a canonical fingerprint of the settings a running channel uses (an
-  identical re-save ends nothing), and the end reason `role_changed`. New metrics:
+- Enforcer re-check of live channels after a role edit (ADR-0067 T3, R-19): a coalescing re-check worker whose deadlines
+  count from the edit (from its detection when the database cursor finds it) (a pass that cannot finish within 2 s ends
+  the unchecked channels, fail closed), the same admission check as for a new channel, a canonical fingerprint of the
+  settings a running channel uses (an identical re-save ends nothing), and the end reason `role_changed`. New metrics:
   `hallpass_enforcer_role_rechecks_total`, `hallpass_enforcer_role_recheck_duration_seconds`,
-  `hallpass_enforcer_role_recheck_queue` and `hallpass_enforcer_reconcile_errors_total` (failed reconciliation
-  passes of every enforcer cursor).
+  `hallpass_enforcer_role_recheck_queue` and `hallpass_enforcer_reconcile_errors_total` (failed reconciliation passes of
+  every enforcer cursor).
 - Database: migration 0035 adds an index on `server_roles (updated_at, id)` for the role cursor.
 
 ### Changed
@@ -40,14 +40,15 @@ takes down the tunnel's other profiles.
   its version and a `role_changed` detail (`role_changed_detail` in the close data), instead of only "access ended
   before the channel started". The agent still sees `access_ended` (exit 87).
 - API tunnels end per channel. A grant that ends or expires, or a role that loses the `api` capability, ends only the
-  tunnel channel of that access profile; the tunnel and its channels for other profiles keep working. A request of the
-  ended channel that is in flight is cancelled, and one still waiting for its response gets the usual "access ended"
-  response (HTTP 503 with `access_ended`, as a tunnel has no exit code). Triggers that concern the whole agent (a
-  revoked key, lockdown, a disabled agent) still end every channel of the tunnel.
-- API tunnels: a response that is already streaming when its access ends is cut off, never completed: a body that
-  ends after its request was cancelled is always aborted, so the agent sees a broken stream and the timeline records
-  the abort. Cutting a response closes the tunnel's connection, so the channels of the other access profiles end too,
-  are recorded with the close reason `response_aborted` (not `client_closed`), and the client reconnects.
+  tunnel channel of that access profile; the tunnel and its channels for other profiles keep working (except when a
+  response is cut, see below). A request of the ended channel that is in flight is cancelled, and one still waiting for
+  its response gets the usual "access ended" response (HTTP 503 with `access_ended`, as a tunnel has no exit code).
+  Triggers that concern the whole agent (a revoked key, lockdown, a disabled agent) still end every channel of the
+  tunnel.
+- API tunnels: a response that is already streaming when its access ends is cut off: a body that ends after its request
+  was cancelled is always aborted, never passed off as complete, so the agent sees a broken stream and the timeline
+  records the abort. Cutting a response closes the tunnel's connection, so the channels of the other access profiles end
+  too, are recorded with the close reason `response_aborted` (not `client_closed`), and the client reconnects.
 - Docs: the API descriptions of role edits and the `help exit-codes` text for exit 87 now match ADR-0067: a role edit
   that changes a running channel ends it within 5 s (not only new channels), and exit 87 covers lockdown and
   `role_changed`.
