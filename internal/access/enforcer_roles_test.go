@@ -775,3 +775,83 @@ func TestEnforcerRoleTombstones(t *testing.T) {
 		t.Fatal("index not cleaned up")
 	}
 }
+
+// ADR-0067 item 8: a channel Register refuses because of a role edit carries the role, the version the re-check read
+// and a detail (EndDetail), so the caller can attribute the refusal. Refusals that are not a role edit's doing carry none.
+func TestEnforcerRegisterRefusalAttribution(t *testing.T) {
+	passed := func(id string) *RecheckResult {
+		return &RecheckResult{RoleVersion: 2, Passed: []string{id}, Ended: map[string]string{}}
+	}
+	for _, tc := range []struct {
+		name    string
+		recheck func(e *Enforcer) func(context.Context, string, []LiveCheck) (*RecheckResult, error)
+		want    *RoleEnd // nil: no attribution
+	}{
+		{"capability removed", func(*Enforcer) func(context.Context, string, []LiveCheck) (*RecheckResult, error) {
+			return func(_ context.Context, _ string, c []LiveCheck) (*RecheckResult, error) {
+				return &RecheckResult{RoleVersion: 2, Ended: map[string]string{c[0].ChannelID: DetailCapabilityRemoved}}, nil
+			}
+		}, &RoleEnd{Detail: DetailCapabilityRemoved, RoleID: "rol_x", RoleVersion: 2}},
+		{"check failed with an error", func(*Enforcer) func(context.Context, string, []LiveCheck) (*RecheckResult, error) {
+			return func(context.Context, string, []LiveCheck) (*RecheckResult, error) { return nil, errors.New("db down") }
+		}, &RoleEnd{Detail: DetailCheckFailed, RoleID: "rol_x"}},
+		{"grant ended meanwhile", func(*Enforcer) func(context.Context, string, []LiveCheck) (*RecheckResult, error) {
+			return func(_ context.Context, _ string, c []LiveCheck) (*RecheckResult, error) {
+				return &RecheckResult{RoleVersion: 2, Ended: map[string]string{c[0].ChannelID: DetailAccessEnded}}, nil
+			}
+		}, nil},
+		{"role changed again", func(e *Enforcer) func(context.Context, string, []LiveCheck) (*RecheckResult, error) {
+			return func(_ context.Context, _ string, c []LiveCheck) (*RecheckResult, error) {
+				e.roleChanged("rol_x", 5, metrics.RecheckEvent, time.Now())
+				return passed(c[0].ChannelID), nil
+			}
+		}, &RoleEnd{Detail: DetailCheckFailed, RoleID: "rol_x", RoleVersion: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t)
+			e := NewEnforcer(f.svc, nil, time.Hour)
+			e.recheck = tc.recheck(e)
+			e.roleChanged("rol_x", 2, metrics.RecheckEvent, f.clk.Now())
+			l := newEndRec(time.Now).synthetic(f, "chn_a", "rol_x", 1)
+			if err := e.Register(context.Background(), l); !errors.Is(err, ErrAccessEnded) {
+				t.Fatalf("Register = %v, want ErrAccessEnded", err)
+			}
+			got, ok := l.EndDetail()
+			if tc.want == nil {
+				if ok {
+					t.Fatalf("EndDetail = %+v, want none", got)
+				}
+				return
+			}
+			if !ok || got != *tc.want {
+				t.Fatalf("EndDetail = %+v, %v; want %+v", got, ok, *tc.want)
+			}
+		})
+	}
+}
+
+// A re-check that cannot finish within the budget refuses the channel with check_failed.
+func TestEnforcerRegisterRefusalAttributionDeadline(t *testing.T) {
+	f := newFx(t)
+	e := NewEnforcer(f.svc, nil, time.Hour)
+	mono := newFakeMono()
+	e.mono = mono
+	entered := make(chan struct{})
+	e.recheck = func(ctx context.Context, _ string, _ []LiveCheck) (*RecheckResult, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	e.roleChanged("rol_x", 2, metrics.RecheckEvent, f.clk.Now())
+	l := newEndRec(mono.Now).synthetic(f, "chn_a", "rol_x", 1)
+	errc := make(chan error, 1)
+	go func() { errc <- e.Register(context.Background(), l) }()
+	<-entered
+	mono.Advance(RecheckBudget)
+	if err := <-errc; !errors.Is(err, ErrAccessEnded) {
+		t.Fatalf("Register = %v", err)
+	}
+	if got, ok := l.EndDetail(); !ok || got.Detail != DetailCheckFailed || got.RoleID != "rol_x" {
+		t.Fatalf("EndDetail = %+v, %v", got, ok)
+	}
+}
