@@ -204,6 +204,9 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	a.Agents.OnKeyRevoke(a.Access.KeyRevokedHook)
 	a.Inventory.OnDisable(a.Access.TargetDisabledHook)
 	a.Enforcer = access.NewEnforcer(a.Access, a.Bus, cfg.Access.EnforcementTick.D())
+	// Register checks each SSH channel's destination address against the egress guard, and a narrowing reload ends
+	// the channels it no longer allows (ADR-0069 §3).
+	a.Enforcer.SetEgress(a.Guard)
 	// Git LFS hosts are reached through their own public-only egress policy, like API hosts (ADR-0065 §3.2). The
 	// public guards track their (pooled HTTP) connections so a narrowing reload can close them; a.Guard stays
 	// untracked because SSH destination connections end only through the enforcer (ADR-0069 §3).

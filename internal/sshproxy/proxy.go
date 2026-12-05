@@ -365,7 +365,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		return fail(code, stage, err)
 	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
-		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate, Upstream: upstreamAddr(client)}
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {

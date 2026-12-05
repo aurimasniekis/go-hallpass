@@ -137,7 +137,7 @@ R-18 (ADR-0065). Recorded for `git-lfs-transfer` channels; `verify-object` comma
 | `hallpass_enforcer_reconcile_errors_total` | counter | – | Failed database reconciliation passes of the enforcer (grants, keys, credentials, roles). While it keeps rising, a change whose in-process event was also lost is not enforced: alert on it. |
 
 End reasons: `expired`, `operator`, `agent`, `policy_changed`, `agent_disabled`, `key_revoked`, `target_disabled`,
-`credential_revoked`, `lockdown`, `shutdown`, `recording_failed`, `idle`, `role_changed`, `other`.
+`credential_revoked`, `lockdown`, `shutdown`, `recording_failed`, `idle`, `role_changed`, `egress_changed`, `other`.
 
 ### Recording
 

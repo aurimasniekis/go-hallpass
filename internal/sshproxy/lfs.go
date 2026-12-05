@@ -277,7 +277,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		return fail(code, stage, err)
 	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
-		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate, Upstream: upstreamAddr(client)}
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {

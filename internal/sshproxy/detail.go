@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"syscall"
 
@@ -71,6 +72,20 @@ func dialDetail(err error) string {
 	return "destination connection failed"
 }
 
+// upstreamAddr is the peer address of a destination connection (access.Live.Upstream), or the zero Addr when it is not a
+// TCP address. Destination connections come from egress.Guard.Dial, so it is always one in practice.
+func upstreamAddr(c interface{ RemoteAddr() net.Addr }) netip.Addr {
+	ta, ok := c.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return netip.Addr{}
+	}
+	ip, ok := netip.AddrFromSlice(ta.IP)
+	if !ok {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
+}
+
 func isAuthError(err error) bool {
 	var se *ssh.ServerAuthError
 	return errors.As(err, &se) || strings.Contains(err.Error(), "unable to authenticate")
@@ -91,7 +106,14 @@ func roleEnd(res *Result, live *access.Live) {
 // openRefusal attributes a channel that Enforcer.Register refused because its role was edited while it was opening
 // (ADR-0067 item 8): the refusal keeps its failed_before_start reason and exit code, and its close data names the role,
 // the version the re-check read and the role_changed detail. The agent is not told more than before.
+//
+// A channel refused because the egress policy no longer allows its destination (a narrowing reload while it was
+// opening, ADR-0069 §3) is attributed the same way, with the egress_changed reason in its detail and no address.
 func openRefusal(res Result, live *access.Live) Result {
+	if live.EgressRefused() {
+		res.Detail = "egress policy changed while the channel was opening (" + access.ReasonEgressChanged + ")"
+		return res
+	}
 	if re, ok := live.EndDetail(); ok {
 		res.Detail = "role changed while the channel was opening (" + access.ReasonRoleChanged + ")"
 		res.Data = map[string]any{"role_changed_detail": re.Detail, "role_id": re.RoleID, "role_version": re.RoleVersion}
@@ -118,6 +140,8 @@ func terminationDetail(reason string) string {
 		return "grant revoked by an operator"
 	case access.ReasonAgentDisabled:
 		return "agent disabled"
+	case access.ReasonEgressChanged:
+		return "egress policy changed: the destination is no longer allowed"
 	}
 	return strings.ReplaceAll(reason, "_", " ")
 }
