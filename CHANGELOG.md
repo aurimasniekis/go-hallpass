@@ -7,6 +7,13 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- API proxy: a request in flight when its tunnel channel ends (role edit, revocation, expiry) is always answered with
+  `503 access_ended`. When the API's answer to the cancellation raced it, the proxy could close the tunnel connection
+  without any response, so the client saw EOF, and an HTTP client retried an idempotent request on a new tunnel (where
+  the policy refused it again). Response data the transport hands over after the cancellation is no longer forwarded.
+
 ## [0.11.0] - 2026-12-05
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
