@@ -120,6 +120,19 @@ R-18 (ADR-0065). Recorded for `git-lfs-transfer` channels; `verify-object` comma
 | `hallpass_git_lfs_objects_total` | counter | `operation` = `download`, `upload`, `other`; `result` = `ok`, `refused`, `mismatch`, `host_error`, `limit`, `timeout`, `aborted`, `other` | LFS object transfers by result. |
 | `hallpass_git_lfs_bytes_total` | counter | `operation`, `result` as above | Object bytes moved on the agent's side. |
 
+### Configuration reload
+
+ADR-0069. Each reload attempt counts once, whichever trigger started it (`SIGHUP`, `systemctl reload` or `hallpass reload`).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `hallpass_config_reloads_total` | counter | `result` = `applied`, `unchanged`, `rejected`, `refused` | Reload attempts by result. |
+| `hallpass_config_last_reload_successful` | gauge | none | `1` from start and after an applied or unchanged reload; `0` after a rejected or refused one. |
+| `hallpass_config_last_reload_timestamp_seconds` | gauge | none | Time of the last attempt; `0` if there was none. |
+| `hallpass_config_last_successful_reload_timestamp_seconds` | gauge | none | Time of the last applied or unchanged reload; `0` if there was none. |
+
+Channels that a narrowing ended count in `hallpass_enforcer_terminations_total{reason="egress_changed"}`.
+
 ### Access lifecycle and enforcement
 
 | Metric | Type | Labels | Meaning |
@@ -294,6 +307,11 @@ groups:
         expr: 1 - hallpass_storage_filesystem_avail_bytes / hallpass_storage_filesystem_size_bytes > 0.90
         for: 5m
         labels: {severity: critical}
+      - alert: HallpassConfigReloadFailing
+        expr: hallpass_config_last_reload_successful == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "The last egress configuration reload was rejected or refused; the previous lists stay in force (docs/operator/reload.md)"}
       - alert: HallpassStorageBusy
         expr: sum(rate(hallpass_store_tx_total{result="busy"}[5m])) > 0
         for: 10m

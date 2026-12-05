@@ -36,6 +36,7 @@ unauthenticated). Labels never contain IP addresses, agent or request IDs, paths
 | `hallpass_outbox_dead` | Chat notifications that could not be delivered. |
 | `hallpass_events_pending` | Events that are not reaching Pulse, when [publishing events](/operators/events) is on. |
 | `hallpass_backup_remote_last_success_timestamp_seconds` | Backups to object storage that stopped succeeding. |
+| `hallpass_config_last_reload_successful` | `0`: the last egress configuration reload was rejected. The previous lists stay in force; fix the file and reload. |
 | `hallpass_ssh_auth_failures_total` | Spikes in failed logins. |
 | `hallpass_storage_filesystem_avail_bytes` | Disk running out. |
 
