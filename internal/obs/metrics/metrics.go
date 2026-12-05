@@ -185,7 +185,8 @@ func New() *Metrics {
 	for _, r := range ReloadResults {
 		m.reloads.WithLabelValues(r)
 	}
-	m.reloadOK = f.gauge("config_last_reload_successful", "1 when the last configuration reload attempt applied or found no change, 0 when it was rejected or refused; unset until the first attempt.")
+	m.reloadOK = f.gauge("config_last_reload_successful", "1 when the last configuration reload attempt applied or found no change, 0 when it was rejected or refused; 1 from start, since no reload has failed.")
+	m.reloadOK.Set(1)
 	m.reloadAt = f.gauge("config_last_reload_timestamp_seconds", "Time of the last configuration reload attempt (Unix seconds); 0 if none.")
 	m.reloadOKAt = f.gauge("config_last_successful_reload_timestamp_seconds", "Time of the last successful configuration reload (Unix seconds); 0 if none.")
 	m.backupDuration = f.histogram("backup_remote_duration_seconds", "Remote backup run duration.", []float64{1, 5, 15, 60, 300, 900, 3600, 10800})

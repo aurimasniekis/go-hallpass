@@ -1916,7 +1916,8 @@
 - **Status:** **accepted** (operator decision 2026-12-05: "Recommended for all five", the five design questions
   (a)–(e) of the proposal, recorded as decisions below). Implementation: T1 (swappable guard in `internal/egress`: atomic policy, `Replace`,
   `Snapshot`, post-connect re-check, tracked connections with `Sweep`, `Diff`; the public LFS and API guards are
-  built with tracking) is implemented and unit-tested; nothing calls `Replace` yet, and T2–T7 are open. Revised after the
+  built with tracking), T2 (`config.LoadReload`) and T3 (`App.Reload`, `SIGHUP`, audit, metrics, status file) are implemented and
+  unit-tested; T4–T7 are open. Revised after the
   design review of PR #65. Review item R-20. **Security-related:** reload lets the egress lists change without a
   restart. The lists still come only from the configuration file (and the `HALLPASS_*` environment the process
   started with), so this relaxes no requirement and is not a "security-relevant change" in the sense of AGENTS.md.

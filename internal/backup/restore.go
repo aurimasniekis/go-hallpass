@@ -121,7 +121,7 @@ func prepareTarget(dataDir string, opts RestoreOptions, res *RestoreResult) erro
 	}
 	for _, e := range entries {
 		switch name := e.Name(); name {
-		case store.LockFile, store.ReloadStatusFile:
+		case store.LockFile, store.ReloadStatusFile, store.ReloadStatusFile + ".tmp":
 		case store.BackupsDir, store.RecordingsDir, store.QuarantineDir:
 			if !emptyDir(filepath.Join(dataDir, name)) {
 				found = append(found, name+"/")

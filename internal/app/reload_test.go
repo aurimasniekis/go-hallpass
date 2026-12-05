@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -342,16 +343,66 @@ func TestReloadBurstOfSignalsEndsInAtMostTwoReloads(t *testing.T) {
 func TestReloadSignalDuringDrainIsRefused(t *testing.T) {
 	sig := make(chan os.Signal, 1)
 	e := newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n", WithReloadSignals(sig))
-	stop := serveReloadEnv(t, e)
+	e.a.Cfg.Shutdown.DrainTimeout = config.Duration(30 * time.Second) // long: the held connection keeps Serve draining
+	ln, err := Listen(context.Background(), "127.0.0.1:0")
+	must(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.a.Serve(ctx, ln) }()
+	t.Cleanup(cancel)
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(t, err)
+	defer conn.Close()
+	waitReload(t, "serving", func() bool { return strings.Contains(e.log.String(), "hallpass serving") })
+	time.Sleep(300 * time.Millisecond) // let the server register the connection
 	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n")
-	e.a.reload.stopping.Store(true) // what Serve does when the listener stops, before the drain
+	cancel() // Serve stops listening and enters the drain with one open connection
+	waitReload(t, "the drain", func() bool { return strings.Contains(e.log.String(), "draining") })
 	sig <- os.Interrupt
 	waitReload(t, "the refused attempt", func() bool { return e.attempts() == 1 })
-	_ = stop()
 	if got := e.a.Guard.Snapshot().Allow; got[0].String() != "198.51.100.0/24" {
 		t.Fatalf("swapped during drain: %v", got)
 	}
 	if lines := e.auditLines(t, "config.reload_failed"); len(lines) != 1 || !strings.Contains(lines[0], "shutting_down") {
+		t.Fatalf("audit: %v", lines)
+	}
+	_ = conn.Close()
+	select {
+	case err := <-done:
+		_ = err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}
+
+func TestReloadGaugeStartsAtOne(t *testing.T) {
+	e := newReloadEnv(t, "")
+	if metricstest.Value(t, e.a.Metrics, "hallpass_config_last_reload_successful") != 1 {
+		t.Fatal("the gauge must read 1 before any reload, so an alert on == 0 stays quiet at start")
+	}
+	e.write(t, "egress:\n  allow_cidrs: [\"not a cidr\"]\n")
+	_, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	if err == nil || metricstest.Value(t, e.a.Metrics, "hallpass_config_last_reload_successful") != 0 {
+		t.Fatalf("a rejected reload must drop the gauge to 0: %v", err)
+	}
+}
+
+func TestReloadAuditCountsSourceAddressesAndDisabledAPIProxy(t *testing.T) {
+	e := newReloadEnv(t, "egress:\n  source_addresses: [\"203.0.113.1\", \"203.0.113.2\"]\napi_proxy:\n  enabled: false\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	if e.a.apiGuard != nil {
+		t.Fatal("api proxy should be disabled")
+	}
+	e.write(t, "egress:\n  source_addresses: [\"203.0.113.2\", \"203.0.113.3\"]\napi_proxy:\n  enabled: false\n  allow_cidrs: [\"203.0.113.0/24\", \"198.51.100.0/24\"]\n")
+	o, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	must(t, err)
+	if c := o.Counts["egress.source_addresses"]; c.Added != 1 || c.Removed != 1 {
+		t.Fatalf("source address counts: %+v", o.Counts)
+	}
+	if c := o.Counts["api_proxy.allow_cidrs"]; c.Added != 1 || c.Removed != 0 {
+		t.Fatalf("disabled api proxy counts: %+v", o.Counts)
+	}
+	lines := e.auditLines(t, "config.reloaded")
+	if len(lines) != 1 || !strings.Contains(lines[0], "egress.source_addresses") || !strings.Contains(lines[0], "api_proxy.allow_cidrs") {
 		t.Fatalf("audit: %v", lines)
 	}
 }

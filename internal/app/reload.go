@@ -238,6 +238,28 @@ func (a *App) reloadLocked(o *ReloadOutcome, sensitive map[string]any) {
 	}
 	if srcChanged {
 		ranges["source_addresses"] = map[string]any{"before": oldSrc, "after": newSrc}
+		added, removed := 0, 0
+		for _, s := range newSrc {
+			if !slices.Contains(oldSrc, s) {
+				added++
+			}
+		}
+		for _, s := range oldSrc {
+			if !slices.Contains(newSrc, s) {
+				removed++
+			}
+		}
+		o.Counts["egress.source_addresses"] = ListCount{added, removed}
+	}
+	if a.apiGuard == nil { // disabled: nothing to swap, but the lists are validated and their change is counted
+		oldL, err1 := egress.ParseLists(r.running.APIProxy.AllowCIDRs, r.running.APIProxy.AllowSpecialCIDRs)
+		newL, err2 := egress.ParseLists(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs)
+		if err1 == nil && err2 == nil {
+			if d := egress.Diff(oldL, newL); !d.Empty() {
+				o.Counts["api_proxy.allow_cidrs"] = ListCount{len(d.Allow.Added), len(d.Allow.Removed)}
+				o.Counts["api_proxy.allow_special_cidrs"] = ListCount{len(d.Special.Added), len(d.Special.Removed)}
+			}
+		}
 	}
 	if len(ranges) > 0 {
 		sensitive["ranges"] = ranges
@@ -354,7 +376,8 @@ func (a *App) writeReloadStatus(state string) {
 	}
 	final := a.Store.Path(store.ReloadStatusFile)
 	tmp := final + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := writeSynced(tmp, b); err != nil {
+		_ = os.Remove(tmp)
 		a.Log.Warn("reload status file not written", slog.String("error_class", "status_write"))
 		return
 	}
@@ -362,6 +385,23 @@ func (a *App) writeReloadStatus(state string) {
 		_ = os.Remove(tmp)
 		a.Log.Warn("reload status file not written", slog.String("error_class", "status_write"))
 	}
+}
+
+// writeSynced writes a private file and fsyncs it, so a rename never publishes a torn status.
+func writeSynced(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // path inside the data directory
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // writeReloadStatusLocked takes the reload mutex and rewrites the status file (at serve start, so a "running" state

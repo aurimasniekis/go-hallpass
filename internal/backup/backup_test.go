@@ -407,6 +407,7 @@ func TestRestoreTargetRules(t *testing.T) {
 		must(t, store.PrepareDataDir(target))
 		must(t, os.WriteFile(filepath.Join(target, store.LockFile), nil, 0o600))
 		must(t, os.WriteFile(filepath.Join(target, store.ReloadStatusFile), []byte("{}"), 0o600))
+		must(t, os.WriteFile(filepath.Join(target, store.ReloadStatusFile+".tmp"), []byte("{}"), 0o600))
 		_, err := backup.Restore(ctx, base, target, backup.RestoreOptions{KEKID: m.KEKID})
 		must(t, err)
 	})
