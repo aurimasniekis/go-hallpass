@@ -58,11 +58,12 @@ func FuzzAllowedAddr(f *testing.F) {
 			return
 		}
 		u := ip.Unmap()
-		if !containedIn(g.allow, u) {
+		p := g.pol.Load()
+		if !containedIn(p.allow, u) {
 			t.Fatalf("%s outside allow ranges accepted", ip)
 		}
 		for _, d := range DefaultDenied {
-			if d.Contains(u) && !containedIn(g.special, u) {
+			if d.Contains(u) && !containedIn(p.special, u) {
 				t.Fatalf("%s in denied %s accepted", ip, d)
 			}
 		}
