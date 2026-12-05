@@ -12,6 +12,10 @@ agent JSON schemas, the recording format and the database schema).
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
 > [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
 
+This is the first published release with the changes of 0.11.0 (not published), see 0.11.0 below: live reload of the
+egress configuration (`systemctl reload hallpass`, `hallpass reload`, `SIGHUP`), `SIGHUP` now reloads instead of
+stopping the gateway, config files over 1 MiB are refused, and the upgrade note about restarting once.
+
 ### Fixed
 
 - API proxy: a request in flight when its tunnel channel ends (role edit, revocation, expiry) is always answered with
