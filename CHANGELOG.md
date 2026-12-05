@@ -19,6 +19,12 @@ agent JSON schemas, the recording format and the database schema).
 
 - **`SIGHUP` reloads the configuration instead of stopping the gateway.** Before, an unhandled `SIGHUP` ended the process. systemd counts that as a clean exit, so `Restart=on-failure` did not bring the gateway back, and it stayed down until someone started it again. To stop the gateway, send `SIGTERM` (for example with `systemctl stop`).
 - Configuration files over 1 MiB are refused with an error, instead of being truncated.
+- `hallpass reload` (lock-probe path, without `--pid`) now refuses with exit 4, signalling nothing, unless it runs in the
+  server's PID namespace and the lock holder's boot ID and start ticks match those in `reload-status.json`
+  (ADR-0069). Run it inside the server's container (`docker exec`).
+- **Upgrade note:** a server started before this change writes a status file without the identity fields, so
+  `hallpass reload` without `--pid` exits 4 with "predates the identity check" until the server is restarted. `--pid`
+  keeps working.
 
 ## [0.10.0] - 2026-12-04
 

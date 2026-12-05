@@ -87,6 +87,8 @@ Points to keep in mind:
 - **The validation step sees the root shell's environment,** not the unit's `Environment=`. If your file relies on `HALLPASS_*` variables, set them for the validation task as well.
 - **A restart ends every live session** through the graceful drain. Plan restart-only changes for a window.
 
+> **Restart once after upgrading the binary.** `hallpass reload --status` uses the lock probe, which needs the server's PID namespace and process identity. Against a server started before the upgrade it exits 4 with "predates the identity check", so the pattern above stops the play for a person instead of restarting. `systemctl reload` (`--pid $MAINPID`) is unaffected, but the `--status` follow-up is. Restart the service once after the upgrade, then the pattern works as described.
+
 ## Without a configuration-management tool
 
 Validate the new file, install it, then reload. Restart only on exit code 3:

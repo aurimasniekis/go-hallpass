@@ -53,6 +53,8 @@ Notes:
 
 `--status` exits **4, never 1**, when the current file fails the local pre-check (invalid, or not readable as the invoking user): it cannot tell a bad file from an environment that differs from the unit's, so it reports that no result can be given. Exit 1 from `--status` means the server itself rejected the attempt for this file.
 
+> **Upgrading from a server that predates the identity check.** `--status` and a reload without `--pid` use the lock probe, which needs the server's PID namespace and process identity in `reload-status.json`. A server started before the upgrade does not write them, so both exit 4 with "predates the identity check" until that server restarts once. Restart once after upgrading the binary. `systemctl reload` (`--pid $MAINPID`) is unaffected.
+
 Use it after a failed `systemctl reload`, because systemctl reports only that the reload failed, not the code. The Ansible pattern in [configuration-management.md](configuration-management.md) does exactly that.
 
 ## What a narrowing does to live sessions

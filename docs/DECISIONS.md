@@ -1986,6 +1986,24 @@
           only while that lock is held, so a stale or reused PID is never signalled. flock has no query operation, so
           the CLI probes with `LOCK_NB` and releases at once. A `serve` starting in that window fails with
           `ErrLocked`; this is why the probe runs only when `--pid` is not given.
+          **Process identity (lock-probe path only, Linux):** the server records in `reload-status.json`
+          `pid_namespace` (the link target of `/proc/self/ns/pid`), `boot_id` (`/proc/sys/kernel/random/boot_id`) and
+          `process_start_ticks` (field 22 of `/proc/self/stat`, raw kernel ticks), next to `process_started_at` (the
+          derived wall-clock start, informational only). Before signalling the holder the CLI requires, in order:
+          (a) a status file that carries `pid_namespace`, `boot_id` and `process_start_ticks`, else exit 4 with
+          "predates the identity check; restart the server or use --pid" (an older server, or one that could not read
+          `/proc`); (b) its own PID namespace equal to the recorded one, else exit 4 with "run hallpass reload inside
+          the server's PID namespace/container"; (c) the current `boot_id` equal to the recorded one and the
+          `/proc/<holder>/stat` start ticks equal to `process_start_ticks`, else exit 4. Any failure to read the
+          CLI's own namespace, the boot ID or the holder's ticks also exits 4. Raw ticks plus boot ID are compared
+          rather than a wall-clock start, because `btime` moves when the system clock is stepped. This closes a stale
+          status file combined with PID reuse in a container, and a CLI on the host reading a container's data
+          directory (the lock holder's PID there means nothing in the host namespace). Nothing is signalled in any of
+          these cases. `--pid` is unchanged: it is the caller's explicit statement (systemd's `$MAINPID`,
+          `docker exec ... --pid 1`). Without `/proc` (non-Linux builds) the CLI skips the check and the
+          run-inside-the-container rule stays an operator obligation. A pidfd would remove the remaining
+          check-then-signal window; it is not used (optional, not trivial across the supported kernels). This tightens
+          a guard; it does not relax any requirement.
        3. It reads the reload status file (§4), notes the attempt counter `N` and the server PID in it, sends
           `SIGHUP` and waits (`--timeout`, default 30 s) for a **finished attempt newer than `N` whose
           `file_sha256` equals the hash it computed**. An attempt that loaded different bytes (the file changed
@@ -2123,7 +2141,8 @@
        class and key path) and `last_applied_at`. It stays read-only, with the same permission
        (`inventory.address.read`) and `x-token`. The current values are what the endpoint already shows.
      - **Status file** for the CLI: `<data_dir>/reload-status.json`, mode 0600, written by rename. It holds the server
-       PID, the process start time, the **attempt counter** (incremented when each attempt starts; reset at process
+       PID, the process identity (`process_started_at`, informational, and `pid_namespace`, `boot_id` and
+       `process_start_ticks`, which the CLI's lock-probe path checks before signalling, §1.2), the **attempt counter** (incremented when each attempt starts; reset at process
        start, which the PID and start time disambiguate), `state` (`idle` or `running`), and for the last attempt
        its `file_sha256`, start and end times, result, error class, key paths and generation; no ranges and no error
        text. The server rewrites it at startup, so a `running` state left by a crash does not survive a restart.

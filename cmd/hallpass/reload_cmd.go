@@ -12,6 +12,7 @@ import (
 
 	"github.com/aurimasniekis/go-hallpass/internal/app"
 	"github.com/aurimasniekis/go-hallpass/internal/config"
+	"github.com/aurimasniekis/go-hallpass/internal/procident"
 	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
@@ -30,12 +31,23 @@ const (
 type reloadEnv struct {
 	signal func(pid int) error
 	poll   time.Duration
+	// Process identity (ADR-0069 §1.2): the CLI's PID namespace and the start time of a PID in it. supported is false
+	// where /proc is not available; the lock-probe check is then skipped.
+	supported  bool
+	ownNS      func() (string, error)
+	startTicks func(pid int) (uint64, error)
+	bootID     func() (string, error)
 }
 
 func defaultReloadEnv() reloadEnv {
 	return reloadEnv{
 		signal: func(pid int) error { return syscall.Kill(pid, syscall.SIGHUP) },
 		poll:   100 * time.Millisecond,
+
+		supported:  procident.Supported(),
+		ownNS:      procident.PIDNamespace,
+		startTicks: procident.StartTicks,
+		bootID:     procident.BootID,
 	}
 }
 
@@ -92,8 +104,14 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 		}
 		// Restore, migrate, keys and backup hold the same lock and die on SIGHUP: signal only a process that the
 		// status file (written by the serving gateway only) names as the holder (ADR-0069 §1).
-		if st, err := app.ReadReloadStatus(dataDir); err != nil || st.PID != holder {
+		st, err := app.ReadReloadStatus(dataDir)
+		if err != nil || st.PID != holder {
 			return &exitError{code: reloadExitNoResult, err: errors.New("the lock holder is not a serving gateway (no reload status names its PID); nothing signalled")}
+		}
+		// A stale status file plus a reused PID, or a CLI in another PID namespace (the host, against a container's
+		// data directory), must not reach another process (ADR-0069 §1.2).
+		if err := verifyIdentity(env, st, holder); err != nil {
+			return &exitError{code: reloadExitNoResult, err: err}
 		}
 		pid = holder
 	}
@@ -135,6 +153,37 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 		case <-tick.C:
 		}
 	}
+}
+
+// verifyIdentity checks that holder, a PID read from the lock file, is the process the status file describes: same PID
+// namespace as this CLI, and the same boot and start ticks the server recorded. Nothing is signalled on a mismatch. Where /proc is
+// not available there is nothing to compare and the check is skipped.
+func verifyIdentity(env reloadEnv, st *app.ReloadStatus, holder int) error {
+	if !env.supported {
+		return nil
+	}
+	own, err := env.ownNS()
+	if err != nil || own == "" {
+		return errors.New("cannot determine this process's PID namespace; nothing signalled (use --pid)")
+	}
+	if st.PIDNS == "" || st.StartTicks == 0 || st.BootID == "" {
+		return errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server or use --pid; nothing signalled")
+	}
+	if st.PIDNS != own {
+		return errors.New("run hallpass reload inside the server's PID namespace/container; nothing signalled")
+	}
+	boot, err := env.bootID()
+	if err != nil || boot == "" {
+		return errors.New("cannot read the kernel boot id; nothing signalled (use --pid)")
+	}
+	ticks, err := env.startTicks(holder)
+	if err != nil {
+		return fmt.Errorf("cannot read the start time of pid %d; nothing signalled", holder)
+	}
+	if boot != st.BootID || ticks != st.StartTicks {
+		return fmt.Errorf("pid %d is not the process the reload status describes (stale status or reused PID); nothing signalled", holder)
+	}
+	return nil
 }
 
 // matches reports whether the status describes a finished attempt of the running server for this file.
