@@ -1958,8 +1958,9 @@
   - (e) **`SIGHUP` reloads** the configuration instead of stopping the gateway.
 - **Decision:**
   1. **Triggers.**
-     - **`SIGHUP`** is the one in-process trigger (decision e). `serve` subscribes to it before `app.New`, so an early
-       signal neither kills the process nor gets lost. The signal channel has a buffer of one, so signals that arrive
+     - **`SIGHUP`** is the one in-process trigger (decision e). `serve` subscribes to it at its very top, before
+       `config.Load` and `app.New` (`main.go` catches only `SIGINT`/`SIGTERM` today), so an early signal neither
+       kills the process nor gets lost. The signal channel has a buffer of one, so signals that arrive
        during a reload collapse into one more reload after it.
        - **During startup** (`Type=simple` lets systemd send a reload while `app.New` still runs migrations), the
          signal stays buffered and is handled once the gateway is serving. A `hallpass reload` waiting on it may time
@@ -1992,8 +1993,11 @@
           | 3 | rejected: **restart required** (restart-only keys changed; old configuration stays) |
           | 4 | no running server, refused during shutdown, timeout, or the status could not be read |
 
-       - `hallpass reload --status` only reads the status file and exits with the code of the last finished attempt
-         (no signal). Configuration management uses it after a failed `systemctl reload`, because `systemctl` does
+       - `hallpass reload --status` only reads the status file (no signal). It reports the last finished attempt only
+         when that attempt's `file_sha256` equals the SHA-256 of the **current** config file and its PID is the
+         running server's; otherwise (a stale `applied`, or a stale `3` left after a timeout, for an older file or an
+         earlier process) it exits 4 and says that no attempt matches the current file. Configuration management uses
+           it after a failed `systemctl reload`, because `systemctl` does
          not pass on the `ExecReload=` exit code. A `--check` that predicts a restart is not added: the CLI cannot see
          the running configuration without a new channel to the server, and the server's attempt answers it exactly.
      - **systemd:** the unit gains `ExecReload=/usr/local/bin/hallpass reload --pid $MAINPID`. It runs as
@@ -2073,13 +2077,15 @@
          channels are not ended: their upstream changes per request, and each new request dials through the new
          policy.
        - **HTTP consumers** (the API proxy's transport and each LFS channel's upstream client) use the public guards,
-         which track their connections. The sweep closes every tracked connection whose peer the new policy denies;
-         requests in flight on it fail, and the next request dials through the new policy and is refused. Idleness is
-         a property of the `http.Transport`, not of a raw connection, so the reload also calls
-         `CloseIdleConnections()` on the API proxy's transport **and on every live LFS client**. LFS clients are
-         created per channel after Register, so sshproxy keeps a **set of live LFS clients** (added on creation,
-         removed when the channel ends) for the sweep to reach. Without this sweep a kept-alive or HTTP/2 connection
-         would carry new requests to an address the policy no longer allows.
+         which track their connections. Every tracked connection is wrapped so that its `Close` unregisters it, and
+         the tracked set is guarded by **one mutex that both `Dial`'s register step and the sweep's read of the set
+         take**, so the ordering argument above holds for the set itself. The set therefore shrinks on every close, not
+         only in `Sweep`, and does not grow with churn. The sweep closes every tracked connection whose peer the new
+         policy denies; requests in flight on it fail, and the next request dials through the new policy and is
+         refused. Because idle and HTTP/2 connections are tracked too, a kept-alive connection to a denied address is
+         closed by the sweep itself, so no registry of live LFS clients is needed (dropped: it would only repeat what
+         the tracked set already reaches). The reload also calls `CloseIdleConnections()` on the API proxy's transport,
+         which only releases idle connections to still-allowed peers early; it is not needed for correctness.
        - **Short-lived dials** (host-key scans, probes, login-key installs, thin-push base fetches) are covered by the
          post-dial check above. One that connected and passed the check before the swap finishes its brief operation,
          bounded by its own timeout.
@@ -2147,14 +2153,16 @@
        error the old policy stays; swaps, then sweeps the tracked set); `Guard.Snapshot()` for the API; `Dial`
        resolves and checks `Control` under the starting policy, then after `DialContext` returns registers the
        connection (tracked guards only) and re-checks the peer against the current policy; a tracked-dial option for
-       the public guards (`NewPublic`), with `Sweep()` closing tracked connections whose peer is denied and
-       unregistering closed ones; `a.Guard` is untracked; a pure `Diff(old, new)` (added and removed per list).
+       the public guards (`NewPublic`), with `Sweep()` closing tracked connections whose peer is denied; tracked
+       connections are wrapped so `Close` unregisters them, and register and the sweep's read of the set share one
+       mutex; `a.Guard` is untracked; a pure `Diff(old, new)` (added and removed per list).
        *Acceptance:* unit tests for each path; a race test that swaps while 1000 goroutines call
        `AllowedAddr`/`Dial` (no torn reads, every call sees exactly one generation); **post-connect cases** driven by
        a test hook between `DialContext` returning and the re-check: (i) a narrowing that lands there makes `Dial`
        fail and close the connection, (ii) on a tracked guard, a narrowing that lands just after the re-check passed
        is caught by `Sweep`; a stress test asserting that after `Replace` returns no tracked connection to a denied
-       peer is open and no `Dial` returning later yields one; the untracked guard never closes connections in
+       peer is open and no `Dial` returning later yields one; **the tracked set is empty after N dial/close cycles
+       with no `Sweep` in between** (no leak with churn); the untracked guard never closes connections in
        `Replace`; existing egress tests and fuzzers unchanged and green.
      - **T2 — Reload loading and diff (core; no dependencies).** `internal/config`: `LoadReload(path, environ,
        running)` reads the file once and returns the new configuration, the SHA-256 of the bytes it decoded, the
@@ -2169,7 +2177,8 @@
        `App.Reload(ctx, trigger)` with the reload mutex: refuse when shutting down; load, validate, build, swap the
        guards present (egress, LFS, API when enabled) and the source addresses, then publish the generation; one
        audit event; metrics; log line; status file with PID, attempt counter, `file_sha256` and error class.
-       `serve`: `SIGHUP` subscription before `app.New`, a buffer of one, reloads handled once serving, on the serve
+       `serve`: `SIGHUP` subscription at the top of `serve`, before `config.Load`, a buffer of one, reloads handled
+         once serving, on the serve
        goroutine's context. `backup.prepareTarget` allowlists `reload-status.json`. *Acceptance:* tests with a running
        app: a valid change applies (new values in the guards, metric and audit event, attempt and hash in the status
        file); an invalid file, a restart-only change and an unreadable file each keep the old values and record
@@ -2180,9 +2189,10 @@
        into a data directory holding `reload-status.json` succeeds.
      - **T4 — Live enforcement of a narrowing (core; ⚠ concurrency risk; depends on T3).** `access.Live.Upstream` set
        by `sshproxy` (shell, exec, git and LFS channels); `Enforcer.Register` admission check under the mutex; the
-       enforcer sweep with reason `egress_changed` (constant, metric enum, audit); the set of live LFS clients in
-       `sshproxy`; the reload's HTTP step: `Sweep()` on the public guards, then `CloseIdleConnections()` on the API
-       proxy's transport and every live LFS client; the count of servers whose IP is now denied. *Acceptance:* an
+       enforcer sweep with reason `egress_changed` (constant, metric enum, audit); the reload's HTTP step: `Sweep()`
+         on the public
+       guards, then `CloseIdleConnections()` on the API proxy's transport; the count of servers whose IP is now
+         denied. *Acceptance:* an
        end-to-end test in which a live shell, a live git fetch and a live LFS channel to a destination end with
        `egress_changed` within 1 s of a narrowing reload, while a channel to a still-allowed destination keeps
        running; a `git.lfs.*` narrowing during an LFS transfer closes that client's pooled connection mid-transfer
@@ -2205,7 +2215,10 @@
        change (3, distinct from usage 2), a stale PID in the lock file with no lock held (4, nothing signalled), a
        reload already running when it signals, a concurrent reload that loaded different file bytes (not reported as
        this CLI's result; times out with 4), a status file naming another PID, and a `running` state that never
-       finishes (4 after `--timeout`, no hang); `--status` maps the last attempt to the same codes; a test pins the
+       finishes (4 after `--timeout`, no hang); `--status` maps the last attempt to the same codes **only when its
+         `file_sha256` equals the current file's hash and
+       its PID is the running server's, and exits 4 for a stale `applied` (the file changed since) or a stale `3` left
+       after a timeout (and for another PID)**; a test pins the
        default `--timeout` well below the unit's `TimeoutStartSec=`; `systemd-analyze verify` on the unit in CI, if
        available.
      - **T7 — Docs, threat model and status (depends on T4, T5 and T6).** `docs/operator/configuration.md` (which keys
@@ -2222,8 +2235,8 @@
   file); applying reloadable keys and ignoring restart-only ones with a warning (rejected by decision b); keeping live
   SSH channels and applying a narrowing to new dials only (rejected by decision a); a guard-level registry that closes
   every dialed connection, SSH included (bypasses the enforcer and its end reason, §3).
-- **Consequences:** egress changes no longer end unrelated sessions. A narrowing ends the sessions it affects right away.
-  A rejected reload leaves the previous lists active until someone fixes the file or restarts, which the CLI,
+- **Consequences:** egress changes no longer end unrelated sessions. A narrowing ends the sessions it affects right
+  away. A rejected reload leaves the previous lists active until someone fixes the file or restarts, which the CLI,
   `systemctl reload`, the metric and the audit log all show. Values set through the environment cannot be reloaded.
   `SIGHUP` no longer stops the gateway.
 
