@@ -384,6 +384,13 @@ export const sshBansQueryOptions = () =>
     queryFn: ({ signal }) => api.call('get', '/api/v1/ssh-bans', { signal }),
   });
 
+/** The live egress policy and the state of the last configuration reload (inventory.address.read). */
+export const egressQueryOptions = () =>
+  queryOptions({
+    queryKey: qk.egress,
+    queryFn: ({ signal }) => api.call('get', '/api/v1/system/egress', { signal }),
+  });
+
 export const gatewayHostKeysQueryOptions = () =>
   queryOptions({
     queryKey: qk.gatewayHostKeys,

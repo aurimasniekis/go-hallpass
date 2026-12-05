@@ -2017,7 +2017,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The gateway's egress configuration from its config file (read-only): the ranges destinations may resolve into and the gateway's own source addresses as destinations see them. */
+        /** The gateway's live egress state (read-only): the ranges destinations, Git LFS hosts and API hosts may resolve into, as the running guards hold them, the gateway's own source addresses as destinations see them, and the state of the last configuration reload. The lists come only from the config file; there is no write operation. */
         get: operations["getEgress"];
         put?: never;
         post?: never;
@@ -3201,12 +3201,37 @@ export interface components {
             direct_provider?: string;
         };
         Egress: {
-            /** @description egress.allow_cidrs: ranges destinations may resolve into. */
+            /** @description egress.allow_cidrs: ranges destinations may resolve into (current policy of the running guard). */
             allow_cidrs: components["schemas"]["StringList"];
-            /** @description egress.allow_special_cidrs: normally denied ranges re-allowed. */
+            /** @description egress.allow_special_cidrs: normally denied ranges re-allowed (current policy). */
             allow_special_cidrs: components["schemas"]["StringList"];
             /** @description egress.source_addresses: the gateway's egress addresses. */
             source_addresses: components["schemas"]["StringList"];
+            /** @description git.lfs.*: public-only policy of Git LFS upstream connections. */
+            git_lfs: components["schemas"]["EgressGuard"];
+            /** @description api_proxy.*: public-only policy of the API proxy; the lists are the configured ones while the proxy is disabled. */
+            api_proxy: components["schemas"]["EgressGuard"];
+            reload: components["schemas"]["EgressReload"];
+        };
+        EgressGuard: {
+            enabled: boolean;
+            allow_cidrs: components["schemas"]["StringList"];
+            allow_special_cidrs: components["schemas"]["StringList"];
+        };
+        /** @description State of configuration reloads (ADR-0069). Error text holds an error class and key paths only, never values. */
+        EgressReload: {
+            /** @description 1 at start, plus one for every reload that applied a change. */
+            generation: number;
+            /** @description Reload attempts since the process started. */
+            attempt: number;
+            /** @description Process start: when the running configuration was first loaded. */
+            loaded_at: components["schemas"]["Timestamp"];
+            last_attempt_at: components["schemas"]["NullableTimestamp"];
+            /** @enum {string|null} */
+            last_result: "applied" | "unchanged" | "rejected" | "refused" | null;
+            /** @description Error class and key paths of the last attempt when it was rejected or refused. */
+            last_error: string | null;
+            last_applied_at: components["schemas"]["NullableTimestamp"];
         };
         SystemStatus: {
             lockdown: boolean;

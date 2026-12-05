@@ -205,7 +205,7 @@ func TestReloadLockHolderIdentityMismatch(t *testing.T) {
 	f.status(good)
 	refused := func(t *testing.T, want string) {
 		t.Helper()
-		code, _, errs := f.run()
+		code, _, errs := f.run("--timeout", "2s")
 		if code != 4 || len(f.signal) != 0 || !strings.Contains(errs, want) {
 			t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
 		}

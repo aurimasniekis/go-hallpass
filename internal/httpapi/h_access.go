@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -609,19 +610,70 @@ func (s *Server) setLockdown(c *gen.Call, on bool) (*gen.Result, error) {
 func (s *Server) EnableLockdown(c *gen.Call) (*gen.Result, error) { return s.setLockdown(c, true) }
 func (s *Server) LiftLockdown(c *gen.Call) (*gen.Result, error)   { return s.setLockdown(c, false) }
 
-// GetEgress returns the egress configuration (read-only; it lives in the config file, ADR-0059).
-func (s *Server) GetEgress(*gen.Call) (*gen.Result, error) {
-	nonNil := func(v []string) []string {
+// EgressLists are the two allow lists of one egress guard.
+type EgressLists struct {
+	AllowCIDRs        []string `json:"allow_cidrs"`
+	AllowSpecialCIDRs []string `json:"allow_special_cidrs"`
+}
+
+// EgressGuardState is a public-only guard (Git LFS, API proxy): its lists and whether the feature is on.
+type EgressGuardState struct {
+	Enabled bool `json:"enabled"`
+	EgressLists
+}
+
+// EgressReload is the reload state: key paths and error classes only, never ranges or error text.
+type EgressReload struct {
+	Generation    uint64     `json:"generation"`
+	Attempt       uint64     `json:"attempt"`
+	LoadedAt      time.Time  `json:"loaded_at"`
+	LastAttemptAt *time.Time `json:"last_attempt_at"`
+	LastResult    *string    `json:"last_result"`
+	LastError     *string    `json:"last_error"`
+	LastAppliedAt *time.Time `json:"last_applied_at"`
+}
+
+// EgressState is the body of GET /system/egress.
+type EgressState struct {
+	Egress          EgressLists      `json:"-"`
+	SourceAddresses []string         `json:"source_addresses"`
+	GitLFS          EgressGuardState `json:"git_lfs"`
+	APIProxy        EgressGuardState `json:"api_proxy"`
+	Reload          EgressReload     `json:"reload"`
+}
+
+// MarshalJSON flattens the egress lists into the top level (allow_cidrs, allow_special_cidrs) and turns nil lists
+// into empty arrays.
+func (e EgressState) MarshalJSON() ([]byte, error) {
+	nn := func(v []string) []string {
 		if v == nil {
 			return []string{}
 		}
 		return v
 	}
-	return ok(struct {
+	type plain EgressState
+	p := plain(e)
+	p.SourceAddresses = nn(p.SourceAddresses)
+	p.GitLFS.AllowCIDRs, p.GitLFS.AllowSpecialCIDRs = nn(p.GitLFS.AllowCIDRs), nn(p.GitLFS.AllowSpecialCIDRs)
+	p.APIProxy.AllowCIDRs, p.APIProxy.AllowSpecialCIDRs = nn(p.APIProxy.AllowCIDRs), nn(p.APIProxy.AllowSpecialCIDRs)
+	return json.Marshal(struct {
+		plain
 		AllowCIDRs        []string `json:"allow_cidrs"`
 		AllowSpecialCIDRs []string `json:"allow_special_cidrs"`
-		SourceAddresses   []string `json:"source_addresses"`
-	}{nonNil(s.o.EgressAllowCIDRs), nonNil(s.o.EgressAllowSpecialCIDRs), nonNil(s.o.EgressSourceAddresses)})
+	}{p, nn(e.Egress.AllowCIDRs), nn(e.Egress.AllowSpecialCIDRs)})
+}
+
+// GetEgress returns the live egress state: the running guards' lists and the reload state. It is read-only: the
+// lists come only from the configuration file (ADR-0059, ADR-0069).
+func (s *Server) GetEgress(*gen.Call) (*gen.Result, error) {
+	var st EgressState
+	if s.o.Egress != nil {
+		st = s.o.Egress()
+	}
+	if st.Reload.Generation < 1 { // the policy generation starts at 1 (ADR-0069 §2), also without a live source
+		st.Reload.Generation = 1
+	}
+	return ok(st)
 }
 
 func (s *Server) ListGatewayHostKeys(c *gen.Call) (*gen.Result, error) {
