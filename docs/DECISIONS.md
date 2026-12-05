@@ -1911,6 +1911,335 @@
   before COMMIT fails, stall plus commit, cap, negative); the store reports a positive COMMIT time for writes and 0 for
   named reads.
 
+### ADR-0069 — Live reload of the egress configuration (security-related)
+
+- **Status:** **accepted** (operator decision 2026-12-05: "Recommended for all five", the five design questions
+  (a)–(e) of the proposal, recorded as decisions below). Design only; nothing is implemented. Revised after the
+  design review of PR #65. Review item R-20. **Security-related:** reload lets the egress lists change without a
+  restart. The lists still come only from the configuration file (and the `HALLPASS_*` environment the process
+  started with), so this relaxes no requirement and is not a "security-relevant change" in the sense of AGENTS.md.
+  ADR-0059 and THREAT_MODEL T-19 hold unchanged (§5 below).
+- **Context:**
+  - The egress guards are built once in `app.New` (`internal/app/app.go`): `egress.New` for
+    `egress.allow_cidrs`/`allow_special_cidrs` (`a.Guard`, shared by `inventory` for save-time checks and host-key
+    scans, `credentials` for probes and login-key installs, and `sshproxy` for destination dials and thin-push base
+    fetches, both through `destssh.Dial`), and `egress.NewPublic` for `git.lfs.*` (`a.lfsGuard`, always built, used
+    by each LFS channel's upstream HTTP client, created per channel after `Enforcer.Register`) and `api_proxy.*`
+    (`apiGuard`, a local variable in `app.New` that exists only when `api_proxy.enabled` is true, used by the API
+    proxy's pooled `http.Transport`: HTTP/2, 90 s idle connections). `credentials.Options.SourceAddresses` holds
+    `egress.source_addresses` (suggested `from=` lines and the `source-address` critical option of issued
+    certificates). `httpapi` holds startup copies of the three `egress.*` lists for `GET /api/v1/system/egress`.
+    Every holder keeps the `*Guard` pointer, so a policy swap inside the guard reaches all of them without rewiring.
+  - **Out of scope:** dialers that do not use the egress guard are not affected by a reload. OIDC discovery and the
+    remote-backup S3 client have their own `allow_private_network` settings; the Slack and Telegram notifiers and the
+    event collector/shipper use plain HTTP clients. None of them reads `egress.*`.
+  - Changing any of the egress lists needs a restart today, which ends every live session (graceful drain, then
+    `TerminateAll("shutdown")`). The node's configuration management (Ansible with a systemd unit) asked how it would
+    apply an egress change without that.
+  - `hallpass serve` handles `SIGINT`/`SIGTERM` only. An unhandled `SIGHUP` makes a Go program exit, so today a
+    `SIGHUP` stops the gateway. The shipped unit is `Type=simple` with `Restart=on-failure`, and systemd counts
+    death by `SIGHUP`, `SIGINT`, `SIGTERM` or `SIGPIPE` as a clean exit (systemd.service(5), `Restart=`), so
+    **the gateway stays down** until someone starts it again.
+  - ADR-0059: the egress list stays in the configuration file and is never managed through the API, because it is
+    the guard against a compromised administrator session or token aiming a server at internal or metadata addresses
+    (T-19). The shipped unit installs the file `root:hallpass 0640`: the service user can read it but not write it.
+  - `config.Load(path, environ)` already decodes strictly (unknown keys rejected), applies `HALLPASS_*` overrides and
+    validates the whole configuration. `hallpass config check` runs it without starting the gateway. It validates;
+    it does not compare the file with the running configuration, so it **cannot tell whether a change needs a restart**.
+  - `net.Dialer.Control` runs after the socket is created and **before** `connect()`. A check there cannot see a
+    policy change that lands while the connection is being established.
+- **Operator decisions (2026-12-05, "Recommended for all five"):**
+  - (a) When a reload narrows a list, **live SSH channels whose destination is now denied are ended** through the
+    enforcer, with the end reason `egress_changed` (as ADR-0067 does for role edits). Pooled HTTP connections are
+    closed as well (§3).
+  - (b) A file that changes any restart-only key is **rejected as a whole**; nothing is applied.
+  - (c) The `git.lfs.*` and `api_proxy.*` allow lists **are reloadable in v1**.
+  - (d) **No API trigger endpoint in v1.** A later one needs its own ADR, under the constraints in §5.
+  - (e) **`SIGHUP` reloads** the configuration instead of stopping the gateway.
+- **Decision:**
+  1. **Triggers.**
+     - **`SIGHUP`** is the one in-process trigger (decision e). `serve` subscribes to it at its very top, before
+       `config.Load` and `app.New` (`main.go` catches only `SIGINT`/`SIGTERM` today), so an early signal neither
+       kills the process nor gets lost. The signal channel has a buffer of one, so signals that arrive
+       during a reload collapse into one more reload after it.
+       - **During startup** (`Type=simple` lets systemd send a reload while `app.New` still runs migrations), the
+         signal stays buffered and is handled once the gateway is serving. A `hallpass reload` waiting on it may time
+         out first and exits 4; the reload still runs afterwards.
+       - **During shutdown** (after `SIGINT`/`SIGTERM`, while the gateway drains), a reload is refused: nothing is
+         loaded and nothing is swapped into components that are shutting down. The attempt is recorded with the
+         result `refused` (reason `shutting_down`), and the CLI exits 4.
+     - **`hallpass reload`** (CLI) is the synchronous front end:
+       1. It reads the file once, computes the **SHA-256 of those bytes** and validates them with the same code as the
+          server. This pre-check is **advisory**: run from a root shell, the CLI has none of the unit's
+          `Environment=` (`HALLPASS_*`), so it may validate differently or even find a different `data_dir`. The
+          server's result is the authoritative one, and `systemctl reload hallpass` is the supported path on a host.
+          A pre-check failure exits 1 without signalling.
+       2. It finds the server's PID: `--pid` (what `ExecReload=` passes), else the data directory's lock file, and
+          only while that lock is held, so a stale or reused PID is never signalled. flock has no query operation, so
+          the CLI probes with `LOCK_NB` and releases at once. A `serve` starting in that window fails with
+          `ErrLocked`; this is why the probe runs only when `--pid` is not given.
+       3. It reads the reload status file (§4), notes the attempt counter `N` and the server PID in it, sends
+          `SIGHUP` and waits (`--timeout`, default 30 s) for a **finished attempt newer than `N` whose
+          `file_sha256` equals the hash it computed**. An attempt that loaded different bytes (the file changed
+          again) does not count. A status file that names another PID, or a `running` state that never finishes
+          (left behind by a crash), ends in a timeout, never a hang.
+       4. It prints the result (key paths and error classes; values only with `--verbose`, §4) and exits:
+
+          | Code | Meaning |
+          |---|---|
+          | 0 | applied, or unchanged |
+          | 1 | rejected: the file is invalid (old configuration stays) |
+          | 2 | usage error (the CLI's existing convention) |
+          | 3 | rejected: **restart required** (restart-only keys changed; old configuration stays) |
+          | 4 | no running server, refused during shutdown, timeout, or the status could not be read |
+
+       - `hallpass reload --status` only reads the status file (no signal). It reports the last finished attempt only
+         when that attempt's `file_sha256` equals the SHA-256 of the **current** config file and its PID is the
+         running server's; otherwise (a stale `applied`, or a stale `3` left after a timeout, for an older file or an
+         earlier process) it exits 4 and says that no attempt matches the current file. Configuration management uses
+           it after a failed `systemctl reload`, because `systemctl` does
+         not pass on the `ExecReload=` exit code. A `--check` that predicts a restart is not added: the CLI cannot see
+         the running configuration without a new channel to the server, and the server's attempt answers it exactly.
+     - **systemd:** the unit gains `ExecReload=/usr/local/bin/hallpass reload --pid $MAINPID`. It runs as
+       `User=hallpass` in the same sandbox and with the same `Environment=` as the server, so `systemctl reload
+       hallpass` waits for the result and fails when the reload is rejected or times out. systemd bounds
+       `ExecReload=` by `TimeoutStartSec=` (120 s in the unit), and `Restart=on-failure` treats an operation timeout
+       as a restart cause, so the CLI's `--timeout` (30 s) must stay well below it. `ExecReload=kill -HUP $MAINPID`
+       was rejected: it always succeeds, so a rejected reload would look applied. `Type=notify-reload` was rejected
+       for v1: it needs sd_notify support HallPass does not have, and it cannot report a failure either.
+     - **No file watch.** Configuration management writes files at its own moment (sometimes in several steps), and
+       editors leave partial files. A watch would apply changes nobody asked to apply yet, and it adds a trigger
+       with no clear actor. Reloading is an explicit act.
+     - **No API endpoint in v1** (decision d). The node's configuration management works on the host, where
+       `systemctl reload` is simpler and needs no token.
+     - **Primary path for configuration management:** template the file with a validation step
+       (`hallpass config check --config %s`), and notify a handler that runs `systemctl reload hallpass`. When that
+       fails, the handler runs `hallpass reload --status --config <path>` and, **on exit code 3 only**, runs
+       `systemctl restart hallpass`; any other failure stops the play for a person to look at. The validation step
+       cannot detect restart-only changes (Context), which is why the fallback keys on code 3.
+  2. **Scope (v1).** Reloadable: `egress.allow_cidrs`, `egress.allow_special_cidrs`, `egress.source_addresses`,
+     `git.lfs.allow_cidrs`, `git.lfs.allow_special_cidrs`, `api_proxy.allow_cidrs` and `api_proxy.allow_special_cidrs`
+     (decision c). The LFS and API lists come along because they are built the same way (`egress.NewPublic`), they
+     guard the same kind of outbound traffic, and leaving them restart-only would split one operator task in two.
+     - `apiGuard` is stored on `App` (it is a local variable today). When `api_proxy.enabled` is false there is no
+       API guard: `api_proxy.*` lists in a reload are still validated and reported in the diff, but there is nothing
+       to swap.
+     - `egress.source_addresses` affects certificates issued and `from=` lines suggested after the reload.
+       Certificates already issued keep their old `source-address` until they expire, and `from=` lines already
+       installed on destinations do not change.
+     - Everything else is restart-only, including `ssh.dial_timeout` (stored in the guards), `api_proxy.enabled` and
+       `git.lfs.enabled`, `ssh.ban.allow_cidrs`, listeners, mode, KEK source and data directory. **A reload whose file
+       changes any restart-only key is rejected as a whole** (decision b): nothing is applied, the result names the
+       changed keys (key paths only, never values), says that a restart is required, and the CLI exits 3. The keys
+       are found by comparing the new effective configuration with the running one, after copying the reloadable keys
+       over, on every leaf the existing `config` walker visits.
+  3. **Semantics.**
+     - **Validate everything first.** The reload reads the file the process started with **once**, hashes those bytes
+       (`file_sha256`, §4) and decodes the same bytes with the environment the process started with. Then it checks
+       for restart-only changes and builds every new policy. Any error leaves the running configuration untouched,
+       and the failure is logged, audited, counted (§4), written to the status file and returned to the CLI. **Keeping
+       the old configuration on an error also keeps a wider list when the rejected file would have narrowed it**,
+       which is why the failure is loud: the CLI and `systemctl reload` fail,
+       `hallpass_config_last_reload_successful` drops to 0 and the audit log records it.
+     - **Environment overrides apply again.** `HALLPASS_EGRESS_*`, `HALLPASS_GIT_LFS_*` and `HALLPASS_API_PROXY_*`
+       override the file on reload exactly as at startup. The process environment does not change after start, so a
+       key set in the environment keeps that value whatever the file says. When the file changes such a key, the
+       reload logs a warning that names the key and its environment variable, and reports the key as shadowed.
+       Changing the environment itself needs a restart. Configuration management should keep egress in the file.
+     - **Atomic swap.** `egress.Guard` keeps its identity (every component goes on holding the same `*Guard`), and
+       its ranges move into an immutable `policy` value (allow, special, denied, generation) behind an
+       `atomic.Pointer`. `Guard.Replace` swaps the pointer and then sweeps (below). `AllowedAddr`,
+       `ValidateDestination` and `Resolve` load the pointer once per call. The source addresses get the same treatment
+       (`atomic.Pointer[[]string]` read per use in `credentials`). One mutex serialises reloads. The guards are swapped
+       one after another (egress, LFS, API); each guard is consistent on its own, and the generation is published only
+       after all of them.
+     - **In-flight dials.** `Guard.Dial` resolves and checks under the policy it loaded at the start, and the dialer's
+       `Control` hook keeps checking the resolved address against that same policy (it runs before `connect()`, so it
+       cannot see a later swap). **After `DialContext` returns**, `Dial` (1) registers the connection in the guard's
+       tracked set when the guard tracks connections (the public guards, below), then (2) loads the **current** policy
+       and checks the peer address, closing the connection and returning an error on a deny. Against
+       "`Replace` swaps, then sweeps the tracked set", the order register → check versus swap → sweep means no
+       connection escapes both: either it was registered before the sweep read the set (the sweep closes it), or it
+       registered after, and then the swap had already happened and its own check sees the new policy. For untracked
+       dials (the egress guard) step 2 alone guarantees that **no `Dial` that returns after `Replace` returned hands
+       out a connection to a denied peer**. A widening affects only dials that start after it.
+     - **Live connections whose destination is no longer allowed** (decision a). After the swap, the reload sweeps what
+       is already connected:
+       - **SSH channels go only through the enforcer.** There is no guard-level registry for `a.Guard`: it also dials
+         the SSH destination connections (`destssh.Dial`), and closing those raw connections would bypass the enforcer
+         and its end reason. `access.Live` gains `Upstream netip.Addr` (the peer address of the destination
+         connection; sshproxy dials before `Enforcer.Register`, and each channel has its own `ssh.Client`, so it is
+         known at Register). `Enforcer.Register` checks `Upstream` against the current policy while it holds the
+         enforcer mutex, and the sweep runs under the same mutex after the swap, so a channel that registers
+         concurrently is either in the set the sweep sees or checked against the new policy. The sweep ends every live
+         channel whose `Upstream` the new egress policy denies, with the new end reason `egress_changed` (audited and
+         counted like the other end reasons). LFS channels end the same way through their SSH upstream. API tunnel
+         channels are not ended: their upstream changes per request, and each new request dials through the new
+         policy.
+       - **HTTP consumers** (the API proxy's transport and each LFS channel's upstream client) use the public guards,
+         which track their connections. Every tracked connection is wrapped so that its `Close` unregisters it, and
+         the tracked set is guarded by **one mutex that both `Dial`'s register step and the sweep's read of the set
+         take**, so the ordering argument above holds for the set itself. The set therefore shrinks on every close, not
+         only in `Sweep`, and does not grow with churn. The sweep closes every tracked connection whose peer the new
+         policy denies; requests in flight on it fail, and the next request dials through the new policy and is
+         refused. Because idle and HTTP/2 connections are tracked too, a kept-alive connection to a denied address is
+         closed by the sweep itself, so no registry of live LFS clients is needed (dropped: it would only repeat what
+         the tracked set already reaches). The reload also calls `CloseIdleConnections()` on the API proxy's transport,
+         which only releases idle connections to still-allowed peers early; it is not needed for correctness.
+       - **Short-lived dials** (host-key scans, probes, login-key installs, thin-push base fetches) are covered by the
+         post-dial check above. One that connected and passed the check before the swap finishes its brief operation,
+         bounded by its own timeout.
+       - Servers whose stored address is an IP the new policy denies stay in the inventory. Their dials are refused.
+         The reload logs and audits how many there are (host names are not resolved for this).
+  4. **Audit and observability.** **No address value is quoted into plain audit details, log lines, the status file
+     or the status endpoint's `last_error`.** Validation errors quote the offending entry today (for example
+     `%s entry %q is not a CIDR prefix`), so a reload keeps the full error text only in the sealed `Sensitive`
+     details and reports elsewhere the **key path and an error class** (`read_error`, `parse_error`, `unknown_key`,
+     `invalid_value`, `restart_required`, `refused`).
+     - Every reload attempt writes one audit event: `config.reloaded` (outcome `success`, with `changed: true|false`)
+       or `config.reload_failed` (outcome `failure`, including `refused`). The actor is `system` with
+       `trigger: "signal"` (a signal does not say who sent it; the host's own logs show who ran `systemctl reload`).
+       The plain details hold the attempt number, the generation, `file_sha256`, the changed and shadowed key names,
+       the error class and key path, counts of added and removed ranges per list, the number of channels ended and the
+       number of servers now denied. The ranges themselves (before, after, added and removed per list) and the full
+       error text go in the sealed `Sensitive` details, like other address data (HP-SRV-010).
+     - Metrics: `hallpass_config_reloads_total{result="applied|unchanged|rejected|refused"}`,
+       `hallpass_config_last_reload_successful` (gauge 0/1, so an alert can watch it),
+       `hallpass_config_last_reload_timestamp_seconds` and `hallpass_config_last_successful_reload_timestamp_seconds`.
+       Channels ended show in the enforcer's termination counter with reason `egress_changed`.
+     - One log line per reload at `info` (applied or unchanged) or `error` (rejected, refused), with the attempt, the
+       generation, the changed keys, counts, and the error class and key path.
+     - `GET /api/v1/system/egress` serves the **current** values from the running guards (not a startup copy). It
+       adds `git_lfs` and `api_proxy` (`enabled`, `allow_cidrs`, `allow_special_cidrs`), and `reload` with
+       `generation`, `attempt`, `loaded_at` (process start), `last_attempt_at`, `last_result`, `last_error` (error
+       class and key path) and `last_applied_at`. It stays read-only, with the same permission
+       (`inventory.address.read`) and `x-token`. The current values are what the endpoint already shows.
+     - **Status file** for the CLI: `<data_dir>/reload-status.json`, mode 0600, written by rename. It holds the server
+       PID, the process start time, the **attempt counter** (incremented when each attempt starts; reset at process
+       start, which the PID and start time disambiguate), `state` (`idle` or `running`), and for the last attempt
+       its `file_sha256`, start and end times, result, error class, key paths and generation; no ranges and no error
+       text. The server rewrites it at startup, so a `running` state left by a crash does not survive a restart.
+       `backup.prepareTarget` (restore) treats unknown files in the data directory as data, so `reload-status.json`
+       joins its allowlist next to `store.LockFile`.
+  5. **Security.**
+     - **No relaxation of ADR-0059 or T-19.** The lists' content comes only from the configuration file and the
+       start-time environment. No API, console or token operation can set, add or remove a range, and nothing is
+       stored in the database. A reload applies exactly what the host's configuration says, which a restart would
+       also apply. Validation is the same as at startup.
+     - **Who can trigger.** `SIGHUP` can come only from local root, from processes running as the service user, or
+       from a process with `CAP_KILL` (in effect root). Each of them can already restart the service, and the service
+       user can read the KEK and the data directory, so the trigger gives no new power. The service user cannot write
+       the file (`root:hallpass 0640`), so a compromised gateway process cannot widen its own list with a reload. The
+       CLI opens no socket and adds no listener: it only signals and reads a file in the data directory, which needs
+       the service user or root.
+     - **Fail closed, visibly:** errors keep the previous validated configuration and show up in the CLI exit code,
+       `systemctl reload`, `hallpass reload --status`, the metric and the audit log (§3, §4). Narrowing takes effect
+       on live traffic right away (post-dial check, enforcer sweep, HTTP connection sweep). Widening affects only new
+       dials.
+     - **A later trigger-only API endpoint** (not in v1, decision d; e.g. `POST /api/v1/system/egress/reload`) would
+       take no body and could only re-read the file. A compromised administrator token could then apply an edit that
+       sits on disk but was not meant to go live yet, or reload repeatedly (rate limit, and a reload of an unchanged
+       file ends nothing). It could not choose a range. If it is wanted, it must need `system.settings`, be audited
+       with the token, be rate-limited, return the reload result, and be decided in its own ADR.
+     - **Behaviour change** (decision e): `SIGHUP` no longer stops the gateway. Before, it stopped the gateway and
+       systemd did not restart it (Context); now it reloads. A foreground `hallpass serve` keeps running when its
+       terminal closes. Noted in CHANGELOG.
+  6. **Task split.** Each task is one pull request, with `go test -race ./...` and lint green. Order:
+     **T1 ∥ T2 → T3 → T4 ∥ T5 ∥ T6 → T7.** **T1 and T4 are the risky concurrency tasks**: they need a reviewer who
+     checks the ordering arguments in §3 against the code, and race tests that interleave deterministically (test
+     hooks), not only stress loops.
+     - **T1 — Swappable guard (core; ⚠ concurrency risk; no dependencies).** `internal/egress`: immutable `policy`
+       behind `atomic.Pointer`; `Guard.Replace(allow, special)` (validates first, same parsing as `newGuard`; on an
+       error the old policy stays; swaps, then sweeps the tracked set); `Guard.Snapshot()` for the API; `Dial`
+       resolves and checks `Control` under the starting policy, then after `DialContext` returns registers the
+       connection (tracked guards only) and re-checks the peer against the current policy; a tracked-dial option for
+       the public guards (`NewPublic`), with `Sweep()` closing tracked connections whose peer is denied; tracked
+       connections are wrapped so `Close` unregisters them, and register and the sweep's read of the set share one
+       mutex; `a.Guard` is untracked; a pure `Diff(old, new)` (added and removed per list).
+       *Acceptance:* unit tests for each path; a race test that swaps while 1000 goroutines call
+       `AllowedAddr`/`Dial` (no torn reads, every call sees exactly one generation); **post-connect cases** driven by
+       a test hook between `DialContext` returning and the re-check: (i) a narrowing that lands there makes `Dial`
+       fail and close the connection, (ii) on a tracked guard, a narrowing that lands just after the re-check passed
+       is caught by `Sweep`; a stress test asserting that after `Replace` returns no tracked connection to a denied
+       peer is open and no `Dial` returning later yields one; **the tracked set is empty after N dial/close cycles
+       with no `Sweep` in between** (no leak with churn); the untracked guard never closes connections in
+       `Replace`; existing egress tests and fuzzers unchanged and green.
+     - **T2 — Reload loading and diff (core; no dependencies).** `internal/config`: `LoadReload(path, environ,
+       running)` reads the file once and returns the new configuration, the SHA-256 of the bytes it decoded, the
+       changed reloadable keys, the changed restart-only keys and the keys shadowed by the environment; errors carry a
+       key path and an error class separately from the message; key paths come from the existing walker, and no
+       values are printed. *Acceptance:* table tests for no change, a reloadable-only change, a restart-only change
+       (rejected with the key named and class `restart_required`), a mixed change (rejected as a whole), an
+       environment-shadowed key, an invalid CIDR (class and key path without the value outside the message), an
+       unknown key and a missing file; the returned hash equals the SHA-256 of the file; a test that fails when a new
+       config field is added without being classified.
+     - **T3 — Reload orchestration (core; depends on T1, T2).** `internal/app`: `apiGuard` stored on `App`;
+       `App.Reload(ctx, trigger)` with the reload mutex: refuse when shutting down; load, validate, build, swap the
+       guards present (egress, LFS, API when enabled) and the source addresses, then publish the generation; one
+       audit event; metrics; log line; status file with PID, attempt counter, `file_sha256` and error class.
+       `serve`: `SIGHUP` subscription at the top of `serve`, before `config.Load`, a buffer of one, reloads handled
+         once serving, on the serve
+       goroutine's context. `backup.prepareTarget` allowlists `reload-status.json`. *Acceptance:* tests with a running
+       app: a valid change applies (new values in the guards, metric and audit event, attempt and hash in the status
+       file); an invalid file, a restart-only change and an unreadable file each keep the old values and record
+       `rejected` with the right class; `api_proxy.*` changes with the proxy disabled are reported and nothing breaks;
+       a burst of signals ends in at most two reloads; a signal during startup is applied once serving; a signal
+       during drain is recorded `refused` and swaps nothing; **no range or error text appears in the plain audit
+       details, the log output or the status file** (the test searches them for the test's CIDR strings); a restore
+       into a data directory holding `reload-status.json` succeeds.
+     - **T4 — Live enforcement of a narrowing (core; ⚠ concurrency risk; depends on T3).** `access.Live.Upstream` set
+       by `sshproxy` (shell, exec, git and LFS channels); `Enforcer.Register` admission check under the mutex; the
+       enforcer sweep with reason `egress_changed` (constant, metric enum, audit); the reload's HTTP step: `Sweep()`
+         on the public
+       guards, then `CloseIdleConnections()` on the API proxy's transport; the count of servers whose IP is now
+         denied. *Acceptance:* an
+       end-to-end test in which a live shell, a live git fetch and a live LFS channel to a destination end with
+       `egress_changed` within 1 s of a narrowing reload, while a channel to a still-allowed destination keeps
+       running; a `git.lfs.*` narrowing during an LFS transfer closes that client's pooled connection mid-transfer
+       (the transfer fails, the next request is refused); a pooled API connection to a newly denied address is closed
+       and the next request through the tunnel is refused; a deterministic race test with `Register` interleaved
+       with the swap and the sweep (no channel to a denied upstream stays live); a widening ends nothing; the SSH
+       destination connections are closed only by the enforcer (no direct close from the guard).
+     - **T5 — API and console (depends on T3).** `httpapi` reads the guards' snapshots and the reload state instead of
+       the startup copies; `GET /system/egress` gains `git_lfs`, `api_proxy` and `reload`; `api/openapi.yaml`,
+       generated Go and TypeScript, and the console's egress view (current values, last reload time and result).
+       *Acceptance:* handler tests before and after a reload; `last_error` holds an error class and key path only;
+       the OpenAPI drift check is green; there is still no write operation on egress: a test asserts that `PUT`,
+       `POST`, `PATCH` and `DELETE` on the path get the status the generated router actually returns for an
+       undeclared method (pinned, whatever it is), and a test asserts that `api/openapi.yaml` declares no write
+       operation on the path.
+     - **T6 — CLI and systemd (depends on T3).** `hallpass reload` (`--config`, `--pid`, `--timeout`, `--status`,
+       `--verbose`, exit codes 0/1/2/3/4 from §1); attempt-and-hash matching; lock probe only without `--pid`;
+       `deploy/systemd/hallpass.service` `ExecReload=`; the container image's documented equivalent (`docker kill -s
+       HUP` or `docker exec … hallpass reload`). *Acceptance:* CLI tests for each exit code, including a restart-only
+       change (3, distinct from usage 2), a stale PID in the lock file with no lock held (4, nothing signalled), a
+       reload already running when it signals, a concurrent reload that loaded different file bytes (not reported as
+       this CLI's result; times out with 4), a status file naming another PID, and a `running` state that never
+       finishes (4 after `--timeout`, no hang); `--status` maps the last attempt to the same codes **only when its
+         `file_sha256` equals the current file's hash and
+       its PID is the running server's, and exits 4 for a stale `applied` (the file changed since) or a stale `3` left
+       after a timeout (and for another PID)**; a test pins the
+       default `--timeout` well below the unit's `TimeoutStartSec=`; `systemd-analyze verify` on the unit in CI, if
+       available.
+     - **T7 — Docs, threat model and status (depends on T4, T5 and T6).** `docs/operator/configuration.md` (which keys
+       are reloadable, how environment overrides behave, that dialers outside the guard are not affected, that
+       `source_addresses` does not change issued certificates or installed `from=` lines), `install.md` and a
+       configuration-management example (template, validation step, reload handler, `--status` and restart on exit
+       code 3 only), `observability.md` (metrics and an alert on `hallpass_config_last_reload_successful == 0`),
+       THREAT_MODEL T-19 (reload mitigations), TEST_STRATEGY entries, CHANGELOG (the `SIGHUP` behaviour change, with
+       the corrected statement that the old behaviour left the gateway down), a requirement in GOAL.md with the next
+       free `HP-SRV` ID, and the implementation status of this ADR and R-20. *Acceptance:* docs match the merged
+       behaviour, and the statuses distinguish implemented, tested and externally verified.
+- **Alternatives:** keep restart-only (every egress change ends all sessions); API-managed lists (rejected by ADR-0059);
+  a file watch; a Unix control socket for the CLI (a new local attack surface for little gain over a signal and a status
+  file); applying reloadable keys and ignoring restart-only ones with a warning (rejected by decision b); keeping live
+  SSH channels and applying a narrowing to new dials only (rejected by decision a); a guard-level registry that closes
+  every dialed connection, SSH included (bypasses the enforcer and its end reason, §3).
+- **Consequences:** egress changes no longer end unrelated sessions. A narrowing ends the sessions it affects right
+  away. A rejected reload leaves the previous lists active until someone fixes the file or restarts, which the CLI,
+  `systemctl reload`, the metric and the audit log all show. Values set through the environment cannot be reloaded.
+  `SIGHUP` no longer stops the gateway.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
@@ -1934,3 +2263,4 @@
 | R-17 | **Thin pushes whose new commits are deltas against host commits** (ADR-0063, security-relevant). | Today the update is refused and the agent is told to push with `--no-thin`. **Designed in ADR-0064 (implemented, T-pre to T6; design, threat analysis and task split in [security/thin-push-bases.md](security/thin-push-bases.md)):** while the pack checksum is withheld, fetch the missing commit delta bases from the host over a second upload-pack session on the same connection with the same profile, only when the profile has opted in (off by default) and `git-read` is in the grant and the current role, verify their IDs, rebuild the commits and prove the fast-forward as usual; otherwise refuse with the hint. ADR-0064 accepted 2026-11-20. Implemented (tasks in security/thin-push-bases.md §6.4): T-pre, T0 and T1–T6 done. T1 the proof core is in PR #27; T3 the gateway integration and the OpenSSH interop case (`TestOpenSSHGitThinPush`) are in PR #30; T5 (negative end-to-end cases) is in PR #33; T6 (docs and status) is in the change that adds this text. Review: the design was revised after an internal security review (2026-11-20). T1 and T3 were each independently security-reviewed and re-reviewed before merge: T1 in [PR #27](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6172600380) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128](https://github.com/aurimasniekis/go-hallpass/pull/27#pullrequestreview-6173311128)), T3 in [PR #30](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6174647590) (re-review [https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785](https://github.com/aurimasniekis/go-hallpass/pull/30#pullrequestreview-6175425785)). Opt-in per profile, off by default. **Resolved 2026-12-04 (operator decision):** the operator closed R-17 without a separate hosted-service verification; the OpenSSH interop test `TestOpenSSHGitThinPush` and the end-to-end tests cover it. Released in 0.9.0. | Resolved |
 | R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | **Implemented (ADR-0065, T0–T6, 2026-12-04; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)) and externally verified against GitHub ([evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md)):** the gateway terminates git-lfs's pure SSH protocol (`git-lfs-transfer`) and acts as the LFS client towards the host with the profile's SSH credential (`git-lfs-authenticate` upstream, then the host's HTTPS batch API), `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. `git-lfs-authenticate` from agents is refused (exit 81); profiles that have not opted in get exit 82. Tests: security e2e tests in `internal/app/git_lfs_e2e_security_test.go` and the package tests (TEST_STRATEGY.md, R-18). Operator note: git-lfs runs 8 concurrent transfers by default and the role default `max_concurrent_per_agent` is 2, so agents set `lfs.concurrenttransfers 1` or operators raise the limit for roles that use LFS. Open: the Terraform provider's `lfs` block (separate repository), locks and relaying to hosts that serve `git-lfs-transfer` (T7), other hosts than GitHub, and whether to close R-18 as resolved. | — |
 | R-19 | **Role edits end affected live channels** (ADR-0067, accepted 2026-12-04, implemented, security-related; from the PR #31 security review; revised after the design review). | Before ADR-0067 a role edit that kept the role requestable affected new SSH channels only. Implemented: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions with deadlines anchored to the enqueue time (the 5 s bound holds with many roles queued), monotonic role-version tombstones, a per-channel terminate for API tunnel channels, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk (including a host key retired after a compromise). Decided 2026-12-04 in ADR-0067 (operator, recommended answers): (a) yes, (b) no, (c) no, (d) yes: the per-request API host check (T4) and a per-batch LFS host re-read (T4); the `server.changed` trigger is deferred. Implemented (ADR-0067 T2a to T6; the residual risks are in THREAT_MODEL T-27 to T-29). Re-reviewed in [PR #49](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878). Released in 0.10.0. | — |
+| R-20 | **Live reload of the egress configuration** (ADR-0069, accepted 2026-12-05, security-related; not implemented). | **Accepted (operator decision 2026-12-05, "Recommended for all five"):** `SIGHUP` reloads instead of stopping the gateway; `hallpass reload` and systemd `ExecReload=` re-read the configuration file (no API write, no file watch, no API trigger endpoint in v1); reloadable: `egress.*`, `git.lfs.*` and `api_proxy.*` allow lists and `egress.source_addresses`; all-or-nothing validation, a reload that changes restart-only keys is rejected as a whole (CLI exit code 3, so configuration management restarts on that code only); atomic guard swap with a post-dial re-check; live SSH channels to a now-denied destination end through the enforcer (`egress_changed`), pooled HTTP connections of the API proxy and LFS clients are closed; audit event, metrics, status in `GET /system/egress`, no address values in plain audit, log or status text. | Implementation (ADR-0069 T1–T7) |
