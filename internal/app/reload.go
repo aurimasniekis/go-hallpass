@@ -65,17 +65,31 @@ type reloadPub struct {
 	lastAttempt, lastApplied *time.Time
 	lastResult, lastError    *string
 	apiAllow, apiSpecial     []string // the api_proxy lists of the running configuration, shown while the API proxy is off
+	// The lists of the running guards and the source addresses, snapshotted with the generation so a read never
+	// shows new lists with an old generation or last_* fields.
+	egress, lfs, api httpapi.EgressLists
+	sourceAddresses  []string
 }
 
 func (r *reloadState) init(cfg *config.Config, now time.Time) {
 	r.running, r.started = cfg, now
 	r.gen.Store(1)
-	r.publish()
 }
 
-// publish replaces the view served by the API. Callers hold the reload mutex (or run before serving).
-func (r *reloadState) publish() {
+// publishReload replaces the view served by the API with a snapshot of the guards, the source addresses and the reload
+// state. Callers hold the reload mutex (or run before serving).
+func (a *App) publishReload() {
+	r := &a.reload
+	lists := func(g *egress.Guard) httpapi.EgressLists {
+		l := listStrings(g.Snapshot().Lists)
+		return httpapi.EgressLists{AllowCIDRs: l["allow_cidrs"], AllowSpecialCIDRs: l["allow_special_cidrs"]}
+	}
 	p := &reloadPub{attempt: r.attempt, generation: r.gen.Load()}
+	p.egress, p.lfs = lists(a.Guard), lists(a.lfsGuard)
+	if a.apiGuard != nil {
+		p.api = lists(a.apiGuard)
+	}
+	p.sourceAddresses = slices.Clone(a.Credentials.SourceAddresses())
 	if r.running != nil {
 		p.apiAllow = slices.Clone(r.running.APIProxy.AllowCIDRs)
 		p.apiSpecial = slices.Clone(r.running.APIProxy.AllowSpecialCIDRs)
@@ -102,27 +116,24 @@ func (r *reloadState) publish() {
 // the source addresses and the reload state. It never blocks on a reload in progress.
 func (a *App) EgressState() httpapi.EgressState {
 	r := &a.reload
-	pub := r.pub.Load()
-	lists := func(g *egress.Guard) httpapi.EgressLists {
-		l := listStrings(g.Snapshot().Lists)
-		return httpapi.EgressLists{AllowCIDRs: l["allow_cidrs"], AllowSpecialCIDRs: l["allow_special_cidrs"]}
-	}
 	st := httpapi.EgressState{
-		Egress:          lists(a.Guard),
-		SourceAddresses: a.Credentials.SourceAddresses(),
-		GitLFS:          httpapi.EgressGuardState{Enabled: a.Cfg.Git.LFS.Enabled, EgressLists: lists(a.lfsGuard)},
-		Reload:          httpapi.EgressReload{Generation: 1, LoadedAt: r.started},
+		GitLFS: httpapi.EgressGuardState{Enabled: a.Cfg.Git.LFS.Enabled},
+		Reload: httpapi.EgressReload{Generation: 1, LoadedAt: r.started},
 	}
+	pub := r.pub.Load()
+	if pub == nil {
+		return st
+	}
+	st.Egress, st.SourceAddresses = pub.egress, pub.sourceAddresses
+	st.GitLFS.EgressLists = pub.lfs
 	if a.apiGuard != nil {
-		st.APIProxy = httpapi.EgressGuardState{Enabled: true, EgressLists: lists(a.apiGuard)}
-	} else if pub != nil {
+		st.APIProxy = httpapi.EgressGuardState{Enabled: true, EgressLists: pub.api}
+	} else {
 		st.APIProxy.AllowCIDRs, st.APIProxy.AllowSpecialCIDRs = pub.apiAllow, pub.apiSpecial
 	}
-	if pub != nil {
-		st.Reload.Generation, st.Reload.Attempt = pub.generation, pub.attempt
-		st.Reload.LastAttemptAt, st.Reload.LastResult = pub.lastAttempt, pub.lastResult
-		st.Reload.LastError, st.Reload.LastAppliedAt = pub.lastError, pub.lastApplied
-	}
+	st.Reload.Generation, st.Reload.Attempt = pub.generation, pub.attempt
+	st.Reload.LastAttemptAt, st.Reload.LastResult = pub.lastAttempt, pub.lastResult
+	st.Reload.LastError, st.Reload.LastAppliedAt = pub.lastError, pub.lastApplied
 	return st
 }
 
@@ -418,7 +429,7 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 	}
 
 	a.Metrics.ConfigReload(o.Result, o.FinishedAt)
-	r.publish()
+	a.publishReload()
 	a.writeReloadStatus(reloadStateIdle)
 
 	attrs := []any{slog.Uint64("attempt", o.Attempt), slog.Uint64("generation", o.Generation), slog.String("result", o.Result),

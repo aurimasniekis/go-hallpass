@@ -287,6 +287,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 			slog.Int("slots_repaired", rr.SlotsRepaired), slog.Int("slot_problems", rr.SlotProblems))
 	}
 	ok = true
+	a.publishReload() // the view GET /system/egress serves is complete from the start, before any reload
 	return a, nil
 }
 

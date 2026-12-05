@@ -482,3 +482,40 @@ func TestServeWritesIdleStatusAtStart(t *testing.T) {
 		return err == nil && st.PID == os.Getpid() && st.State == "idle" && st.Attempt == 0
 	})
 }
+
+// A read between the swap of the guards and the end of the attempt shows the old lists with the old generation; once
+// the attempt is published it shows both new (ADR-0069 §3).
+func TestEgressStateIsOneSnapshotAcrossAReload(t *testing.T) {
+	e := newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n  source_addresses: [\"203.0.113.1\"]\n")
+	old := e.a.EgressState()
+	if old.Reload.Generation != 1 || len(old.Egress.AllowCIDRs) != 1 || old.Egress.AllowCIDRs[0] != "198.51.100.0/24" ||
+		len(old.SourceAddresses) != 1 || old.SourceAddresses[0] != "203.0.113.1" {
+		t.Fatalf("startup: %+v", old)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n  source_addresses: [\"203.0.113.2\"]\n")
+	r := &e.a.reload
+	r.mu.Lock()
+	r.attempt++
+	o := &ReloadOutcome{Attempt: r.attempt, StartedAt: e.a.Clock.Now(), Generation: r.gen.Load()}
+	e.a.reloadLocked(o, map[string]any{})
+	if o.Result != ReloadApplied || e.a.Guard.Snapshot().Allow[0].String() != "203.0.113.0/24" {
+		r.mu.Unlock()
+		t.Fatalf("outcome: %+v", o)
+	}
+	mid := e.a.EgressState() // the guards are swapped, finishReload has not run
+	r.mu.Unlock()
+	if mid.Reload.Generation != 1 || mid.Reload.Attempt != 0 || len(mid.Egress.AllowCIDRs) != 1 || mid.Egress.AllowCIDRs[0] != "198.51.100.0/24" ||
+		len(mid.SourceAddresses) != 1 || mid.SourceAddresses[0] != "203.0.113.1" {
+		t.Fatalf("between swap and publish: %+v", mid)
+	}
+
+	if _, err := e.a.finishReload(context.Background(), ReloadTriggerSignal, o, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	st := e.a.EgressState()
+	if st.Reload.Generation != 2 || len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" ||
+		len(st.SourceAddresses) != 1 || st.SourceAddresses[0] != "203.0.113.2" {
+		t.Fatalf("after publish: %+v", st)
+	}
+}

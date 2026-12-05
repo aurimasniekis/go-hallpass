@@ -91,19 +91,6 @@ func TestGetEgressServesLiveStateAndReload(t *testing.T) {
 
 // There is no write operation on egress (ADR-0059, ADR-0069 §5): the generated router answers an undeclared
 // method with the status pinned here, and the specification declares only GET on the path.
-// Without a live source the generation is still at least 1.
-func TestGetEgressGenerationAtLeastOne(t *testing.T) {
-	h := newHarnessWith(t, harnessOptions{})
-	admin := h.principalClient([]string{opauth.RoleAdministrator}, opauth.MethodOIDC)
-	var b egressBody
-	r := admin.ok("getEgress", 200, "GET", "/api/v1/system/egress", nil)
-	r.json(t, &b)
-	h.spec.validate(t, "getEgress", r)
-	if b.Reload["generation"] != float64(1) {
-		t.Fatalf("generation: %s", r.body)
-	}
-}
-
 func TestEgressHasNoWriteOperation(t *testing.T) {
 	// The router has no route for an undeclared method, so it answers like any unknown endpoint.
 	const wantUndeclared = http.StatusNotFound
@@ -146,5 +133,18 @@ func TestOpenAPIDeclaresNoEgressWrite(t *testing.T) {
 	}
 	if _, ok := doc.Paths["/api/v1/system/egress"]["get"]; !ok {
 		t.Fatal("GET /api/v1/system/egress is not declared")
+	}
+}
+
+// Without a live source the generation is still at least 1.
+func TestGetEgressGenerationAtLeastOne(t *testing.T) {
+	h := newHarnessWith(t, harnessOptions{})
+	admin := h.principalClient([]string{opauth.RoleAdministrator}, opauth.MethodOIDC)
+	var b egressBody
+	r := admin.ok("getEgress", 200, "GET", "/api/v1/system/egress", nil)
+	r.json(t, &b)
+	h.spec.validate(t, "getEgress", r)
+	if b.Reload["generation"] != float64(1) {
+		t.Fatalf("generation: %s", r.body)
 	}
 }
