@@ -2,10 +2,13 @@ package apiproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,6 +169,155 @@ func TestTunnelChannelEndCancelsItsRequests(t *testing.T) {
 	case <-time.After(access.EnforcementBound):
 		t.Fatal("the request in flight was not cancelled")
 	}
+}
+
+// The transport can hand back a response after a request was canceled: it closes the upstream connection and then uses
+// a response that raced the close, which an upstream that answers when it sees the cancellation produces (Go's
+// persistConn.roundTrip). The agent still gets the cancellation, and nothing of that response. Before, the proxy
+// forwarded its header, then aborted on the cut empty body before anything was sent: the agent saw the connection
+// close without a response (EOF), and an idempotent request was retried on a new tunnel (release gate, v0.11.0).
+func TestTunnelChannelEndResponseRacingCancel(t *testing.T) {
+	f := newFx(t)
+	f.proxy.upstream = respondAfterCancel{f.proxy.transport}
+	c := f.client()
+	if st, e := f.do(c, "GET", "/repos/acme/api", ""); st != 200 {
+		t.Fatalf("read: %d %+v", st, e)
+	}
+	type out struct {
+		st   int
+		e    apiErr
+		body string
+		err  error
+	}
+	res := make(chan out, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/hang", nil)
+		if err != nil {
+			res <- out{err: err}
+			return
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			res <- out{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		o := out{st: resp.StatusCode, body: string(b), err: err}
+		_ = json.Unmarshal(b, &o.e)
+		res <- o
+	}()
+	f.waitUpstreamPath("/hang")
+	f.removeAPICapability(f.read.ID)
+	select {
+	case o := <-res:
+		if o.err != nil {
+			t.Fatalf("cancelled request: %v", o.err)
+		}
+		if o.st != http.StatusServiceUnavailable || o.e.HallPass.Code != "access_ended" {
+			t.Fatalf("cancelled request: %d %q", o.st, o.body)
+		}
+	case <-time.After(access.EnforcementBound):
+		t.Fatal("the request in flight was not cancelled")
+	}
+}
+
+// respondAfterCancel returns the fake upstream's answer to a canceled /hang (an empty 200) once its request was
+// canceled, as the transport does when that answer races the connection close.
+type respondAfterCancel struct{ rt http.RoundTripper }
+
+func (c respondAfterCancel) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.rt.RoundTrip(r)
+	if err != nil && r.URL.Path == "/hang" && r.Context().Err() != nil {
+		return &http.Response{StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, //nolint:nilerr // what the transport does
+			Header: http.Header{}, ContentLength: 0, Body: http.NoBody, Request: r}, nil
+	}
+	return resp, err
+}
+
+// A response whose header came before the channel ended, and whose body the transport still hands over after the
+// cancellation (buffered data, then a clean end), is cut where the channel ended: the agent gets the header and a
+// broken body without the late data, on the same tunnel, never a connection closed before any response.
+func TestTunnelChannelEndCutsBodyHandedOverAfterCancel(t *testing.T) {
+	f := newFx(t)
+	inFlight := make(chan struct{})
+	f.proxy.upstream = rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/slow" {
+			return f.proxy.transport.RoundTrip(r)
+		}
+		close(inFlight)
+		return &http.Response{StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+			Header: http.Header{"Content-Type": {"application/json"}}, ContentLength: -1,
+			Body: io.NopCloser(&lateBody{ctx: r.Context()}), Request: r}, nil
+	})
+	var dials atomic.Int32
+	c := f.client()
+	tr := c.Transport.(*http.Transport)
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return dial(ctx, network, addr)
+	}
+	if st, e := f.do(c, "GET", "/repos/acme/api", ""); st != 200 {
+		t.Fatalf("read: %d %+v", st, e)
+	}
+	type out struct {
+		st   int
+		body string
+		err  error
+	}
+	res := make(chan out, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, "https://"+apiHost+"/slow", nil)
+		if err != nil {
+			res <- out{err: err}
+			return
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			res <- out{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		res <- out{st: resp.StatusCode, body: string(b), err: err}
+	}()
+	select {
+	case <-inFlight:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached the upstream")
+	}
+	f.removeAPICapability(f.read.ID)
+	select {
+	case o := <-res:
+		if o.st != http.StatusOK || !errors.Is(o.err, io.ErrUnexpectedEOF) || strings.Contains(o.body, "late") {
+			t.Fatalf("cut response: %d %q %v, want 200 with a broken body and no late data", o.st, o.body, o.err)
+		}
+	case <-time.After(access.EnforcementBound):
+		t.Fatal("the response in flight was not cut")
+	}
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("%d tunnels, want one (the request was retried)", n)
+	}
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// lateBody blocks until its request is canceled, then yields data and a clean end, as a transport's buffered body can.
+type lateBody struct {
+	ctx  context.Context
+	done bool
+}
+
+func (b *lateBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	<-b.ctx.Done()
+	b.done = true
+	return copy(p, `{"late":true}`), nil
 }
 
 // A role edit reaches the tunnel's next request at once: the enforcer drops the tunnel's cached profiles on role.changed

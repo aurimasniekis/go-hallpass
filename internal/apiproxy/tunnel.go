@@ -540,6 +540,14 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 		return
 	}
 	resp, err := t.p.upstream.RoundTrip(out)
+	if err == nil && ctx.Err() != nil {
+		// The request was canceled while it was in flight, and the transport still returned a response: after a
+		// cancellation it closes the upstream connection and then uses a response that raced the close, which an
+		// upstream that answers when it sees the cancellation produces. That response came after the channel ended
+		// (or the agent left): nothing of it reaches the agent, which gets the cancellation like any other.
+		_ = resp.Body.Close()
+		resp, err = nil, context.Cause(ctx)
+	}
 	if err != nil {
 		status, code, msg := http.StatusBadGateway, "upstream", t.host+" could not be reached"
 		if errors.Is(err, context.Canceled) {
@@ -557,7 +565,11 @@ func (t *tunnel) forward(w http.ResponseWriter, r *http.Request, rawPath, rawQue
 	removeHop(h)
 	h.Del("Alt-Svc") // keep clients on this tunnel
 	w.WriteHeader(resp.StatusCode)
-	n, err := copyFlush(w, resp.Body)
+	// Send the header now: from here on a cut must reach the agent as a broken response. Left buffered, aborting the
+	// handler closes the connection before any response, and an HTTP client retries an idempotent request on a new
+	// connection as if it had never been sent.
+	_ = http.NewResponseController(w).Flush()
+	n, err := copyFlush(ctx, w, resp.Body)
 	if err == nil && ctx.Err() != nil {
 		// The transport acts on a cancellation asynchronously, so a body read can still end with io.EOF after the
 		// request was canceled: an upstream that ends its stream when it sees the cancellation sends a clean end
@@ -762,13 +774,17 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// copyFlush streams a response body, flushing after every read so event streams and long polls work.
-func copyFlush(w http.ResponseWriter, r io.Reader) (int64, error) {
+// copyFlush streams a response body, flushing after every read so event streams and long polls work. It stops once
+// ctx ends: data the transport still hands over after a cancellation is not forwarded.
+func copyFlush(ctx context.Context, w http.ResponseWriter, r io.Reader) (int64, error) {
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	var n int64
 	for {
 		k, err := r.Read(buf)
+		if ctx.Err() != nil {
+			return n, context.Cause(ctx)
+		}
 		if k > 0 {
 			if _, werr := w.Write(buf[:k]); werr != nil {
 				return n, writeError{werr}
