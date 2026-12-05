@@ -31,6 +31,20 @@ func TestSelfIdentity(t *testing.T) {
 	if d := time.Since(st); d < 0 || d > 24*time.Hour*365 {
 		t.Fatalf("implausible start %v", st)
 	}
+	id, err := BootID()
+	if err != nil || id == "" {
+		t.Fatalf("boot id %q, %v", id, err)
+	}
+	a, err := StartTicks(os.Getpid())
+	if err != nil || a == 0 {
+		t.Fatalf("ticks %d, %v", a, err)
+	}
+	if b, _ := StartTicks(os.Getpid()); a != b {
+		t.Fatal("start ticks not stable")
+	}
+	if _, err := StartTicks(0); err == nil {
+		t.Fatal("ticks for pid 0 accepted")
+	}
 	if _, err := StartTime(0); err == nil {
 		t.Fatal("pid 0 accepted")
 	}

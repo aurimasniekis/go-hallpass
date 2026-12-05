@@ -7,6 +7,15 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Changed
+
+- `hallpass reload` (lock-probe path, without `--pid`) now refuses with exit 4, signalling nothing, unless it runs in the
+  server's PID namespace and the lock holder's boot ID and start ticks match those in `reload-status.json`
+  (ADR-0069). Run it inside the server's container (`docker exec`).
+- **Upgrade note:** a server started before this change writes a status file without the identity fields, so
+  `hallpass reload` without `--pid` exits 4 with "predates the identity check" until the server is restarted. `--pid`
+  keeps working.
+
 ## [0.10.0] - 2026-12-04
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

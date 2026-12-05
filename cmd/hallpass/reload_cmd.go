@@ -33,9 +33,10 @@ type reloadEnv struct {
 	poll   time.Duration
 	// Process identity (ADR-0069 §1.2): the CLI's PID namespace and the start time of a PID in it. supported is false
 	// where /proc is not available; the lock-probe check is then skipped.
-	supported bool
-	ownNS     func() (string, error)
-	startTime func(pid int) (time.Time, error)
+	supported  bool
+	ownNS      func() (string, error)
+	startTicks func(pid int) (uint64, error)
+	bootID     func() (string, error)
 }
 
 func defaultReloadEnv() reloadEnv {
@@ -43,9 +44,10 @@ func defaultReloadEnv() reloadEnv {
 		signal: func(pid int) error { return syscall.Kill(pid, syscall.SIGHUP) },
 		poll:   100 * time.Millisecond,
 
-		supported: procident.Supported(),
-		ownNS:     procident.PIDNamespace,
-		startTime: procident.StartTime,
+		supported:  procident.Supported(),
+		ownNS:      procident.PIDNamespace,
+		startTicks: procident.StartTicks,
+		bootID:     procident.BootID,
 	}
 }
 
@@ -154,7 +156,7 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 }
 
 // verifyIdentity checks that holder, a PID read from the lock file, is the process the status file describes: same PID
-// namespace as this CLI, and the start time the server recorded. Nothing is signalled on a mismatch. Where /proc is
+// namespace as this CLI, and the same boot and start ticks the server recorded. Nothing is signalled on a mismatch. Where /proc is
 // not available there is nothing to compare and the check is skipped.
 func verifyIdentity(env reloadEnv, st *app.ReloadStatus, holder int) error {
 	if !env.supported {
@@ -164,15 +166,22 @@ func verifyIdentity(env reloadEnv, st *app.ReloadStatus, holder int) error {
 	if err != nil || own == "" {
 		return errors.New("cannot determine this process's PID namespace; nothing signalled (use --pid)")
 	}
-	if st.PIDNS == "" || st.PIDNS != own {
+	if st.PIDNS == "" || st.StartTicks == 0 || st.BootID == "" {
+		return errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server or use --pid; nothing signalled")
+	}
+	if st.PIDNS != own {
 		return errors.New("run hallpass reload inside the server's PID namespace/container; nothing signalled")
 	}
-	started, err := env.startTime(holder)
+	boot, err := env.bootID()
+	if err != nil || boot == "" {
+		return errors.New("cannot read the kernel boot id; nothing signalled (use --pid)")
+	}
+	ticks, err := env.startTicks(holder)
 	if err != nil {
 		return fmt.Errorf("cannot read the start time of pid %d; nothing signalled", holder)
 	}
-	if st.StartedAt.IsZero() || started.Sub(st.StartedAt).Abs() > procident.StartTolerance {
-		return fmt.Errorf("pid %d did not start when the reload status says the serving gateway did (stale status or reused PID); nothing signalled", holder)
+	if boot != st.BootID || ticks != st.StartTicks {
+		return fmt.Errorf("pid %d is not the process the reload status describes (stale status or reused PID); nothing signalled", holder)
 	}
 	return nil
 }

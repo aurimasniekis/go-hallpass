@@ -26,12 +26,21 @@ type reloadFixture struct {
 	signal []int
 	hook   func(pid int)
 	// Identity seams: what this CLI sees. Statuses written by finished() carry the matching values.
-	ns      string
-	started time.Time
+	ns       string
+	ticks    uint64
+	boot     string
+	nsErr    error
+	ticksErr error
+	bootErr  error
 }
 
 const (
 	testNS = "pid:[4026531836]"
+)
+
+const (
+	testBoot  = "0a1b2c3d-0000-4000-8000-000000000001"
+	testTicks = uint64(123456)
 )
 
 var testStart = time.Unix(1_700_000_000, 0).UTC()
@@ -39,7 +48,7 @@ var testStart = time.Unix(1_700_000_000, 0).UTC()
 func newReloadFixture(t *testing.T) *reloadFixture {
 	t.Helper()
 	dir := t.TempDir()
-	f := &reloadFixture{ns: testNS, started: testStart, t: t, cfg: filepath.Join(dir, "hp.yaml"), data: filepath.Join(dir, "data")}
+	f := &reloadFixture{ns: testNS, ticks: testTicks, boot: testBoot, t: t, cfg: filepath.Join(dir, "hp.yaml"), data: filepath.Join(dir, "data")}
 	if err := os.MkdirAll(f.data, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -80,15 +89,16 @@ func (f *reloadFixture) status(st app.ReloadStatus) {
 }
 
 func (f *reloadFixture) finished(pid int, attempt uint64, hash, result, class string) app.ReloadStatus {
-	return app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, Attempt: attempt, State: "idle", Last: &app.ReloadLast{
+	return app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, StartTicks: testTicks, BootID: testBoot, Attempt: attempt, State: "idle", Last: &app.ReloadLast{
 		FileSHA256: hash, Result: result, ErrorClass: class, Generation: 1}}
 }
 
 func (f *reloadFixture) run(args ...string) (int, string, string) {
 	f.t.Helper()
 	env := reloadEnv{poll: 2 * time.Millisecond, supported: true,
-		ownNS:     func() (string, error) { return f.ns, nil },
-		startTime: func(int) (time.Time, error) { return f.started, nil },
+		ownNS:      func() (string, error) { return f.ns, f.nsErr },
+		startTicks: func(int) (uint64, error) { return f.ticks, f.ticksErr },
+		bootID:     func() (string, error) { return f.boot, f.bootErr },
 		signal: func(pid int) error {
 			f.signal = append(f.signal, pid)
 			if f.hook != nil {
@@ -187,38 +197,55 @@ func TestReloadLockHolderMustBeServing(t *testing.T) {
 	}
 }
 
-// TestReloadServerReadErrorWithoutHash: the server could not read the file (no hash); that newer attempt is the answer.
+// TestReloadLockHolderIdentityMismatch: nothing is signalled unless the PID namespace, boot ID and start ticks match.
 func TestReloadLockHolderIdentityMismatch(t *testing.T) {
 	f := newReloadFixture(t)
 	pid := f.hold()
-	f.status(f.finished(pid, 3, f.hash, app.ReloadApplied, ""))
-
-	t.Run("PID namespace mismatch", func(t *testing.T) {
-		f.ns = "pid:[4026532999]"
+	good := f.finished(pid, 3, f.hash, app.ReloadApplied, "")
+	f.status(good)
+	refused := func(t *testing.T, want string) {
+		t.Helper()
 		code, _, errs := f.run()
-		if code != 4 || len(f.signal) != 0 || !strings.Contains(errs, "inside the server's PID namespace/container") {
+		if code != 4 || len(f.signal) != 0 || !strings.Contains(errs, want) {
 			t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
 		}
-		f.ns = testNS
-	})
-	t.Run("start time mismatch", func(t *testing.T) {
-		f.started = testStart.Add(time.Hour)
-		if code, _, errs := f.run(); code != 4 || len(f.signal) != 0 {
-			t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
-		}
-		f.started = testStart
-	})
-	t.Run("status without identity", func(t *testing.T) {
-		st := f.finished(pid, 3, f.hash, app.ReloadApplied, "")
-		st.PIDNS = ""
+	}
+	reset := func() {
+		f.ns, f.ticks, f.boot = testNS, testTicks, testBoot
+		f.nsErr, f.ticksErr, f.bootErr = nil, nil, nil
+		f.status(good)
+	}
+	for _, tc := range []struct {
+		name, want string
+		mutate     func(st *app.ReloadStatus)
+	}{
+		{"PID namespace mismatch", "inside the server's PID namespace/container", func(*app.ReloadStatus) { f.ns = "pid:[4026532999]" }},
+		{"start ticks mismatch", "stale status or reused PID", func(*app.ReloadStatus) { f.ticks = testTicks + 1 }},
+		{"boot id mismatch", "stale status or reused PID", func(*app.ReloadStatus) { f.boot = "other-boot" }},
+		{"own namespace unreadable", "cannot determine this process's PID namespace", func(*app.ReloadStatus) { f.nsErr = errors.New("no /proc") }},
+		{"own namespace empty", "cannot determine this process's PID namespace", func(*app.ReloadStatus) { f.ns = "" }},
+		{"start ticks unreadable", "cannot read the start time", func(*app.ReloadStatus) { f.ticksErr = errors.New("gone") }},
+		{"boot id unreadable", "cannot read the kernel boot id", func(*app.ReloadStatus) { f.bootErr = errors.New("no /proc") }},
+		{"status without start ticks", "predates the identity check", func(st *app.ReloadStatus) { st.StartTicks = 0 }},
+		{"status without boot id", "predates the identity check", func(st *app.ReloadStatus) { st.BootID = "" }},
+		{"status without namespace", "predates the identity check", func(st *app.ReloadStatus) { st.PIDNS = "" }},
+		{"status without any identity", "restart the server or use --pid", func(st *app.ReloadStatus) {
+			*st = app.ReloadStatus{PID: st.PID, Attempt: st.Attempt, State: st.State, Last: st.Last}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer reset()
+			st := good
+			tc.mutate(&st)
+			f.status(st)
+			refused(t, tc.want)
+		})
+	}
+	t.Run("zero StartedAt alone does not block (ticks decide)", func(t *testing.T) {
+		defer reset()
+		st := good
+		st.StartedAt = time.Time{}
 		f.status(st)
-		if code, _, errs := f.run(); code != 4 || len(f.signal) != 0 {
-			t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
-		}
-		f.status(f.finished(pid, 3, f.hash, app.ReloadApplied, ""))
-	})
-	t.Run("start time within tolerance signals", func(t *testing.T) {
-		f.started = testStart.Add(time.Second)
 		f.hook = func(int) { f.status(f.finished(pid, 4, f.hash, app.ReloadApplied, "")) }
 		if code, _, errs := f.run("--timeout", "5s"); code != 0 || len(f.signal) != 1 {
 			t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
@@ -229,13 +256,14 @@ func TestReloadLockHolderIdentityMismatch(t *testing.T) {
 func TestReloadExplicitPIDSkipsIdentity(t *testing.T) {
 	f := newReloadFixture(t)
 	f.ns = "pid:[1]"
-	f.started = testStart.Add(time.Hour)
+	f.ticks = testTicks + 999
 	f.hook = func(pid int) { f.status(f.finished(pid, 1, f.hash, app.ReloadApplied, "")) }
 	if code, _, errs := f.run("--pid", "77", "--timeout", "5s"); code != 0 || len(f.signal) != 1 {
 		t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
 	}
 }
 
+// TestReloadServerReadErrorWithoutHash: the server could not read the file (no hash); that newer attempt is the answer.
 func TestReloadServerReadErrorWithoutHash(t *testing.T) {
 	f := newReloadFixture(t)
 	pid := f.hold()
@@ -251,7 +279,7 @@ func TestReloadWaitsForOurAttempt(t *testing.T) {
 	pid := f.hold()
 
 	t.Run("reload already running when signalled", func(t *testing.T) {
-		running := app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, Attempt: 8, State: "running", Last: f.finished(pid, 7, f.hash, app.ReloadApplied, "").Last}
+		running := app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, StartTicks: testTicks, BootID: testBoot, Attempt: 8, State: "running", Last: f.finished(pid, 7, f.hash, app.ReloadApplied, "").Last}
 		f.status(running)
 		f.hook = func(int) {
 			// The attempt in progress ends (it read our bytes), but it is not newer than the noted one... the
@@ -290,7 +318,7 @@ func TestReloadWaitsForOurAttempt(t *testing.T) {
 	t.Run("running state that never finishes", func(t *testing.T) {
 		f.status(f.finished(pid, 1, "old", app.ReloadApplied, ""))
 		f.hook = func(int) {
-			f.status(app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, Attempt: 2, State: "running", Last: f.finished(pid, 1, f.hash, app.ReloadApplied, "").Last})
+			f.status(app.ReloadStatus{PID: pid, StartedAt: testStart, PIDNS: testNS, StartTicks: testTicks, BootID: testBoot, Attempt: 2, State: "running", Last: f.finished(pid, 1, f.hash, app.ReloadApplied, "").Last})
 		}
 		if code, _, _ := f.run("--timeout", "100ms"); code != 4 {
 			t.Fatalf("exit %d", code)

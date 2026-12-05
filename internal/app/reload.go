@@ -50,6 +50,8 @@ type reloadState struct {
 	last     *ReloadLast
 	started  time.Time // when the process started (kernel view), else when the App was built
 	pidNS    string    // identity of the PID namespace, empty when unknown
+	ticks    uint64    // raw starttime ticks of this process (/proc/self/stat field 22), 0 when unknown
+	bootID   string    // kernel boot ID, empty when unknown
 	stopping atomic.Bool
 	gen      atomic.Uint64
 }
@@ -61,6 +63,8 @@ func (r *reloadState) init(cfg *config.Config, now time.Time) {
 		r.started = t
 	}
 	r.pidNS, _ = procident.PIDNamespace()
+	r.ticks, _ = procident.StartTicks(os.Getpid())
+	r.bootID, _ = procident.BootID()
 	r.gen.Store(1)
 }
 
@@ -115,12 +119,16 @@ type ReloadLast struct {
 
 // ReloadStatus is the content of <data_dir>/reload-status.json, which "hallpass reload" reads (ADR-0069 §4).
 type ReloadStatus struct {
-	PID       int         `json:"pid"`
-	StartedAt time.Time   `json:"process_started_at"`
-	PIDNS     string      `json:"pid_namespace,omitempty"`
-	Attempt   uint64      `json:"attempt"`
-	State     string      `json:"state"`
-	Last      *ReloadLast `json:"last,omitempty"`
+	PID       int       `json:"pid"`
+	StartedAt time.Time `json:"process_started_at"`
+	PIDNS     string    `json:"pid_namespace,omitempty"`
+	// StartTicks and BootID identify the process without the wall clock (ADR-0069 §4); omitted when unknown or by
+	// servers that predate them.
+	StartTicks uint64      `json:"process_start_ticks,omitempty"`
+	BootID     string      `json:"boot_id,omitempty"`
+	Attempt    uint64      `json:"attempt"`
+	State      string      `json:"state"`
+	Last       *ReloadLast `json:"last,omitempty"`
 }
 
 // ReadReloadStatus reads the reload status file of a data directory.
@@ -377,7 +385,7 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 // writeReloadStatus rewrites the status file by rename. Callers hold the reload mutex (or run before serving).
 func (a *App) writeReloadStatus(state string) {
 	r := &a.reload
-	st := ReloadStatus{PID: os.Getpid(), StartedAt: r.started, PIDNS: r.pidNS, Attempt: r.attempt, State: state, Last: r.last}
+	st := ReloadStatus{PID: os.Getpid(), StartedAt: r.started, PIDNS: r.pidNS, StartTicks: r.ticks, BootID: r.bootID, Attempt: r.attempt, State: state, Last: r.last}
 	b, err := json.Marshal(st)
 	if err != nil {
 		return

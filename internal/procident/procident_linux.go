@@ -21,6 +21,33 @@ func PIDNamespace() (string, error) {
 	return os.Readlink("/proc/self/ns/pid")
 }
 
+// BootID returns the kernel's boot ID, which changes at every boot. With StartTicks it identifies a process without
+// depending on the wall clock (btime shifts when the clock is stepped).
+func BootID() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	id := string(bytes.TrimSpace(b))
+	if id == "" {
+		return "", errors.New("empty boot id")
+	}
+	return id, nil
+}
+
+// StartTicks returns field 22 (starttime) of /proc/<pid>/stat: clock ticks since boot, exactly as the kernel reports
+// them. It fails when the PID does not exist in the caller's PID namespace.
+func StartTicks(pid int) (uint64, error) {
+	if pid <= 0 {
+		return 0, errors.New("invalid pid")
+	}
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat") //nolint:gosec // numeric pid
+	if err != nil {
+		return 0, err
+	}
+	return parseStartTicks(b)
+}
+
 // StartTime returns when the process pid started (boot time plus the start offset in /proc/<pid>/stat), rounded to
 // the second. It fails when the PID does not exist in the caller's PID namespace.
 func StartTime(pid int) (time.Time, error) {

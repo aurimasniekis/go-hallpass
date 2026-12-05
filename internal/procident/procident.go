@@ -3,11 +3,5 @@
 // and not a reused PID or a process in another PID namespace (ADR-0069 §1.2).
 package procident
 
-import "time"
-
-// StartTolerance is how far the start time the CLI computes for a PID may differ from the one the server recorded.
-// Both come from the same /proc computation, so only boot-time rounding and clock steps apply.
-const StartTolerance = 2 * time.Second
-
 // Supported reports whether this platform can identify processes (Linux with /proc).
 func Supported() bool { return supported }
