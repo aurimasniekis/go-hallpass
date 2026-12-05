@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -311,12 +310,11 @@ type DevConfig struct {
 func Load(path string, environ []string) (*Config, error) {
 	cfg := Default()
 	if path != "" {
-		f, err := os.Open(path) //nolint:gosec // operator-supplied config path
+		data, err := readConfigFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("open config: %w", err)
+			return nil, err
 		}
-		defer f.Close()
-		if err := decode(f, cfg); err != nil {
+		if err := decode(bytes.NewReader(data), cfg); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 	}
