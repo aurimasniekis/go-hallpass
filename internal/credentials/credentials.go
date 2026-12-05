@@ -15,7 +15,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -62,6 +64,8 @@ type Service struct {
 	bus   *eventbus.Bus
 	inv   *inventory.Service
 	opts  Options
+	// srcAddrs holds the current source addresses; read per use so a reload takes effect.
+	srcAddrs atomic.Pointer[[]string]
 }
 
 // New returns a credentials service.
@@ -75,7 +79,24 @@ func New(s *store.Store, kr *keyring.Keyring, aw *audit.Writer, bus *eventbus.Bu
 	if o.Clock == nil {
 		o.Clock = clock.System{}
 	}
-	return &Service{s: s, kr: kr, audit: aw, bus: bus, inv: inv, opts: o}
+	svc := &Service{s: s, kr: kr, audit: aw, bus: bus, inv: inv, opts: o}
+	svc.SetSourceAddresses(o.SourceAddresses)
+	return svc
+}
+
+// SetSourceAddresses replaces the gateway egress addresses used for suggested from= lines and the source-address
+// critical option of certificates issued from now on (ADR-0069 reload). Issued certificates keep theirs.
+func (svc *Service) SetSourceAddresses(addrs []string) {
+	a := slices.Clone(addrs)
+	svc.srcAddrs.Store(&a)
+}
+
+// SourceAddresses returns the current gateway egress addresses (a copy).
+func (svc *Service) SourceAddresses() []string {
+	if p := svc.srcAddrs.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	return nil
 }
 
 // LoginCredential is a destination login key (public part only).
@@ -237,7 +258,7 @@ func (svc *Service) decorate(ctx context.Context, r db.LoginCredential) (*LoginC
 	if err != nil {
 		return nil, err
 	}
-	c.AuthorizedKeysLine = AuthorizedKeysLine(c.PublicKey, role, srv.Alias, svc.opts.SourceAddresses)
+	c.AuthorizedKeysLine = AuthorizedKeysLine(c.PublicKey, role, srv.Alias, svc.SourceAddresses())
 	return c, nil
 }
 

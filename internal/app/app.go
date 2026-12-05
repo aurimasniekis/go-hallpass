@@ -99,7 +99,11 @@ type App struct {
 	apiOpts    func(*apiproxy.Options)
 	lfsOpts    func(*sshproxy.LFSOptions)
 	lfsGuard   *egress.Guard
-	auditFile  *os.File
+	// apiGuard is the API proxy's egress guard; nil when api_proxy.enabled is false (ADR-0069).
+	apiGuard  *egress.Guard
+	auditFile *os.File
+
+	reload reloadState
 }
 
 // Option customizes New.
@@ -114,6 +118,17 @@ func WithAPIProxyOptions(f func(*apiproxy.Options)) Option { return func(a *App)
 // WithLFSOptions adjusts the Git LFS options of the data plane (tests: a resolver, a test CA, a port).
 func WithLFSOptions(f func(*sshproxy.LFSOptions)) Option { return func(a *App) { a.lfsOpts = f } }
 
+// WithReloadSource sets the configuration file and the environment a reload decodes (ADR-0069 §3): the file the
+// process started with and the environment it started with. Without it a reload fails with a read error.
+func WithReloadSource(path string, environ []string) Option {
+	return func(a *App) { a.reload.path, a.reload.environ = path, environ }
+}
+
+// WithReloadSignals sets the channel whose values trigger a reload while serving (the SIGHUP subscription of
+// "hallpass serve", created before the configuration is loaded). Its buffer size of one makes signals that arrive
+// during a reload collapse into one more reload.
+func WithReloadSignals(ch <-chan os.Signal) Option { return func(a *App) { a.reload.signals = ch } }
+
 // WithClock overrides the clock (tests).
 func WithClock(c clock.Clock) Option { return func(a *App) { a.Clock = c } }
 
@@ -125,6 +140,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	for _, o := range opts {
 		o(a)
 	}
+	a.reload.init(cfg, a.Clock.Now())
 	setUmask()
 	kek, err := keyring.LoadKEK(keyring.Source{Kind: cfg.KEK.Source, File: cfg.KEK.File, Production: cfg.IsProduction(),
 		DataDir: cfg.DataDir, Environ: os.Environ()})
@@ -196,12 +212,12 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	}
 	a.APIService = apiproxy.NewService(a.Store, a.Keyring, a.Audit, a.Bus, a.Inventory, a.Clock)
 	if cfg.APIProxy.Enabled {
-		apiGuard, err := egress.NewPublic(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D(), egress.WithTracking())
+		a.apiGuard, err = egress.NewPublic(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D(), egress.WithTracking())
 		if err != nil {
 			return nil, err
 		}
 		po := apiproxy.Options{Service: a.APIService, Access: a.Access, Enforcer: a.Enforcer, Engine: a.Engine,
-			Inventory: a.Inventory, Guard: apiGuard, Log: log, Clock: a.Clock}
+			Inventory: a.Inventory, Guard: a.apiGuard, Log: log, Clock: a.Clock}
 		if a.apiOpts != nil {
 			a.apiOpts(&po)
 		}

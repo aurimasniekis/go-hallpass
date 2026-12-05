@@ -25,11 +25,13 @@ import (
 
 // File names inside the data directory.
 const (
-	DBFile        = "hallpass.db"
-	LockFile      = "hallpass.lock"
-	BackupsDir    = "backups"
-	RecordingsDir = "recordings"
-	QuarantineDir = "quarantine"
+	DBFile   = "hallpass.db"
+	LockFile = "hallpass.lock"
+	// ReloadStatusFile is the egress reload status the server writes for `hallpass reload` (ADR-0069).
+	ReloadStatusFile = "reload-status.json"
+	BackupsDir       = "backups"
+	RecordingsDir    = "recordings"
+	QuarantineDir    = "quarantine"
 )
 
 // Options configure Open.

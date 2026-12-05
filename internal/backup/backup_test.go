@@ -402,6 +402,15 @@ func TestRestoreTargetRules(t *testing.T) {
 		_, err := backup.Restore(ctx, base, target, backup.RestoreOptions{KEKID: m.KEKID})
 		must(t, err)
 	})
+	t.Run("reload status file is not data", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "r")
+		must(t, store.PrepareDataDir(target))
+		must(t, os.WriteFile(filepath.Join(target, store.LockFile), nil, 0o600))
+		must(t, os.WriteFile(filepath.Join(target, store.ReloadStatusFile), []byte("{}"), 0o600))
+		must(t, os.WriteFile(filepath.Join(target, store.ReloadStatusFile+".tmp"), []byte("{}"), 0o600))
+		_, err := backup.Restore(ctx, base, target, backup.RestoreOptions{KEKID: m.KEKID})
+		must(t, err)
+	})
 	t.Run("non-empty refused, then forced", func(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "r")
 		_, err := backup.Restore(ctx, base, target, backup.RestoreOptions{})

@@ -208,7 +208,7 @@ func TestUserCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	// source-address critical option would reject 127.0.0.1, so issue without it for the live login check.
-	e.svc.opts.SourceAddresses = nil
+	e.svc.SetSourceAddresses(nil)
 	auth, _ = e.svc.RoleAuth(ctx, e.role.ID, "grt_2", "con_2")
 	client, err := destssh.Dial(ctx, e.guard, destssh.Target{Host: e.srv.Address, Port: e.srv.Port, User: "readonly", Verifier: ver, Signers: auth.Signers}, 2*time.Second)
 	if err != nil {

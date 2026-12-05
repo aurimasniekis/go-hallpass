@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +56,7 @@ func (a *App) Serve(ctx context.Context, sshLn net.Listener) error {
 	h.Deny = srv.AuditDenied
 
 	bgCtx, stopBG := context.WithCancel(context.WithoutCancel(ctx))
+	a.writeReloadStatusLocked(reloadStateIdle)
 	waitBG := a.RunBackground(bgCtx)
 	go a.Health.Run(bgCtx, 15*time.Second)
 
@@ -98,9 +100,15 @@ func (a *App) Serve(ctx context.Context, sshLn net.Listener) error {
 	metricsSrv := a.serveMetrics(bgCtx)
 	a.Log.Info("hallpass serving", attrs...)
 
+	// Signals that arrived since the top of "hallpass serve" are buffered and handled now that the gateway serves.
+	var reloads sync.WaitGroup
+	if a.reload.signals != nil {
+		reloads.Go(func() { a.runReloads(bgCtx) })
+	}
 	sshUp.Store(true)
 	a.Health.MarkReady()
 	serveErr := srv.Serve(ctx, sshLn)
+	a.reload.stopping.Store(true)
 	a.Health.MarkStopping()
 	sshUp.Store(false)
 	if metricsSrv != nil {
@@ -129,6 +137,7 @@ func (a *App) Serve(ctx context.Context, sshLn net.Listener) error {
 	srv.Wait()
 	stopBG()
 	waitBG()
+	reloads.Wait()
 	a.Log.Info("hallpass stopped")
 	return serveErr
 }
