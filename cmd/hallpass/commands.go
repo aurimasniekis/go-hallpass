@@ -31,6 +31,7 @@ func rootCommands() []*command {
 		hostkeyCommands(),
 		verifyCommand(),
 		serveCommand(),
+		reloadCommand(),
 		backupCommands(),
 		restoreCommand(),
 		anchorsCommands(),

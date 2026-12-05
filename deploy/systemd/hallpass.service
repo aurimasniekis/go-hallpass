@@ -21,6 +21,10 @@ User=hallpass
 Group=hallpass
 Environment=HALLPASS_CONFIG=/etc/hallpass/hallpass.yaml
 ExecStart=/usr/local/bin/hallpass serve
+# "systemctl reload hallpass" re-reads the configuration file (egress lists only; ADR-0069). The command waits for the
+# server's result and fails when the reload is rejected (exit 1), needs a restart (exit 3) or times out (exit 4).
+# Its --timeout (30 s) must stay well below TimeoutStartSec, which bounds this command.
+ExecReload=/usr/local/bin/hallpass reload --pid $MAINPID
 # Pending database migrations run at startup after a pre-migration snapshot (docs/operator/upgrade.md).
 Restart=on-failure
 RestartSec=5s
