@@ -80,6 +80,22 @@ container first and run them with the same mounts, e.g. `docker run --rm … IMA
 The image has no health-check command and no shell. Probe `/readyz` from the orchestrator or reverse proxy rather
 than from inside the container.
 
+## Reloading the egress configuration
+
+The egress allow lists are re-read without a restart (ADR-0069). The image has no shell, so signal the server or run the
+CLI inside the container:
+
+```sh
+docker kill -s HUP hallpass                      # fire and forget; the result is in the log and the audit trail
+docker exec hallpass hallpass reload --pid 1     # waits for the result; exit 0/1/3/4 as in the table below
+docker exec hallpass hallpass reload --status    # last attempt for the current file, no signal
+```
+
+`--pid 1` is the server's PID inside the container (the image runs it as PID 1). Exit codes: 0 applied or unchanged,
+1 rejected (invalid file), 2 usage, 3 rejected because restart-only keys changed (restart the container), 4 no running
+server, shutdown in progress, timeout, or no attempt matches the current file. `--status` exits 4 for an attempt that
+loaded other file bytes or ran in an earlier process.
+
 ## Docker Compose
 
 See [`deploy/compose.yaml`](../../deploy/compose.yaml) and [install.md](install.md#docker-compose). The stop grace period

@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/aurimasniekis/go-hallpass/internal/app"
+	"github.com/aurimasniekis/go-hallpass/internal/config"
+	"github.com/aurimasniekis/go-hallpass/internal/store"
+)
+
+// defaultReloadTimeout is how long "hallpass reload" waits for the server's attempt. It must stay well below the
+// unit's TimeoutStartSec (120 s), which bounds ExecReload= (ADR-0069 §1).
+const defaultReloadTimeout = 30 * time.Second
+
+// Exit codes of "hallpass reload" (ADR-0069 §1). Usage errors are 2 (the CLI's convention).
+const (
+	reloadExitInvalid       = 1
+	reloadExitRestartNeeded = 3
+	reloadExitNoResult      = 4
+)
+
+// reloadEnv holds the seams the tests replace.
+type reloadEnv struct {
+	signal func(pid int) error
+	poll   time.Duration
+}
+
+func defaultReloadEnv() reloadEnv {
+	return reloadEnv{
+		signal: func(pid int) error { return syscall.Kill(pid, syscall.SIGHUP) },
+		poll:   100 * time.Millisecond,
+	}
+}
+
+func reloadCommand() *command {
+	return &command{name: "reload", summary: "reload the egress configuration of the running gateway (SIGHUP) and report the result", run: func(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+		return runReload(ctx, defaultReloadEnv(), args, stdout, stderr)
+	}}
+}
+
+func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("reload", stderr)
+	path := configFlag(fs)
+	pidFlag := fs.Int("pid", 0, "PID of the server to signal (systemd passes $MAINPID); default: the holder of the data-directory lock")
+	timeout := fs.Duration("timeout", defaultReloadTimeout, "how long to wait for the server's result")
+	status := fs.Bool("status", false, "only report the last reload attempt for the current file (no signal)")
+	verbose := fs.Bool("verbose", false, "also print the file hash, PID and attempt number")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return &exitError{code: 2, err: errors.New("no configuration file: pass --config or set HALLPASS_CONFIG")}
+	}
+	if *timeout <= 0 || *pidFlag < 0 {
+		return &exitError{code: 2, err: errors.New("--timeout must be positive and --pid must not be negative")}
+	}
+	if *status && *pidFlag != 0 {
+		return &exitError{code: 2, err: errors.New("--status takes the running server from the lock file; do not combine it with --pid")}
+	}
+	cfgPath, err := filepath.Abs(*path)
+	if err != nil {
+		cfgPath = *path
+	}
+
+	// Pre-check (advisory, ADR-0069 §1): the same code as the server, on one read of the file. A restart-only change
+	// against the defaults is expected here and is not a failure; the server decides.
+	res, err := config.LoadReload(cfgPath, os.Environ(), config.Default())
+	var re *config.ReloadError
+	if err != nil && (!errors.As(err, &re) || re.Class != config.ReloadRestartRequired) {
+		if *status {
+			return &exitError{code: reloadExitNoResult, err: fmt.Errorf("cannot evaluate the current configuration file: %s", describeReloadErr(err))}
+		}
+		return &exitError{code: reloadExitInvalid, err: fmt.Errorf("configuration rejected, nothing signalled: %s", describeReloadErr(err))}
+	}
+	hash, dataDir := res.FileSHA256, res.Config.DataDir
+
+	pid := *pidFlag
+	if pid == 0 {
+		holder, held, err := store.LockHolder(filepath.Join(dataDir, store.LockFile))
+		if err != nil {
+			return &exitError{code: reloadExitNoResult, err: err}
+		}
+		if !held {
+			return &exitError{code: reloadExitNoResult, err: errors.New("no running server: the data-directory lock is not held")}
+		}
+		pid = holder
+	}
+
+	if *status {
+		st, err := app.ReadReloadStatus(dataDir)
+		if err != nil {
+			return &exitError{code: reloadExitNoResult, err: fmt.Errorf("reload status not readable: %w", err)}
+		}
+		if !matches(st, pid, hash) {
+			return &exitError{code: reloadExitNoResult, err: errors.New("no reload attempt matches the current configuration file and the running server")}
+		}
+		return report(stdout, st, hash, *verbose)
+	}
+
+	// Note the attempt counter of the server we are about to signal, then signal and wait for a newer finished one.
+	var base uint64
+	if st, err := app.ReadReloadStatus(dataDir); err == nil && st.PID == pid {
+		base = st.Attempt
+	}
+	if err := env.signal(pid); err != nil {
+		return &exitError{code: reloadExitNoResult, err: fmt.Errorf("cannot signal pid %d: %w", pid, err)}
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	tick := time.NewTicker(env.poll)
+	defer tick.Stop()
+	for {
+		if st, err := app.ReadReloadStatus(dataDir); err == nil && st.PID == pid && st.State == "idle" && st.Attempt > base && st.Last != nil {
+			// A refused attempt loaded nothing (no hash); any other result counts only for our file bytes.
+			if st.Last.Result == app.ReloadRefused || st.Last.FileSHA256 == hash {
+				return report(stdout, st, hash, *verbose)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return &exitError{code: reloadExitNoResult, err: fmt.Errorf("no result for this file within %s (the server may still be starting, busy, or reading a different file)", *timeout)}
+		case <-tick.C:
+		}
+	}
+}
+
+// matches reports whether the status describes a finished attempt of the running server for this file.
+func matches(st *app.ReloadStatus, pid int, hash string) bool {
+	return st.PID == pid && st.Last != nil && st.Last.FileSHA256 == hash
+}
+
+// report prints a finished attempt and maps it to the exit code. Only key paths and error classes are printed.
+func report(stdout io.Writer, st *app.ReloadStatus, hash string, verbose bool) error {
+	l := st.Last
+	msg := fmt.Sprintf("reload %s (generation %d)", l.Result, l.Generation)
+	if l.ErrorClass != "" {
+		msg += ": " + l.ErrorClass
+	}
+	if len(l.Keys) > 0 {
+		msg += ": " + joinKeys(l.Keys)
+	}
+	fmt.Fprintln(stdout, msg)
+	if verbose {
+		fmt.Fprintf(stdout, "pid=%d attempt=%d file_sha256=%s started=%s finished=%s\n", st.PID, st.Attempt, hash,
+			l.StartedAt.Format(time.RFC3339), l.FinishedAt.Format(time.RFC3339))
+	}
+	switch l.Result {
+	case app.ReloadApplied, app.ReloadUnchanged:
+		return nil
+	case app.ReloadRejected:
+		if l.ErrorClass == config.ReloadRestartRequired {
+			return &exitError{code: reloadExitRestartNeeded, err: errors.New("restart required: the file changes restart-only keys; the old configuration stays")}
+		}
+		return &exitError{code: reloadExitInvalid, err: errors.New("reload rejected: the old configuration stays")}
+	default:
+		return &exitError{code: reloadExitNoResult, err: fmt.Errorf("reload %s", l.Result)}
+	}
+}
+
+func joinKeys(keys []string) string {
+	s := ""
+	for i, k := range keys {
+		if i > 0 {
+			s += ", "
+		}
+		s += k
+	}
+	return s
+}
+
+// describeReloadErr gives the class and key path only: messages may quote configuration values.
+func describeReloadErr(err error) string {
+	var re *config.ReloadError
+	if errors.As(err, &re) {
+		if re.Key != "" {
+			return re.Class + ": " + re.Key
+		}
+		return re.Class
+	}
+	return "invalid configuration"
+}
