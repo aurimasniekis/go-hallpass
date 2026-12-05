@@ -498,7 +498,7 @@ func TestEgressStateIsOneSnapshotAcrossAReload(t *testing.T) {
 	r.mu.Lock()
 	r.attempt++
 	o := &ReloadOutcome{Attempt: r.attempt, StartedAt: e.a.Clock.Now(), Generation: r.gen.Load()}
-	e.a.reloadLocked(o, map[string]any{})
+	e.a.reloadLocked(context.Background(), o, map[string]any{})
 	if o.Result != ReloadApplied || e.a.Guard.Snapshot().Allow[0].String() != "203.0.113.0/24" {
 		r.mu.Unlock()
 		t.Fatalf("outcome: %+v", o)
