@@ -15,6 +15,7 @@ service first. `backup create`, `backup verify`, `anchors export`, `config` and 
 | `hallpass serve` | Run the gateway: agent SSH front end, web console and API, background workers. Applies pending migrations at startup. |
 | `hallpass migrate` | Apply pending database migrations (offline). Prints `database schema at version N (binary supports N)`. |
 | `hallpass version [--json]` | Print version information. |
+| `hallpass reload` | Re-read the configuration file of the running gateway and apply the egress lists without a restart. Exit codes 0–4, `--status` to read the last attempt. See [reload](https://github.com/aurimasniekis/go-hallpass/blob/main/docs/operator/reload.md). |
 
 ## Configuration
 

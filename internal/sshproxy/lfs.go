@@ -262,6 +262,10 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 	if o.Guard == nil {
 		return fail(CodeInternal, "git lfs", errors.New("git lfs egress policy not configured"))
 	}
+	peer, ok := upstreamAddr(client)
+	if !ok { // the egress enforcement needs the peer address: fail closed
+		return fail(CodeDestinationUnavailable, "destination connection", errors.New("destination peer is not a TCP address"))
+	}
 	lctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
@@ -277,7 +281,7 @@ func (p *Proxy) runLFS(ctx context.Context, s *Session, reg *access.ChannelReg, 
 		return fail(code, stage, err)
 	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
-		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+		CredentialRef: credRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate, Upstream: peer}
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {

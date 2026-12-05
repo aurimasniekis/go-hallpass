@@ -96,6 +96,8 @@ docker exec hallpass hallpass reload --status    # last attempt for the current 
 server, shutdown in progress, timeout, or no attempt matches the current file. `--status` exits 4 for an attempt that
 loaded other file bytes or ran in an earlier process.
 
+For what a reload does (which keys, what a narrowing does to live sessions, the audit trail), see [reload.md](reload.md).
+
 ## Docker Compose
 
 See [`deploy/compose.yaml`](../../deploy/compose.yaml) and [install.md](install.md#docker-compose). The stop grace period

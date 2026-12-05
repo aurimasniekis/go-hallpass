@@ -136,6 +136,10 @@ egress:
 | `access.enforcement_tick` | `1s` | How often the enforcer checks for ended access (the termination bound is 5 s). |
 | `access.min_remaining_to_connect` | `2s` | Grants closer to expiry than this don't start new channels. |
 
+## Reloading egress lists
+
+`egress.allow_cidrs`, `egress.allow_special_cidrs`, `egress.source_addresses`, `git.lfs.allow_cidrs`, `git.lfs.allow_special_cidrs`, `api_proxy.allow_cidrs` and `api_proxy.allow_special_cidrs` take effect with `systemctl reload hallpass` or `hallpass reload`, without a restart. Every other key is restart-only, and a file that changes one is rejected as a whole. Details: [reload](https://github.com/aurimasniekis/go-hallpass/blob/main/docs/operator/reload.md).
+
 ## Git LFS (`git.lfs`)
 
 Git LFS through git remotes (ADR-0065). An access profile must also opt in (`git.lfs.enabled` on the profile); see

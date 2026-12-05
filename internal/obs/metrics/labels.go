@@ -181,6 +181,7 @@ const (
 	EndRecordingFailed   EndReason = "recording_failed"
 	EndIdle              EndReason = "idle"
 	EndRoleChanged       EndReason = "role_changed"
+	EndEgressChanged     EndReason = "egress_changed"
 )
 
 // RecheckTrigger is what started a live-channel re-check after a role change (ADR-0067 item 15).
@@ -340,7 +341,8 @@ var (
 	enumDecChannel = newEnum(DecisionWeb, DecisionSlack, DecisionTelegram, DecisionAPI)
 	enumDecOutcome = newEnum(DecisionApproved, DecisionDenied, DecisionConflict, DecisionForbidden, DecisionError)
 	enumEndReason  = newEnum(EndExpired, EndOperator, EndAgent, EndPolicyChanged, EndAgentDisabled, EndKeyRevoked,
-		EndTargetDisabled, EndCredentialRevoked, EndLockdown, EndShutdown, EndRecordingFailed, EndIdle, EndRoleChanged)
+		EndTargetDisabled, EndCredentialRevoked, EndLockdown, EndShutdown, EndRecordingFailed, EndIdle, EndRoleChanged,
+		EndEgressChanged)
 	enumRecStage  = newEnum(RecCreate, RecWrite, RecFsync, RecFinalize, RecQueueTimeout)
 	enumSegResult = newEnum(SegmentFinalized, SegmentInterrupted, SegmentFailed)
 	enumTxResult  = newEnum(TxOK, TxBusy, TxFull, TxIO, TxCorrupt, TxConstraint, TxConflict, TxNotFound, TxCanceled, TxError)

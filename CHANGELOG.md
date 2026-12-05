@@ -7,8 +7,18 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Added
+
+- Live reload of the egress configuration (ADR-0069, R-20). `systemctl reload hallpass`, `hallpass reload` (exit codes 0–4, `--status`) and `SIGHUP` re-read the configuration file and apply the egress allow lists without a restart: `egress.allow_cidrs`, `egress.allow_special_cidrs`, `egress.source_addresses`, `git.lfs.allow_cidrs`, `git.lfs.allow_special_cidrs`, `api_proxy.allow_cidrs` and `api_proxy.allow_special_cidrs`. A file that changes any other key is rejected as a whole (exit 3: restart required).
+- A reload that narrows a list ends live SSH channels to a destination that is no longer allowed (end reason `egress_changed`, exit 87) and closes pooled connections of the API proxy and Git LFS to such addresses. A widening applies to new connections only.
+- `GET /api/v1/system/egress` serves the lists of the running guards and a `reload` object (generation, attempt, last result and error class, times). The console's egress view shows the same.
+- Metrics `hallpass_config_reloads_total`, `hallpass_config_last_reload_successful`, `hallpass_config_last_reload_timestamp_seconds` and `hallpass_config_last_successful_reload_timestamp_seconds`; audit events `config.reloaded` and `config.reload_failed`; the status file `reload-status.json` in the data directory.
+- Operator docs: [reload](docs/operator/reload.md) and [configuration management](docs/operator/configuration-management.md), with an Ansible pattern that validates, reloads, reads `--status` and restarts on exit code 3 only.
+
 ### Changed
 
+- **`SIGHUP` reloads the configuration instead of stopping the gateway.** Before, an unhandled `SIGHUP` ended the process. systemd counts that as a clean exit, so `Restart=on-failure` did not bring the gateway back, and it stayed down until someone started it again. To stop the gateway, send `SIGTERM` (for example with `systemctl stop`).
+- Configuration files over 1 MiB are refused with an error, instead of being truncated.
 - `hallpass reload` (lock-probe path, without `--pid`) now refuses with exit 4, signalling nothing, unless it runs in the
   server's PID namespace and the lock holder's boot ID and start ticks match those in `reload-status.json`
   (ADR-0069). Run it inside the server's container (`docker exec`).

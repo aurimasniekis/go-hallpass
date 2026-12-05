@@ -174,6 +174,10 @@ func New(o Options) (*Proxy, error) {
 // Close releases idle upstream connections.
 func (p *Proxy) Close() { p.transport.CloseIdleConnections() }
 
+// CloseIdleConnections closes the transport's idle upstream connections; the next request dials again, through the
+// egress guard's current policy. A narrowing reload calls it after the guard's sweep (ADR-0069 §3).
+func (p *Proxy) CloseIdleConnections() { p.transport.CloseIdleConnections() }
+
 // Client is the authenticated agent connection a tunnel belongs to.
 type Client struct {
 	ConnectionID string

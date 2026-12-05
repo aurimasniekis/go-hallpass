@@ -164,9 +164,15 @@ type ReloadOutcome struct {
 	// Reason is set for a refused attempt: shutting_down.
 	Reason string
 	// Counts holds the added and removed ranges per list, for the lists that changed.
-	Counts     map[string]ListCount
-	StartedAt  time.Time
-	FinishedAt time.Time
+	Counts map[string]ListCount
+	// ChannelsEnded is how many live SSH channels the enforcer ended because the new egress policy denies their
+	// destination (reason egress_changed). ServersDenied is how many inventory servers have a stored IP address the
+	// new egress policy denies (host names are not resolved for this); -1 when they could not be counted. Both are set
+	// for an applied attempt only.
+	ChannelsEnded int
+	ServersDenied int
+	StartedAt     time.Time
+	FinishedAt    time.Time
 }
 
 // ListCount is how many ranges one list gained and lost.
@@ -259,12 +265,12 @@ func (a *App) Reload(ctx context.Context, trigger string) (*ReloadOutcome, error
 		o.Result, o.ErrorClass = ReloadRefused, config.ReloadRefused
 		o.Reason = "shutting_down"
 	default:
-		a.reloadLocked(o, sensitive)
+		a.reloadLocked(ctx, o, sensitive)
 	}
 	return a.finishReload(ctx, trigger, o, sensitive)
 }
 
-func (a *App) reloadLocked(o *ReloadOutcome, sensitive map[string]any) {
+func (a *App) reloadLocked(ctx context.Context, o *ReloadOutcome, sensitive map[string]any) {
 	r := &a.reload
 	res, err := config.LoadReload(r.path, r.environ, r.running)
 	if res != nil {
@@ -366,10 +372,17 @@ func (a *App) reloadLocked(o *ReloadOutcome, sensitive map[string]any) {
 		return
 	}
 
-	for _, g := range gs {
+	for i, g := range gs {
 		if err := g.g.Replace(g.allow, g.special); err != nil { // already validated; keep the loud path anyway
 			o.Result, o.ErrorClass = ReloadRejected, config.ReloadInvalidValue
 			sensitive["error"] = err.Error()
+			// A partial swap is not rolled back: guards before this one are already narrowed and their own sweeps ran
+			// in Replace. a.Guard is gs[0] (see steps), so i > 0 means it was swapped: live SSH channels must still be
+			// checked against it, or they would outlive the narrowing. Unreachable in practice (the lists were parsed
+			// above), hence untested.
+			if i > 0 && gs[0].g == a.Guard {
+				o.ChannelsEnded = a.Enforcer.EgressChanged(ctx, o.StartedAt)
+			}
 			return
 		}
 	}
@@ -377,6 +390,47 @@ func (a *App) reloadLocked(o *ReloadOutcome, sensitive map[string]any) {
 	r.running = cfg
 	o.Generation = r.gen.Add(1)
 	o.Result = ReloadApplied
+	a.enforceNarrowing(ctx, o, gs)
+}
+
+// enforceNarrowing applies a swapped policy to what is already connected (ADR-0069 §3, decision a). Every guard has
+// been swapped, so every check from here on sees the new policy:
+//   - live SSH channels (shell, exec, git, LFS through its SSH upstream) whose destination the egress policy now denies
+//     end through the enforcer with reason egress_changed; their destination connections are closed only by the
+//     channels' Terminate, never by the guard (a.Guard tracks no connections);
+//   - the public guards sweep their tracked HTTP connections again (Replace already swept them; this is a no-op unless
+//     a dial raced in, and is cheap), and the API proxy's transport drops its idle connections, so the next request
+//     dials through the new policy;
+//   - inventory servers whose stored IP address is now denied are counted (they stay; their dials are refused).
+func (a *App) enforceNarrowing(ctx context.Context, o *ReloadOutcome, gs []*reloadGuard) {
+	o.ChannelsEnded = a.Enforcer.EgressChanged(ctx, o.StartedAt)
+	for _, g := range gs {
+		if g.g != a.Guard {
+			g.g.Sweep()
+		}
+	}
+	if a.APIProxy != nil {
+		a.APIProxy.CloseIdleConnections()
+	}
+	o.ServersDenied = a.serversDenied(ctx)
+}
+
+// serversDenied counts the servers whose stored address is an IP the egress policy denies; -1 when the inventory could
+// not be read.
+func (a *App) serversDenied(ctx context.Context) int {
+	srvs, err := a.Inventory.ListServers(ctx)
+	if err != nil {
+		a.Log.Warn("config reload: servers not counted", slog.String("error_class", "inventory_error"))
+		return -1
+	}
+	n := 0
+	for _, s := range srvs {
+		ip, err := netip.ParseAddr(strings.Trim(s.Address, "[]"))
+		if err == nil && a.Guard.AllowedAddr(ip) != nil {
+			n++
+		}
+	}
+	return n
 }
 
 func listStrings(l egress.Lists) map[string][]string {
@@ -418,6 +472,10 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 	if len(o.Counts) > 0 {
 		details["ranges"] = o.Counts
 	}
+	if o.Result == ReloadApplied {
+		details["channels_ended"] = o.ChannelsEnded
+		details["servers_denied"] = o.ServersDenied
+	}
 	action, outcome := "config.reload_failed", audit.OutcomeFailure
 	if ok {
 		action, outcome = "config.reloaded", audit.OutcomeSuccess
@@ -452,6 +510,9 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 		slog.String("trigger", trigger), slog.String("changed_keys", strings.Join(o.Changed, ","))}
 	for name, c := range o.Counts {
 		attrs = append(attrs, slog.Int(name+".added", c.Added), slog.Int(name+".removed", c.Removed))
+	}
+	if o.Result == ReloadApplied {
+		attrs = append(attrs, slog.Int("channels_ended", o.ChannelsEnded), slog.Int("servers_denied", o.ServersDenied))
 	}
 	if ok {
 		a.Log.Info("config reloaded", attrs...)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"syscall"
 
@@ -71,6 +72,22 @@ func dialDetail(err error) string {
 	return "destination connection failed"
 }
 
+// upstreamAddr is the peer address of a destination connection (access.Live.Upstream). ok is false when the peer is not
+// a TCP address: the zero Addr is never checked by the enforcer, so callers fail closed and refuse such a channel
+// rather than register it unchecked. Destination connections come from egress.Guard.Dial, so this is always ok in
+// practice.
+func upstreamAddr(c interface{ RemoteAddr() net.Addr }) (addr netip.Addr, ok bool) {
+	ta, isTCP := c.RemoteAddr().(*net.TCPAddr)
+	if !isTCP {
+		return netip.Addr{}, false
+	}
+	ip, ok := netip.AddrFromSlice(ta.IP)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
 func isAuthError(err error) bool {
 	var se *ssh.ServerAuthError
 	return errors.As(err, &se) || strings.Contains(err.Error(), "unable to authenticate")
@@ -88,10 +105,24 @@ func roleEnd(res *Result, live *access.Live) {
 	}
 }
 
+// refusalSource is the part of *access.Live that openRefusal reads (an interface so that a unit test can drive each
+// attribution without an enforcer).
+type refusalSource interface {
+	EgressRefused() bool
+	EndDetail() (access.RoleEnd, bool)
+}
+
 // openRefusal attributes a channel that Enforcer.Register refused because its role was edited while it was opening
 // (ADR-0067 item 8): the refusal keeps its failed_before_start reason and exit code, and its close data names the role,
 // the version the re-check read and the role_changed detail. The agent is not told more than before.
-func openRefusal(res Result, live *access.Live) Result {
+//
+// A channel refused because the egress policy no longer allows its destination (a narrowing reload while it was
+// opening, ADR-0069 §3) is attributed the same way, with the egress_changed reason in its detail and no address.
+func openRefusal(res Result, live refusalSource) Result {
+	if live.EgressRefused() {
+		res.Detail = "egress policy changed while the channel was opening (" + access.ReasonEgressChanged + ")"
+		return res
+	}
 	if re, ok := live.EndDetail(); ok {
 		res.Detail = "role changed while the channel was opening (" + access.ReasonRoleChanged + ")"
 		res.Data = map[string]any{"role_changed_detail": re.Detail, "role_id": re.RoleID, "role_version": re.RoleVersion}
@@ -118,6 +149,8 @@ func terminationDetail(reason string) string {
 		return "grant revoked by an operator"
 	case access.ReasonAgentDisabled:
 		return "agent disabled"
+	case access.ReasonEgressChanged:
+		return "egress policy changed: the destination is no longer allowed"
 	}
 	return strings.ReplaceAll(reason, "_", " ")
 }

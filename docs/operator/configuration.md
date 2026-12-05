@@ -6,7 +6,7 @@ are comma-separated (`HALLPASS_EGRESS_ALLOW_CIDRS=10.0.0.0/8,192.168.0.0/16`).
 
 Validation is strict. Unknown YAML keys, unknown `HALLPASS_*` variables and out-of-range values are errors, and every problem
 is reported at once. Run `hallpass config check --config FILE` before deploying, and `hallpass config env` to list every
-override variable.
+override variable. Files over 1 MiB are refused.
 
 Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpass.example.yaml) (secret-free).
 
@@ -100,6 +100,19 @@ Example: [`deploy/examples/hallpass.example.yaml`](../../deploy/examples/hallpas
 | `rbac.auditor_recording_export` | `false` | Auditors may export recordings. |
 | `rbac.approvers_can_lockdown` | `false` | Approvers may enable lockdown (lifting stays administrator-only). |
 | `dev.insecure_http`, `dev.auth`, `dev.seed_file` | off | Development-only features. Production rejects them. |
+
+## Live reload (ADR-0069)
+
+The keys below take effect on a reload (`systemctl reload hallpass` or `hallpass reload`) without a restart. Every other key needs a restart. How to reload, the exit codes and what a narrowing does to live sessions are in [reload.md](reload.md).
+
+| Reloadable | Restart only |
+|---|---|
+| `egress.allow_cidrs`, `egress.allow_special_cidrs`, `egress.source_addresses`, `git.lfs.allow_cidrs`, `git.lfs.allow_special_cidrs`, `api_proxy.allow_cidrs`, `api_proxy.allow_special_cidrs` | Every other key, for example `ssh.dial_timeout`, `ssh.ban.allow_cidrs`, `api_proxy.enabled`, `git.lfs.enabled`, the listeners, `mode`, `kek.*` and `data_dir`. |
+
+- A file that changes any restart-only key is rejected as a whole. Nothing is applied, and the lists in force stay.
+- `HALLPASS_*` overrides apply on reload as they do at startup. A key that the environment sets keeps the environment's value, and the reload reports it as shadowed. Changing the environment needs a restart.
+- `egress.source_addresses` changes the certificates issued after a reload and the `from=` lines suggested after it. Certificates already issued keep their `source-address` until they expire, and `from=` lines already installed on destinations do not change.
+- Clients that do not use the egress guard are not affected: OIDC discovery and the remote-backup S3 client (they have their own `allow_private_network`), the Slack and Telegram notifiers, and the event shipper.
 
 ## Git LFS (R-18)
 

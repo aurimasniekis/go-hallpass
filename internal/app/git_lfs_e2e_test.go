@@ -42,6 +42,8 @@ type lfsFx struct {
 	host     *sshtest.Server
 	ref      *lfstest.Server
 	hostRoot string
+	// guard is the fixture's LFS egress guard (resolving the test host names), built with tracking like the app's.
+	guard *egress.Guard
 
 	mu       sync.Mutex
 	hostCmds []string
@@ -59,8 +61,10 @@ func newLFSFxWith(t *testing.T, profiles map[string]inventory.RoleInput, mod fun
 	tweaks ...func(*config.Config)) *lfsFx {
 	t.Helper()
 	ref := lfstest.New(t, "acme/api.git")
+	var guard *egress.Guard
 	g := startGatewayWith(t, append([]Option{WithLFSOptions(func(o *sshproxy.LFSOptions) {
-		guard, err := egress.NewPublic([]string{"0.0.0.0/0", "::/0"}, []string{"127.0.0.0/8"}, ref, 2*time.Second)
+		var err error
+		guard, err = egress.NewPublic([]string{"0.0.0.0/0", "::/0"}, []string{"127.0.0.0/8"}, ref, 2*time.Second, egress.WithTracking())
 		must(t, err)
 		o.Guard, o.RootCAs, o.DialPort = guard, ref.Pool, ref.Port
 		o.RequestTimeout = 10 * time.Second
@@ -68,7 +72,7 @@ func newLFSFxWith(t *testing.T, profiles map[string]inventory.RoleInput, mod fun
 			mod(o)
 		}
 	})}, opts...), tweaks...)
-	f := &lfsFx{gw: g, t: t, host: g.gitRemote(profiles), ref: ref, hostRoot: t.TempDir()}
+	f := &lfsFx{gw: g, t: t, host: g.gitRemote(profiles), ref: ref, hostRoot: t.TempDir(), guard: guard}
 	f.host.Exec = func(cmd string, stdin io.Reader, stdout, stderr io.Writer) uint32 {
 		f.mu.Lock()
 		f.hostCmds = append(f.hostCmds, cmd)

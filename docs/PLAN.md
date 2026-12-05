@@ -1463,6 +1463,7 @@ check · R recovery drill · SR security review · D documentation review.
 - [x] `HP-SRV-008` Server/role disablement — WP09 — evidence: I, O — ✅ tested: server disable terminates live activity through real OpenSSH and blocks new exec (test/openssh TestOpenSSHServerDisable); role disable via the same hooks (access tests)
 - [x] `HP-SRV-009` Egress validation (anti-SSRF) — WP07 — evidence: U, I — ✅ tested (local) @ WP07: internal/egress default-deny special ranges, allow CIDRs, mixed-DNS refusal, IP-pinned dial with Control re-check
 - [x] `HP-SRV-010` Address confidentiality — WP15 — evidence: I, E — ✅ tested: addresses redacted in API without permission, absent from agent output (SSH e2e)
+- [x] `HP-SRV-011` Live reload of the egress lists — ADR-0069 T1–T7 — evidence: U, I — ✅ tested (local): guard swap, `App.Reload` and `SIGHUP`, all-or-nothing validation, live enforcement of a narrowing, `hallpass reload` exit codes; not externally verified (verification on a host and `systemd-analyze verify` in CI are open)
 
 #### HP-KEY — Destination login credentials and signing keys
 
