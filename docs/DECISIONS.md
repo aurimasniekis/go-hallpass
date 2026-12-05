@@ -1919,7 +1919,7 @@
   built with tracking), T2 (`config.LoadReload`), T3 (`App.Reload`, `SIGHUP`, audit, metrics, status file), T4 (`access.Live.Upstream`, the upstream check in `Enforcer.Register` under the enforcer mutex, the enforcer sweep with end reason `egress_changed`, the reload's HTTP step and the count of denied servers), T5 (`GET /system/egress` from the running guards plus the reload state, and the console's egress card) and T6 (`hallpass reload`, `ExecReload=`, container
   equivalent) are implemented and unit-tested (T4 also with deterministic interleaving and end-to-end tests; none externally verified; T6 implemented; `systemd-analyze verify` on the unit was checked
   locally only and is not in CI, so it stays open); T7 (this change: the operator docs, threat model, CHANGELOG and statuses) is implemented too. All seven tasks are implemented and tested; none is externally verified. Open: `systemd-analyze verify` in CI (T6) and verification on a host. Revised after the
-  design review of PR #65. Review item R-20. **Security-related:** reload lets the egress lists change without a
+  design review of PR #65. Review item R-20. **Requirement:** HP-SRV-011 (GOAL.md; checklist in PLAN.md §21; tested locally, not externally verified). **Security-related:** reload lets the egress lists change without a
   restart. The lists still come only from the configuration file (and the `HALLPASS_*` environment the process
   started with), so this relaxes no requirement and is not a "security-relevant change" in the sense of AGENTS.md.
   ADR-0059 and THREAT_MODEL T-19 hold unchanged (§5 below).

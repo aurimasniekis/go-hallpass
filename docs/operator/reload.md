@@ -15,7 +15,7 @@ Nothing else is a source of these lists. No API, console or token can set them (
 - **`egress.source_addresses`** affects the certificates issued after the reload and the `from=` lines suggested after it. Certificates already issued keep their `source-address` until they expire, and `from=` lines already installed on destinations do not change.
 - **Clients outside the egress guard are not affected:** OIDC discovery and the remote-backup S3 client (they have their own `allow_private_network`), the Slack and Telegram notifiers and the event shipper.
 - **Stored addresses.** A server whose stored IP address the new policy denies stays in the inventory, and connections to it are refused. The reload reports how many such servers there are, not which.
-- **A configuration file is required.** A gateway started without a file (only `HALLPASS_*` variables) has nothing to re-read. Every reload of such a deployment is rejected with `read_error` ("no configuration file to reload"), and `hallpass reload` exits 1.
+- **A configuration file is required.** A gateway started without a file (only `HALLPASS_*` variables) has nothing to re-read. A `SIGHUP` to such a gateway is rejected with `read_error` ("no configuration file to reload"), recorded and audited as a failed reload. `hallpass reload` itself needs a file too: with neither `--config` nor `HALLPASS_CONFIG` it exits 2 (usage error) and signals nothing.
 - **Size.** Files over 1 MiB are refused.
 
 ## How to reload
@@ -41,7 +41,7 @@ Notes:
 |---:|---|---|
 | 0 | Applied, or unchanged. | Nothing. |
 | 1 | Rejected: the file is invalid. The old configuration stays. | Fix the file, reload again. |
-| 2 | Usage error. | Fix the command. |
+| 2 | Usage error, including no configuration file (neither `--config` nor `HALLPASS_CONFIG`). | Fix the command. |
 | 3 | Rejected: restart required, because restart-only keys changed. The old configuration stays. | Restart the service: `systemctl restart hallpass`. |
 | 4 | No running server, refused during shutdown, timed out, or the status could not be read. | Check `systemctl status hallpass`, then `hallpass reload --status`. |
 
@@ -50,6 +50,8 @@ Notes:
 ## Checking the last attempt: `--status`
 
 `hallpass reload --status --config FILE` sends no signal. It reads `<data_dir>/reload-status.json` and reports the last finished attempt only when that attempt is for the **current** file (same SHA-256) and the **running** server. It uses the codes above. For an attempt that does not match, for example because the file changed after it, the server restarted or the attempt timed out, it exits 4 and says that no attempt matches the current file.
+
+`--status` exits **4, never 1**, when the current file fails the local pre-check (invalid, or not readable as the invoking user): it cannot tell a bad file from an environment that differs from the unit's, so it reports that no result can be given. Exit 1 from `--status` means the server itself rejected the attempt for this file.
 
 Use it after a failed `systemctl reload`, because systemctl reports only that the reload failed, not the code. The Ansible pattern in [configuration-management.md](configuration-management.md) does exactly that.
 
