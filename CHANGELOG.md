@@ -7,6 +7,11 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-05
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
 ### Added
 
 - Live reload of the egress configuration (ADR-0069, R-20). `systemctl reload hallpass`, `hallpass reload` (exit codes 0–4, `--status`) and `SIGHUP` re-read the configuration file and apply the egress allow lists without a restart: `egress.allow_cidrs`, `egress.allow_special_cidrs`, `egress.source_addresses`, `git.lfs.allow_cidrs`, `git.lfs.allow_special_cidrs`, `api_proxy.allow_cidrs` and `api_proxy.allow_special_cidrs`. A file that changes any other key is rejected as a whole (exit 3: restart required).
@@ -560,7 +565,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.0...v0.8.1
