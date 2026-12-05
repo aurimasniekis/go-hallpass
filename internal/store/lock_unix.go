@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -33,6 +34,31 @@ func AcquireLock(path string) (*Lock, error) {
 		_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
 	}
 	return &Lock{f: f}, nil
+}
+
+// LockHolder reports whether another process holds the lock at path, and if so the PID it wrote. It probes with a
+// non-blocking flock and releases at once, so it must not run while this process is about to start a server on the
+// same directory (the probe can make that start fail with ErrLocked). A missing file means no holder.
+func LockHolder(path string) (pid int, held bool, err error) {
+	f, err := os.OpenFile(path, os.O_RDONLY, 0) //nolint:gosec // path inside the data dir
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("open lock file: %w", err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil { //nolint:gosec // fd fits int
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return 0, false, fmt.Errorf("probe %s: %w", path, err)
+		}
+		b := make([]byte, 32)
+		n, _ := f.ReadAt(b, 0)
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(b[:n])))
+		return pid, pid > 0, nil
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:gosec // fd fits int
+	return 0, false, nil
 }
 
 // Release unlocks and closes the lock file.

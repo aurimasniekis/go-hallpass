@@ -66,6 +66,7 @@ export type LoginCredential = S['LoginCredential'];
 export type UserCA = S['UserCA'];
 export type GatewayHostKey = S['GatewayHostKey'];
 export type SSHBan = S['SSHBan'];
+export type Egress = S['Egress'];
 
 // policy
 export type PolicyRule = S['PolicyRule'];

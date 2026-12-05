@@ -158,6 +158,66 @@ func TestReloadApplies(t *testing.T) {
 	}
 }
 
+// EgressState (GET /system/egress) shows the running guards and the reload state before and after reloads, and the
+// error of a rejected attempt is a class and key path only.
+func TestEgressStateFollowsReloads(t *testing.T) {
+	e := newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	st := e.a.EgressState()
+	if len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "198.51.100.0/24" || !st.GitLFS.Enabled || !st.APIProxy.Enabled ||
+		st.Reload.Generation != 1 || st.Reload.Attempt != 0 || st.Reload.LastResult != nil || st.Reload.LoadedAt.IsZero() {
+		t.Fatalf("start: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n  source_addresses: [\"203.0.113.9\"]\n")
+	_, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	must(t, err)
+	st = e.a.EgressState()
+	if len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" || len(st.SourceAddresses) != 1 || st.SourceAddresses[0] != "203.0.113.9" ||
+		st.Reload.Generation != 2 || st.Reload.Attempt != 1 || st.Reload.LastResult == nil || *st.Reload.LastResult != ReloadApplied ||
+		st.Reload.LastError != nil || st.Reload.LastAppliedAt == nil || st.Reload.LastAttemptAt == nil {
+		t.Fatalf("after applied: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\nssh:\n  dial_timeout: 7s\n")
+	if _, err := e.a.Reload(context.Background(), ReloadTriggerSignal); err == nil {
+		t.Fatal("restart-only change accepted")
+	}
+	st = e.a.EgressState()
+	if st.Reload.Generation != 2 || st.Reload.Attempt != 2 || *st.Reload.LastResult != ReloadRejected || st.Reload.LastError == nil ||
+		*st.Reload.LastError != config.ReloadRestartRequired+": ssh.dial_timeout" || st.Reload.LastAppliedAt == nil ||
+		len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" {
+		t.Fatalf("after rejected: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.77/33\"]\n")
+	_, _ = e.a.Reload(context.Background(), ReloadTriggerSignal)
+	st = e.a.EgressState()
+	if st.Reload.LastError == nil || strings.Contains(*st.Reload.LastError, "203.0.113.77") || !strings.HasSuffix(*st.Reload.LastError, "egress.allow_cidrs") {
+		t.Fatalf("last_error: %v", st.Reload.LastError)
+	}
+}
+
+// git_lfs.enabled follows the configuration, and the generation served is the one published with the last_* fields.
+func TestEgressStateLFSEnabledAndGenerationInvariant(t *testing.T) {
+	e := newReloadEnv(t, "git:\n  lfs:\n    enabled: false\negress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	if st := e.a.EgressState(); st.GitLFS.Enabled {
+		t.Fatalf("git_lfs.enabled = true with git.lfs.enabled: false")
+	}
+	e = newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	if st := e.a.EgressState(); !st.GitLFS.Enabled {
+		t.Fatalf("git_lfs.enabled = false by default")
+	}
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n")
+	_, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	must(t, err)
+	// The published view carries its own generation: advancing the live counter alone changes nothing a GET shows.
+	e.a.reload.gen.Add(5)
+	st := e.a.EgressState()
+	if st.Reload.Generation != 2 || st.Reload.Attempt != 1 || st.Reload.LastResult == nil || *st.Reload.LastResult != ReloadApplied {
+		t.Fatalf("generation not tied to the published attempt: %+v", st.Reload)
+	}
+}
+
 func TestReloadRejections(t *testing.T) {
 	const start = "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n"
 	cases := []struct {
@@ -230,11 +290,17 @@ func TestReloadAPIProxyDisabled(t *testing.T) {
 	if e.a.apiGuard != nil {
 		t.Fatal("api guard exists with the proxy disabled")
 	}
+	if st := e.a.EgressState(); st.APIProxy.Enabled || len(st.APIProxy.AllowCIDRs) != 1 || st.APIProxy.AllowCIDRs[0] != "198.51.100.0/24" {
+		t.Fatalf("state with the proxy disabled: %+v", st.APIProxy)
+	}
 	e.write(t, "api_proxy:\n  enabled: false\n  allow_cidrs: [\"198.51.100.0/24\", \"203.0.113.0/24\"]\n")
 	o, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
 	must(t, err)
 	if o.Result != ReloadApplied || len(o.Changed) == 0 || o.Changed[0] != "api_proxy.allow_cidrs" {
 		t.Fatalf("outcome: %+v", o)
+	}
+	if st := e.a.EgressState(); st.APIProxy.Enabled || len(st.APIProxy.AllowCIDRs) != 2 {
+		t.Fatalf("state after reload with the proxy disabled: %+v", st.APIProxy)
 	}
 }
 
@@ -415,4 +481,41 @@ func TestServeWritesIdleStatusAtStart(t *testing.T) {
 		st, err := ReadReloadStatus(e.a.Cfg.DataDir)
 		return err == nil && st.PID == os.Getpid() && st.State == "idle" && st.Attempt == 0
 	})
+}
+
+// A read between the swap of the guards and the end of the attempt shows the old lists with the old generation; once
+// the attempt is published it shows both new (ADR-0069 §3).
+func TestEgressStateIsOneSnapshotAcrossAReload(t *testing.T) {
+	e := newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n  source_addresses: [\"203.0.113.1\"]\n")
+	old := e.a.EgressState()
+	if old.Reload.Generation != 1 || len(old.Egress.AllowCIDRs) != 1 || old.Egress.AllowCIDRs[0] != "198.51.100.0/24" ||
+		len(old.SourceAddresses) != 1 || old.SourceAddresses[0] != "203.0.113.1" {
+		t.Fatalf("startup: %+v", old)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n  source_addresses: [\"203.0.113.2\"]\n")
+	r := &e.a.reload
+	r.mu.Lock()
+	r.attempt++
+	o := &ReloadOutcome{Attempt: r.attempt, StartedAt: e.a.Clock.Now(), Generation: r.gen.Load()}
+	e.a.reloadLocked(o, map[string]any{})
+	if o.Result != ReloadApplied || e.a.Guard.Snapshot().Allow[0].String() != "203.0.113.0/24" {
+		r.mu.Unlock()
+		t.Fatalf("outcome: %+v", o)
+	}
+	mid := e.a.EgressState() // the guards are swapped, finishReload has not run
+	r.mu.Unlock()
+	if mid.Reload.Generation != 1 || mid.Reload.Attempt != 0 || len(mid.Egress.AllowCIDRs) != 1 || mid.Egress.AllowCIDRs[0] != "198.51.100.0/24" ||
+		len(mid.SourceAddresses) != 1 || mid.SourceAddresses[0] != "203.0.113.1" {
+		t.Fatalf("between swap and publish: %+v", mid)
+	}
+
+	if _, err := e.a.finishReload(context.Background(), ReloadTriggerSignal, o, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	st := e.a.EgressState()
+	if st.Reload.Generation != 2 || len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" ||
+		len(st.SourceAddresses) != 1 || st.SourceAddresses[0] != "203.0.113.2" {
+		t.Fatalf("after publish: %+v", st)
+	}
 }

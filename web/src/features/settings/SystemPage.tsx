@@ -10,6 +10,7 @@ import { ErrorState, LoadingState, PermissionDenied } from '../../ds/states';
 import { StatusBadge } from '../../ds/StatusBadge';
 import { formatDateTime } from '../../lib/format';
 import { usePermissions } from '../../lib/usePermissions';
+import { EgressCard } from './EgressCard';
 import { SshBansCard } from './SshBans';
 import { SystemControls } from './SystemControls';
 import { ResponsiveTable } from '../../ds/DataTable';
@@ -92,6 +93,7 @@ export function SystemPage() {
           )}
         </Card>
         <SystemControls />
+        <EgressCard />
         <SshBansCard />
         <Card title="Gateway host keys" size="small">
           <p className="hp-card-intro">
