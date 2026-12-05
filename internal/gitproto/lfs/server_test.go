@@ -781,3 +781,108 @@ func TestSanitizeMessage(t *testing.T) {
 		t.Fatal("empty or unbounded message")
 	}
 }
+
+// chunkBody serves data in small reads and cancels the channel when the read position reaches cancelAt; afterwards
+// it fails like the upstream body does (the transfer was cancelled).
+type chunkBody struct {
+	data     []byte
+	chunk    int
+	cancelAt int
+	cancel   context.CancelFunc
+	pos      int
+	failed   bool // fail reads after the cancel; otherwise keep serving (a body that ignores the channel)
+}
+
+func (b *chunkBody) Read(p []byte) (int, error) {
+	if b.failed && b.pos >= b.cancelAt {
+		return 0, context.Canceled
+	}
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.chunk, len(b.data)-b.pos)
+	copy(p, b.data[b.pos:b.pos+n])
+	b.pos += n
+	if b.pos >= b.cancelAt {
+		b.cancel()
+	}
+	return n, nil
+}
+func (b *chunkBody) Close() error { return nil }
+
+// objectBytes counts the object data packets of a get-object response.
+func objectBytes(t *testing.T, out string) int {
+	t.Helper()
+	i := strings.LastIndex(out, "status 200\n"+"") // the get-object header precedes its delim
+	if i >= 0 {
+		i += strings.Index(out[i:], delimPkt)
+	}
+	if i < 0 {
+		t.Fatalf("no delim: %q", out)
+	}
+	r := newPktReader(strings.NewReader(out[i+4:]))
+	total := 0
+	for {
+		kind, b, err := r.next(maxPktData)
+		if err != nil {
+			return total
+		}
+		if kind == pktFlush {
+			t.Fatal("stream was terminated with a flush-pkt")
+		}
+		total += len(b)
+	}
+}
+
+// TestGetCancelDuringSecondPacket: the channel ends while the second packet is being read in small chunks. The first
+// packet is held back until the second is complete, so no object byte may reach the agent, and the stream is not
+// terminated.
+func TestGetCancelDuringSecondPacket(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 5000) // 80000 bytes
+	size := int64(len(data))
+	oid := oidOf(data)
+	for name, failed := range map[string]bool{"body fails": true, "body ignores the cancel": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := newFake()
+			f.store(oid, data)
+			f.getHook = func(string) (io.ReadCloser, error) {
+				// cancel in the middle of the second packet
+				return &chunkBody{data: data, chunk: 1000, cancelAt: maxPktData + 5000, cancel: cancel, failed: failed}, nil
+			}
+			var out strings.Builder
+			in := cliHello + batchReq(stdArgs, oid+" "+itoa(size)) + getReq(oid, size) + quitReq
+			err := Serve(ctx, strings.NewReader(in), &out, Config{Operation: Download, Backend: f})
+			if err == nil {
+				t.Fatal("serve succeeded after the channel ended")
+			}
+			if n := objectBytes(t, out.String()); n != 0 {
+				t.Fatalf("%d object bytes reached the agent after the cancel", n)
+			}
+		})
+	}
+}
+
+// TestGetCancelBeforeFinalPacket: the whole object is read and verified, then the channel ends; the held last packet
+// and the closing flush-pkt are not sent.
+func TestGetCancelBeforeFinalPacket(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 100) // one packet
+	size := int64(len(data))
+	oid := oidOf(data)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := newFake()
+	f.store(oid, data)
+	f.getHook = func(string) (io.ReadCloser, error) {
+		return &chunkBody{data: data, chunk: 100, cancelAt: len(data), cancel: cancel}, nil
+	}
+	var out strings.Builder
+	in := cliHello + batchReq(stdArgs, oid+" "+itoa(size)) + getReq(oid, size) + quitReq
+	if err := Serve(ctx, strings.NewReader(in), &out, Config{Operation: Download, Backend: f}); err == nil {
+		t.Fatal("serve succeeded after the channel ended")
+	}
+	if n := objectBytes(t, out.String()); n != 0 {
+		t.Fatalf("%d object bytes sent after the cancel", n)
+	}
+}
