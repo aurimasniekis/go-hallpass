@@ -43,6 +43,9 @@ const (
 	// ReasonRoleChanged ends a live channel whose role changed so that the channel's check fails or the settings it
 	// runs under changed (ADR-0067 item 11).
 	ReasonRoleChanged = "role_changed"
+	// ReasonEgressChanged ends a live channel whose destination address a reloaded egress policy no longer allows
+	// (ADR-0069 §3).
+	ReasonEgressChanged = "egress_changed"
 	// ReasonResponseAborted ends the channels of an API tunnel whose connection was closed because a response was cut
 	// mid-body (ADR-0067 item 9). It is a close reason of channel records, not of grants.
 	ReasonResponseAborted = "response_aborted"

@@ -343,6 +343,10 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 	if s.Git != nil && s.Git.LFS != nil {
 		return p.runLFS(ctx, s, reg, in, client, auth.CredentialRef, auth.Kind, &term)
 	}
+	peer, ok := upstreamAddr(client)
+	if !ok { // the egress enforcement needs the peer address: fail closed
+		return fail(CodeDestinationUnavailable, "destination connection", errors.New("destination peer is not a TCP address"))
+	}
 	var sess remoteSession
 	var sub *subsystemSession
 	if s.FileTransfer {
@@ -365,7 +369,7 @@ func (p *Proxy) run(ctx context.Context, s *Session, reg *access.ChannelReg, in 
 		return fail(code, stage, err)
 	}
 	live := &access.Live{ChannelID: reg.ChannelID, ConnectionID: s.ConnectionID, AgentID: s.AgentID, KeyID: s.KeyID, GrantID: reg.Grant.ID,
-		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate}
+		CredentialRef: auth.CredentialRef, ExpiresAt: reg.Grant.ExpiresAt, Terminate: t.terminate, Upstream: peer}
 	reg.FillLive(live, in)
 	if p.o.Enforcer != nil {
 		if err := p.o.Enforcer.Register(ctx, live); err != nil {

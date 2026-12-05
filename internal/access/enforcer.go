@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,8 +44,25 @@ type Live struct {
 	Input       RegisterInput
 	Settings    string
 
-	once    sync.Once
-	roleEnd atomic.Pointer[RoleEnd]
+	// Upstream is the peer address of the channel's destination connection (ADR-0069 §3), set by sshproxy for shell,
+	// exec, git and LFS channels (an LFS channel's SSH connection to the git host). Register refuses a channel whose
+	// Upstream the egress policy denies, and a narrowing reload ends it with ReasonEgressChanged. The zero value (API
+	// tunnel channels, whose upstream changes per request) is never checked.
+	Upstream netip.Addr
+
+	once          sync.Once
+	roleEnd       atomic.Pointer[RoleEnd]
+	egressRefused atomic.Bool
+}
+
+// EgressRefused reports whether Register refused the channel because the egress policy denies its Upstream (the policy
+// was narrowed while the channel was opening). It is set before Register returns.
+func (l *Live) EgressRefused() bool { return l.egressRefused.Load() }
+
+// EgressPolicy is the current egress policy as the enforcer sees it: *egress.Guard, which loads its policy atomically
+// on every call.
+type EgressPolicy interface {
+	AllowedAddr(ip netip.Addr) error
 }
 
 // RoleEnd describes a channel ended with ReasonRoleChanged (ADR-0067 item 11).
@@ -119,7 +137,33 @@ type Enforcer struct {
 	mono    monoClock     // pass deadlines
 	budget  time.Duration // pass budget, counted from the enqueue
 	recheck func(ctx context.Context, roleID string, chans []LiveCheck) (*RecheckResult, error)
+
+	// egress is the destination egress policy (ADR-0069 §3): Register checks Live.Upstream against it under mu, and
+	// EgressChanged sweeps under mu. Nil: upstreams are not checked.
+	egress EgressPolicy
+
+	hook func(s enfStage) // test hook; nil in production
 }
+
+// enfStage names the points where the enforcer's test hook runs (deterministic interleaving tests, ADR-0069 T4).
+type enfStage int
+
+const (
+	stageRegisterStart enfStage = iota // Register entered, before it takes mu
+	stageRegisterAdmit                 // Register holds mu, every admission check passed, before the channel is added
+	stageSweepStart                    // EgressChanged entered, before it takes mu
+	stageSweepLocked                   // EgressChanged holds mu, before it reads the live set
+)
+
+func (e *Enforcer) at(s enfStage) {
+	if e.hook != nil {
+		e.hook(s)
+	}
+}
+
+// SetEgress sets the egress policy that Register checks upstreams against and EgressChanged sweeps with. Call it once,
+// before Run and before the first Register.
+func (e *Enforcer) SetEgress(p EgressPolicy) { e.egress = p }
 
 type roleTombstone struct {
 	version int64
@@ -156,13 +200,20 @@ func NewEnforcer(svc *Service, bus *eventbus.Bus, tick time.Duration) *Enforcer 
 // and refuses the channel with ErrAccessEnded if the check fails, cannot finish in time, or the role changed once more
 // meanwhile (ADR-0067 item 8). Register can therefore wait up to RecheckBudget; canceling ctx ends the wait and
 // refuses the channel.
+//
+// Register also refuses, with ErrAccessEnded and EgressRefused set, a channel whose Upstream the current egress policy
+// denies (ADR-0069 §3). The check runs under the enforcer mutex, and EgressChanged runs under the same mutex after a
+// reload swapped the policy, so a channel registering concurrently with a narrowing is either in the set the sweep
+// reads (and ended by it) or checked against the new policy (and refused).
 func (e *Enforcer) Register(ctx context.Context, l *Live) error {
+	e.at(stageRegisterStart)
 	e.mu.Lock()
 	if err := e.admitLocked(l); err != nil {
 		e.mu.Unlock()
 		return err
 	}
 	if !e.roleStaleLocked(l) {
+		e.at(stageRegisterAdmit)
 		e.addLocked(l)
 		e.mu.Unlock()
 		return nil
@@ -200,11 +251,13 @@ func (e *Enforcer) Register(ctx context.Context, l *Live) error {
 		l.roleEnd.Store(&RoleEnd{Detail: DetailCheckFailed, RoleID: l.RoleID, RoleVersion: e.roleTomb[l.RoleID].version})
 		return ErrAccessEnded // the role changed again: refuse rather than loop
 	}
+	e.at(stageRegisterAdmit)
 	e.addLocked(l)
 	return nil
 }
 
-// admitLocked makes Register's in-memory checks: ended grant, revoked key or credential, expiry.
+// admitLocked makes Register's in-memory checks: ended grant, revoked key or credential, expiry, and the egress policy
+// for the channel's upstream.
 func (e *Enforcer) admitLocked(l *Live) error {
 	if _, ok := e.ended[l.GrantID]; ok {
 		return ErrAccessEnded
@@ -218,7 +271,17 @@ func (e *Enforcer) admitLocked(l *Live) error {
 	if !e.svc.opts.Clock.Now().Before(l.ExpiresAt) {
 		return ErrAccessEnded
 	}
+	if e.egressDeniedLocked(l) {
+		l.egressRefused.Store(true)
+		return ErrAccessEnded
+	}
 	return nil
+}
+
+// egressDeniedLocked reports whether the current egress policy denies l's upstream. A channel without an upstream (API
+// tunnel channels) is never denied here.
+func (e *Enforcer) egressDeniedLocked(l *Live) bool {
+	return e.egress != nil && l.Upstream.IsValid() && e.egress.AllowedAddr(l.Upstream) != nil
 }
 
 // roleStaleLocked reports whether l's role changed after the version l was checked against.
