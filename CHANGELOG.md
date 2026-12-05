@@ -7,14 +7,27 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-05
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+This is the first published release with the changes of 0.11.0 (not published), see 0.11.0 below: live reload of the
+egress configuration (`systemctl reload hallpass`, `hallpass reload`, `SIGHUP`), `SIGHUP` now reloads instead of
+stopping the gateway, config files over 1 MiB are refused, and the upgrade note about restarting once.
+
 ### Fixed
 
 - API proxy: a request in flight when its tunnel channel ends (role edit, revocation, expiry) is always answered with
   `503 access_ended`. When the API's answer to the cancellation raced it, the proxy could close the tunnel connection
   without any response, so the client saw EOF, and an HTTP client retried an idempotent request on a new tunnel (where
   the policy refused it again). Response data the transport hands over after the cancellation is no longer forwarded.
+- Git LFS: a download stops being forwarded once its channel has ended. A packet read before the cancellation is not
+  written after it.
 
 ## [0.11.0] - 2026-12-05
+
+> **Not published.** The release gate failed, so this version was not published; these changes ship in 0.11.1.
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
 > [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
@@ -572,7 +585,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.8.1...v0.9.0
