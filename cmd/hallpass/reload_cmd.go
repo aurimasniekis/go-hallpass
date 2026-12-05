@@ -90,6 +90,11 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 		if !held {
 			return &exitError{code: reloadExitNoResult, err: errors.New("no running server: the data-directory lock is not held")}
 		}
+		// Restore, migrate, keys and backup hold the same lock and die on SIGHUP: signal only a process that the
+		// status file (written by the serving gateway only) names as the holder (ADR-0069 §1).
+		if st, err := app.ReadReloadStatus(dataDir); err != nil || st.PID != holder {
+			return &exitError{code: reloadExitNoResult, err: errors.New("the lock holder is not a serving gateway (no reload status names its PID); nothing signalled")}
+		}
 		pid = holder
 	}
 
@@ -118,8 +123,9 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 	defer tick.Stop()
 	for {
 		if st, err := app.ReadReloadStatus(dataDir); err == nil && st.PID == pid && st.State == "idle" && st.Attempt > base && st.Last != nil {
-			// A refused attempt loaded nothing (no hash); any other result counts only for our file bytes.
-			if st.Last.Result == app.ReloadRefused || st.Last.FileSHA256 == hash {
+			// An attempt without a hash loaded nothing (refused, or a read error on the server's side); any other
+			// result counts only for our file bytes.
+			if st.Last.Result == app.ReloadRefused || st.Last.FileSHA256 == "" || st.Last.FileSHA256 == hash {
 				return report(stdout, st, hash, *verbose)
 			}
 		}

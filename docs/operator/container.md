@@ -87,11 +87,11 @@ CLI inside the container:
 
 ```sh
 docker kill -s HUP hallpass                      # fire and forget; the result is in the log and the audit trail
-docker exec hallpass hallpass reload --pid 1     # waits for the result; exit 0/1/3/4 as in the table below
+docker exec hallpass hallpass reload --pid 1     # waits for the result; exit codes below
 docker exec hallpass hallpass reload --status    # last attempt for the current file, no signal
 ```
 
-`--pid 1` is the server's PID inside the container (the image runs it as PID 1). Exit codes: 0 applied or unchanged,
+`--pid 1` is the server's PID inside the container; it assumes the image's exec-form entrypoint (the server is PID 1). With `docker run --init` or compose `init: true`, PID 1 is the init process: leave `--pid` out, and the CLI finds the server through the data-directory lock (it signals the lock holder only if the reload status file names it). Exit codes: 0 applied or unchanged,
 1 rejected (invalid file), 2 usage, 3 rejected because restart-only keys changed (restart the container), 4 no running
 server, shutdown in progress, timeout, or no attempt matches the current file. `--status` exits 4 for an attempt that
 loaded other file bytes or ran in an earlier process.

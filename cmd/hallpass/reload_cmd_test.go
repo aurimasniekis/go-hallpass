@@ -162,6 +162,30 @@ func TestReloadNoServerNothingSignalled(t *testing.T) {
 	}
 }
 
+// TestReloadLockHolderMustBeServing: restore, migrate, keys and backup hold the lock but die on SIGHUP.
+func TestReloadLockHolderMustBeServing(t *testing.T) {
+	f := newReloadFixture(t)
+	pid := f.hold()
+	if code, _, errs := f.run(); code != 4 || len(f.signal) != 0 {
+		t.Fatalf("no status file: exit %d signals %v: %s", code, f.signal, errs)
+	}
+	f.status(f.finished(pid+1, 3, f.hash, app.ReloadApplied, ""))
+	if code, _, errs := f.run(); code != 4 || len(f.signal) != 0 {
+		t.Fatalf("status names another pid: exit %d signals %v: %s", code, f.signal, errs)
+	}
+}
+
+// TestReloadServerReadErrorWithoutHash: the server could not read the file (no hash); that newer attempt is the answer.
+func TestReloadServerReadErrorWithoutHash(t *testing.T) {
+	f := newReloadFixture(t)
+	pid := f.hold()
+	f.status(f.finished(pid, 1, f.hash, app.ReloadApplied, ""))
+	f.hook = func(p int) { f.status(f.finished(p, 2, "", app.ReloadRejected, config.ReloadReadError)) }
+	if code, _, errs := f.run("--timeout", "5s"); code != 1 || len(f.signal) != 1 {
+		t.Fatalf("exit %d signals %v: %s", code, f.signal, errs)
+	}
+}
+
 func TestReloadWaitsForOurAttempt(t *testing.T) {
 	f := newReloadFixture(t)
 	pid := f.hold()
@@ -249,11 +273,15 @@ func TestReloadStatusMatchesFileAndPID(t *testing.T) {
 	}
 
 	// A stale applied (the file changed since) and a stale 3 (left after a timeout) both exit 4.
-	f.status(f.finished(pid, 3, f.hash, app.ReloadApplied, ""))
-	f.status(f.finished(pid, 3, f.hash, app.ReloadRejected, config.ReloadRestartRequired))
+	oldHash := f.hash
+	f.status(f.finished(pid, 3, oldHash, app.ReloadApplied, ""))
 	f.writeConfig("ssh:\n  dial_timeout: 7s\n")
 	if code, _, errs := f.run("--status"); code != 4 {
-		t.Fatalf("stale file: exit %d %s", code, errs)
+		t.Fatalf("stale applied: exit %d %s", code, errs)
+	}
+	f.status(f.finished(pid, 3, oldHash, app.ReloadRejected, config.ReloadRestartRequired))
+	if code, _, errs := f.run("--status"); code != 4 {
+		t.Fatalf("stale 3: exit %d %s", code, errs)
 	}
 	// Another PID, even for the current file.
 	f.status(f.finished(pid+1, 3, f.hash, app.ReloadApplied, ""))
