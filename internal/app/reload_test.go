@@ -197,6 +197,27 @@ func TestEgressStateFollowsReloads(t *testing.T) {
 	}
 }
 
+// git_lfs.enabled follows the configuration, and the generation served is the one published with the last_* fields.
+func TestEgressStateLFSEnabledAndGenerationInvariant(t *testing.T) {
+	e := newReloadEnv(t, "git:\n  lfs:\n    enabled: false\negress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	if st := e.a.EgressState(); st.GitLFS.Enabled {
+		t.Fatalf("git_lfs.enabled = true with git.lfs.enabled: false")
+	}
+	e = newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	if st := e.a.EgressState(); !st.GitLFS.Enabled {
+		t.Fatalf("git_lfs.enabled = false by default")
+	}
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n")
+	_, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	must(t, err)
+	// The published view carries its own generation: advancing the live counter alone changes nothing a GET shows.
+	e.a.reload.gen.Add(5)
+	st := e.a.EgressState()
+	if st.Reload.Generation != 2 || st.Reload.Attempt != 1 || st.Reload.LastResult == nil || *st.Reload.LastResult != ReloadApplied {
+		t.Fatalf("generation not tied to the published attempt: %+v", st.Reload)
+	}
+}
+
 func TestReloadRejections(t *testing.T) {
 	const start = "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n"
 	cases := []struct {

@@ -60,6 +60,7 @@ type reloadState struct {
 
 // reloadPub is the published reload state: key paths and error classes only (ADR-0069 §4).
 type reloadPub struct {
+	generation               uint64 // published together with the last_* fields, so a read never mixes two attempts
 	attempt                  uint64
 	lastAttempt, lastApplied *time.Time
 	lastResult, lastError    *string
@@ -74,7 +75,7 @@ func (r *reloadState) init(cfg *config.Config, now time.Time) {
 
 // publish replaces the view served by the API. Callers hold the reload mutex (or run before serving).
 func (r *reloadState) publish() {
-	p := &reloadPub{attempt: r.attempt}
+	p := &reloadPub{attempt: r.attempt, generation: r.gen.Load()}
 	if r.running != nil {
 		p.apiAllow = slices.Clone(r.running.APIProxy.AllowCIDRs)
 		p.apiSpecial = slices.Clone(r.running.APIProxy.AllowSpecialCIDRs)
@@ -101,7 +102,6 @@ func (r *reloadState) publish() {
 // the source addresses and the reload state. It never blocks on a reload in progress.
 func (a *App) EgressState() httpapi.EgressState {
 	r := &a.reload
-	gen := r.gen.Load()
 	pub := r.pub.Load()
 	lists := func(g *egress.Guard) httpapi.EgressLists {
 		l := listStrings(g.Snapshot().Lists)
@@ -110,8 +110,8 @@ func (a *App) EgressState() httpapi.EgressState {
 	st := httpapi.EgressState{
 		Egress:          lists(a.Guard),
 		SourceAddresses: a.Credentials.SourceAddresses(),
-		GitLFS:          httpapi.EgressGuardState{Enabled: true, EgressLists: lists(a.lfsGuard)},
-		Reload:          httpapi.EgressReload{Generation: gen, LoadedAt: r.started},
+		GitLFS:          httpapi.EgressGuardState{Enabled: a.Cfg.Git.LFS.Enabled, EgressLists: lists(a.lfsGuard)},
+		Reload:          httpapi.EgressReload{Generation: 1, LoadedAt: r.started},
 	}
 	if a.apiGuard != nil {
 		st.APIProxy = httpapi.EgressGuardState{Enabled: true, EgressLists: lists(a.apiGuard)}
@@ -119,7 +119,7 @@ func (a *App) EgressState() httpapi.EgressState {
 		st.APIProxy.AllowCIDRs, st.APIProxy.AllowSpecialCIDRs = pub.apiAllow, pub.apiSpecial
 	}
 	if pub != nil {
-		st.Reload.Attempt = pub.attempt
+		st.Reload.Generation, st.Reload.Attempt = pub.generation, pub.attempt
 		st.Reload.LastAttemptAt, st.Reload.LastResult = pub.lastAttempt, pub.lastResult
 		st.Reload.LastError, st.Reload.LastAppliedAt = pub.lastError, pub.lastApplied
 	}

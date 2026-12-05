@@ -21,11 +21,11 @@ function Ranges({ values }: { values: readonly string[] | null }) {
     return <>None</>;
   }
   return (
-    <span className="hp-mono">
+    <div className="hp-mono">
       {values.map((v) => (
         <div key={v}>{v}</div>
       ))}
-    </span>
+    </div>
   );
 }
 

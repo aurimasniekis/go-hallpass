@@ -670,6 +670,9 @@ func (s *Server) GetEgress(*gen.Call) (*gen.Result, error) {
 	if s.o.Egress != nil {
 		st = s.o.Egress()
 	}
+	if st.Reload.Generation < 1 { // the policy generation starts at 1 (ADR-0069 §2), also without a live source
+		st.Reload.Generation = 1
+	}
 	return ok(st)
 }
 
