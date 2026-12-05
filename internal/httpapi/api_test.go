@@ -85,6 +85,8 @@ type harnessOptions struct {
 	config  func(*config.Config)
 	matrix  rbac.Options
 	dataPln bool
+	// egress feeds GET /system/egress (nil: the app's own state).
+	egress func() httpapi.EgressState
 }
 
 func newHarnessWith(t *testing.T, o harnessOptions) *harness {
@@ -111,10 +113,14 @@ func newHarnessWith(t *testing.T, o harnessOptions) *harness {
 	if o.dataPln {
 		proxy = a.NewProxy()
 	}
+	egress := o.egress
+	if egress == nil {
+		egress = a.EgressState
+	}
 	h.api = httpapi.New(httpapi.Deps{Store: a.Store, Audit: a.Audit, Bus: a.Bus, Agents: a.Agents, Inventory: a.Inventory, Credentials: a.Credentials,
 		Engine: a.Engine, Policy: a.Policy, Access: a.Access, Enforcer: a.Enforcer, Recording: a.Recording, Auth: a.Auth, OIDC: a.OIDC, Notify: a.Notify, Destaudit: a.Destaudit, Bans: a.Bans, RemoteBackup: a.RemoteBackup,
 		Proxy: proxy, APIService: a.APIService, Matrix: h.matrix, BootID: a.BootID, Version: buildinfo.Get().Version},
-		httpapi.Options{PublicURL: cfg.PublicURL, Clock: clk, SessionRate: 100000, IPRate: 100000, AuthRate: 100000})
+		httpapi.Options{PublicURL: cfg.PublicURL, Clock: clk, SessionRate: 100000, IPRate: 100000, AuthRate: 100000, Egress: egress})
 	rctx, cancel := context.WithCancel(ctx)
 	h.cancel = cancel
 	go h.api.Run(rctx)

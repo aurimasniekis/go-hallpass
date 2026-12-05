@@ -158,6 +158,45 @@ func TestReloadApplies(t *testing.T) {
 	}
 }
 
+// EgressState (GET /system/egress) shows the running guards and the reload state before and after reloads, and the
+// error of a rejected attempt is a class and key path only.
+func TestEgressStateFollowsReloads(t *testing.T) {
+	e := newReloadEnv(t, "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n")
+	st := e.a.EgressState()
+	if len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "198.51.100.0/24" || !st.GitLFS.Enabled || !st.APIProxy.Enabled ||
+		st.Reload.Generation != 1 || st.Reload.Attempt != 0 || st.Reload.LastResult != nil || st.Reload.LoadedAt.IsZero() {
+		t.Fatalf("start: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\n  source_addresses: [\"203.0.113.9\"]\n")
+	_, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
+	must(t, err)
+	st = e.a.EgressState()
+	if len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" || len(st.SourceAddresses) != 1 || st.SourceAddresses[0] != "203.0.113.9" ||
+		st.Reload.Generation != 2 || st.Reload.Attempt != 1 || st.Reload.LastResult == nil || *st.Reload.LastResult != ReloadApplied ||
+		st.Reload.LastError != nil || st.Reload.LastAppliedAt == nil || st.Reload.LastAttemptAt == nil {
+		t.Fatalf("after applied: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.0/24\"]\nssh:\n  dial_timeout: 7s\n")
+	if _, err := e.a.Reload(context.Background(), ReloadTriggerSignal); err == nil {
+		t.Fatal("restart-only change accepted")
+	}
+	st = e.a.EgressState()
+	if st.Reload.Generation != 2 || st.Reload.Attempt != 2 || *st.Reload.LastResult != ReloadRejected || st.Reload.LastError == nil ||
+		*st.Reload.LastError != config.ReloadRestartRequired+": ssh.dial_timeout" || st.Reload.LastAppliedAt == nil ||
+		len(st.Egress.AllowCIDRs) != 1 || st.Egress.AllowCIDRs[0] != "203.0.113.0/24" {
+		t.Fatalf("after rejected: %+v", st)
+	}
+
+	e.write(t, "egress:\n  allow_cidrs: [\"203.0.113.77/33\"]\n")
+	_, _ = e.a.Reload(context.Background(), ReloadTriggerSignal)
+	st = e.a.EgressState()
+	if st.Reload.LastError == nil || strings.Contains(*st.Reload.LastError, "203.0.113.77") || !strings.HasSuffix(*st.Reload.LastError, "egress.allow_cidrs") {
+		t.Fatalf("last_error: %v", st.Reload.LastError)
+	}
+}
+
 func TestReloadRejections(t *testing.T) {
 	const start = "egress:\n  allow_cidrs: [\"198.51.100.0/24\"]\n"
 	cases := []struct {
@@ -230,11 +269,17 @@ func TestReloadAPIProxyDisabled(t *testing.T) {
 	if e.a.apiGuard != nil {
 		t.Fatal("api guard exists with the proxy disabled")
 	}
+	if st := e.a.EgressState(); st.APIProxy.Enabled || len(st.APIProxy.AllowCIDRs) != 1 || st.APIProxy.AllowCIDRs[0] != "198.51.100.0/24" {
+		t.Fatalf("state with the proxy disabled: %+v", st.APIProxy)
+	}
 	e.write(t, "api_proxy:\n  enabled: false\n  allow_cidrs: [\"198.51.100.0/24\", \"203.0.113.0/24\"]\n")
 	o, err := e.a.Reload(context.Background(), ReloadTriggerSignal)
 	must(t, err)
 	if o.Result != ReloadApplied || len(o.Changed) == 0 || o.Changed[0] != "api_proxy.allow_cidrs" {
 		t.Fatalf("outcome: %+v", o)
+	}
+	if st := e.a.EgressState(); st.APIProxy.Enabled || len(st.APIProxy.AllowCIDRs) != 2 {
+		t.Fatalf("state after reload with the proxy disabled: %+v", st.APIProxy)
 	}
 }
 

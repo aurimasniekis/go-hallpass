@@ -18,6 +18,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/audit"
 	"github.com/aurimasniekis/go-hallpass/internal/config"
 	"github.com/aurimasniekis/go-hallpass/internal/egress"
+	"github.com/aurimasniekis/go-hallpass/internal/httpapi"
 	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
@@ -50,11 +51,79 @@ type reloadState struct {
 	started  time.Time
 	stopping atomic.Bool
 	gen      atomic.Uint64
+	// lastApplied is the end of the last attempt that applied a change; guarded by mu.
+	lastApplied time.Time
+	// pub is the view GET /system/egress serves, replaced as a whole at the end of every attempt so a read never
+	// waits for a reload in progress and never sees a half-updated state.
+	pub atomic.Pointer[reloadPub]
+}
+
+// reloadPub is the published reload state: key paths and error classes only (ADR-0069 §4).
+type reloadPub struct {
+	attempt                  uint64
+	lastAttempt, lastApplied *time.Time
+	lastResult, lastError    *string
+	apiAllow, apiSpecial     []string // the api_proxy lists of the running configuration, shown while the API proxy is off
 }
 
 func (r *reloadState) init(cfg *config.Config, now time.Time) {
 	r.running, r.started = cfg, now
 	r.gen.Store(1)
+	r.publish()
+}
+
+// publish replaces the view served by the API. Callers hold the reload mutex (or run before serving).
+func (r *reloadState) publish() {
+	p := &reloadPub{attempt: r.attempt}
+	if r.running != nil {
+		p.apiAllow = slices.Clone(r.running.APIProxy.AllowCIDRs)
+		p.apiSpecial = slices.Clone(r.running.APIProxy.AllowSpecialCIDRs)
+	}
+	if l := r.last; l != nil {
+		at, res := l.FinishedAt, l.Result
+		p.lastAttempt, p.lastResult = &at, &res
+		if l.Result == ReloadRejected || l.Result == ReloadRefused {
+			e := l.ErrorClass
+			if len(l.Keys) > 0 {
+				e += ": " + strings.Join(l.Keys, ", ")
+			}
+			p.lastError = &e
+		}
+	}
+	if !r.lastApplied.IsZero() {
+		at := r.lastApplied
+		p.lastApplied = &at
+	}
+	r.pub.Store(p)
+}
+
+// EgressState returns what GET /api/v1/system/egress serves: the lists of the running guards (not a startup copy),
+// the source addresses and the reload state. It never blocks on a reload in progress.
+func (a *App) EgressState() httpapi.EgressState {
+	r := &a.reload
+	gen := r.gen.Load()
+	pub := r.pub.Load()
+	lists := func(g *egress.Guard) httpapi.EgressLists {
+		l := listStrings(g.Snapshot().Lists)
+		return httpapi.EgressLists{AllowCIDRs: l["allow_cidrs"], AllowSpecialCIDRs: l["allow_special_cidrs"]}
+	}
+	st := httpapi.EgressState{
+		Egress:          lists(a.Guard),
+		SourceAddresses: a.Credentials.SourceAddresses(),
+		GitLFS:          httpapi.EgressGuardState{Enabled: true, EgressLists: lists(a.lfsGuard)},
+		Reload:          httpapi.EgressReload{Generation: gen, LoadedAt: r.started},
+	}
+	if a.apiGuard != nil {
+		st.APIProxy = httpapi.EgressGuardState{Enabled: true, EgressLists: lists(a.apiGuard)}
+	} else if pub != nil {
+		st.APIProxy.AllowCIDRs, st.APIProxy.AllowSpecialCIDRs = pub.apiAllow, pub.apiSpecial
+	}
+	if pub != nil {
+		st.Reload.Attempt = pub.attempt
+		st.Reload.LastAttemptAt, st.Reload.LastResult = pub.lastAttempt, pub.lastResult
+		st.Reload.LastError, st.Reload.LastAppliedAt = pub.lastError, pub.lastApplied
+	}
+	return st
 }
 
 // ReloadOutcome is the result of one reload attempt. It holds key paths, error classes and counts, never ranges or
@@ -303,6 +372,9 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 	if len(o.ErrorKeys) > 0 {
 		keys = o.ErrorKeys
 	}
+	if o.Result == ReloadApplied {
+		r.lastApplied = o.FinishedAt
+	}
 	r.last = &ReloadLast{FileSHA256: o.FileSHA256, StartedAt: o.StartedAt, FinishedAt: o.FinishedAt, Result: o.Result,
 		ErrorClass: o.ErrorClass, Keys: slices.Clone(keys), Generation: o.Generation}
 
@@ -346,6 +418,7 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 	}
 
 	a.Metrics.ConfigReload(o.Result, o.FinishedAt)
+	r.publish()
 	a.writeReloadStatus(reloadStateIdle)
 
 	attrs := []any{slog.Uint64("attempt", o.Attempt), slog.Uint64("generation", o.Generation), slog.String("result", o.Result),

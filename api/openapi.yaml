@@ -2010,8 +2010,9 @@ paths:
       x-permission: inventory.address.read
       x-token: true
       summary: >-
-        The gateway's egress configuration from its config file (read-only): the ranges destinations may resolve into
-        and the gateway's own source addresses as destinations see them.
+        The gateway's live egress state (read-only): the ranges destinations, Git LFS hosts and API hosts may resolve
+        into, as the running guards hold them, the gateway's own source addresses as destinations see them, and the
+        state of the last configuration reload. The lists come only from the config file; there is no write operation.
       responses:
         "200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/Egress"}}}}
         default: {$ref: "#/components/responses/Problem"}
@@ -3276,11 +3277,33 @@ components:
             is left unchanged. Email and password sign-in stays at /login/password while password login is enabled.
     Egress:
       type: object
-      required: [allow_cidrs, allow_special_cidrs, source_addresses]
+      required: [allow_cidrs, allow_special_cidrs, source_addresses, git_lfs, api_proxy, reload]
       properties:
-        allow_cidrs: {$ref: "#/components/schemas/StringList", description: "egress.allow_cidrs: ranges destinations may resolve into."}
-        allow_special_cidrs: {$ref: "#/components/schemas/StringList", description: "egress.allow_special_cidrs: normally denied ranges re-allowed."}
+        allow_cidrs: {$ref: "#/components/schemas/StringList", description: "egress.allow_cidrs: ranges destinations may resolve into (current policy of the running guard)."}
+        allow_special_cidrs: {$ref: "#/components/schemas/StringList", description: "egress.allow_special_cidrs: normally denied ranges re-allowed (current policy)."}
         source_addresses: {$ref: "#/components/schemas/StringList", description: "egress.source_addresses: the gateway's egress addresses."}
+        git_lfs: {$ref: "#/components/schemas/EgressGuard", description: "git.lfs.*: public-only policy of Git LFS upstream connections."}
+        api_proxy: {$ref: "#/components/schemas/EgressGuard", description: "api_proxy.*: public-only policy of the API proxy; the lists are the configured ones while the proxy is disabled."}
+        reload: {$ref: "#/components/schemas/EgressReload"}
+    EgressGuard:
+      type: object
+      required: [enabled, allow_cidrs, allow_special_cidrs]
+      properties:
+        enabled: {type: boolean}
+        allow_cidrs: {$ref: "#/components/schemas/StringList"}
+        allow_special_cidrs: {$ref: "#/components/schemas/StringList"}
+    EgressReload:
+      type: object
+      description: State of configuration reloads (ADR-0069). Error text holds an error class and key paths only, never values.
+      required: [generation, attempt, loaded_at, last_attempt_at, last_result, last_error, last_applied_at]
+      properties:
+        generation: {type: integer, minimum: 1, description: "1 at start, plus one for every reload that applied a change."}
+        attempt: {type: integer, minimum: 0, description: "Reload attempts since the process started."}
+        loaded_at: {$ref: "#/components/schemas/Timestamp", description: "Process start: when the running configuration was first loaded."}
+        last_attempt_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        last_result: {type: [string, "null"], enum: [applied, unchanged, rejected, refused, null]}
+        last_error: {type: [string, "null"], description: "Error class and key paths of the last attempt when it was rejected or refused."}
+        last_applied_at: {$ref: "#/components/schemas/NullableTimestamp"}
     SystemStatus:
       type: object
       required: [lockdown, version, boot_id, pending_requests, active_grants, live_channels, storage_ok]
