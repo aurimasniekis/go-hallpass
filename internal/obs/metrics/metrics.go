@@ -11,6 +11,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -92,6 +93,10 @@ type Metrics struct {
 	jobRuns         *prometheus.CounterVec
 	backupRuns      *prometheus.CounterVec
 	backupLastOK    prometheus.Gauge
+	reloads         *prometheus.CounterVec
+	reloadOK        prometheus.Gauge
+	reloadAt        prometheus.Gauge
+	reloadOKAt      prometheus.Gauge
 	backupDuration  prometheus.Histogram
 	httpRequests    *prometheus.CounterVec
 	httpDuration    *prometheus.HistogramVec
@@ -176,6 +181,13 @@ func New() *Metrics {
 	m.jobRuns = f.counterVec("job_runs_total", "Background job runs by job name and result.", "job", "result")
 	m.backupRuns = f.counterVec("backup_remote_runs_total", "Remote (object storage) backup runs by result.", "result")
 	m.backupLastOK = f.gauge("backup_remote_last_success_timestamp_seconds", "Start time of the last successful remote backup (Unix seconds); 0 if none.")
+	m.reloads = f.counterVec("config_reloads_total", "Configuration reload attempts by result (applied, unchanged, rejected, refused).", "result")
+	for _, r := range ReloadResults {
+		m.reloads.WithLabelValues(r)
+	}
+	m.reloadOK = f.gauge("config_last_reload_successful", "1 when the last configuration reload attempt applied or found no change, 0 when it was rejected or refused; unset until the first attempt.")
+	m.reloadAt = f.gauge("config_last_reload_timestamp_seconds", "Time of the last configuration reload attempt (Unix seconds); 0 if none.")
+	m.reloadOKAt = f.gauge("config_last_successful_reload_timestamp_seconds", "Time of the last successful configuration reload (Unix seconds); 0 if none.")
 	m.backupDuration = f.histogram("backup_remote_duration_seconds", "Remote backup run duration.", []float64{1, 5, 15, 60, 300, 900, 3600, 10800})
 
 	m.httpRequests = f.counterVec("http_requests_total", "HTTP requests by route template, method and status class.", "route", "method", "code")
@@ -609,6 +621,27 @@ func (m *Metrics) SetBackupLastSuccess(t time.Time) {
 		return
 	}
 	m.backupLastOK.Set(float64(t.Unix()))
+}
+
+// ReloadResults are the values of the result label of hallpass_config_reloads_total.
+var ReloadResults = []string{"applied", "unchanged", "rejected", "refused"}
+
+// ConfigReload records one finished configuration reload attempt (result: applied, unchanged, rejected, refused).
+func (m *Metrics) ConfigReload(result string, at time.Time) {
+	if m == nil {
+		return
+	}
+	if !slices.Contains(ReloadResults, result) {
+		result = "rejected"
+	}
+	m.reloads.WithLabelValues(result).Inc()
+	m.reloadAt.Set(float64(at.Unix()))
+	if result == "applied" || result == "unchanged" {
+		m.reloadOK.Set(1)
+		m.reloadOKAt.Set(float64(at.Unix()))
+		return
+	}
+	m.reloadOK.Set(0)
 }
 
 // --- HTTP ---

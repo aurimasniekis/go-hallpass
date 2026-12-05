@@ -226,8 +226,8 @@ func (svc *Service) issueCert(ctx context.Context, role *inventory.Role, b db.Ro
 		ext["permit-pty"] = ""
 	}
 	crit := map[string]string{}
-	if len(svc.opts.SourceAddresses) > 0 {
-		crit["source-address"] = strings.Join(svc.opts.SourceAddresses, ",")
+	if src := svc.SourceAddresses(); len(src) > 0 {
+		crit["source-address"] = strings.Join(src, ",")
 	}
 	cert := &ssh.Certificate{
 		Key:             pub,

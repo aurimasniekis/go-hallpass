@@ -24,13 +24,13 @@ func hostkeyCommands() *command {
 	}
 }
 
-func openApp(ctx context.Context, path string) (*app.App, error) {
+func openApp(ctx context.Context, path string, opts ...app.Option) (*app.App, error) {
 	cfg, err := loadConfig(path)
 	if err != nil {
 		return nil, err
 	}
 	logger, _ := obs.NewLogger(os.Stderr, cfg.Log)
-	return app.New(ctx, cfg, logger)
+	return app.New(ctx, cfg, logger, opts...)
 }
 
 func runHostkeyShow(ctx context.Context, args []string, stdout, stderr io.Writer) error {

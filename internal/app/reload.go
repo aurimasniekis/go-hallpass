@@ -1,0 +1,387 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aurimasniekis/go-hallpass/internal/audit"
+	"github.com/aurimasniekis/go-hallpass/internal/config"
+	"github.com/aurimasniekis/go-hallpass/internal/egress"
+	"github.com/aurimasniekis/go-hallpass/internal/store"
+)
+
+// Results of a reload attempt (the result label of hallpass_config_reloads_total, ADR-0069 §4).
+const (
+	ReloadApplied   = "applied"
+	ReloadUnchanged = "unchanged"
+	ReloadRejected  = "rejected"
+	ReloadRefused   = "refused"
+)
+
+// Reload trigger names (the plain audit detail "trigger").
+const ReloadTriggerSignal = "signal"
+
+// Reload status file states.
+const (
+	reloadStateIdle    = "idle"
+	reloadStateRunning = "running"
+)
+
+// reloadState is the reload bookkeeping of an App. mu serialises reloads and guards everything but the atomics.
+type reloadState struct {
+	mu       sync.Mutex
+	path     string
+	environ  []string
+	signals  <-chan os.Signal
+	running  *config.Config // the configuration last applied: the next reload compares against it
+	attempt  uint64
+	last     *ReloadLast
+	started  time.Time
+	stopping atomic.Bool
+	gen      atomic.Uint64
+}
+
+func (r *reloadState) init(cfg *config.Config, now time.Time) {
+	r.running, r.started = cfg, now
+	r.gen.Store(1)
+}
+
+// ReloadOutcome is the result of one reload attempt. It holds key paths, error classes and counts, never ranges or
+// error text (ADR-0069 §4).
+type ReloadOutcome struct {
+	Attempt    uint64
+	Result     string
+	Generation uint64
+	FileSHA256 string
+	// Changed lists the reloadable keys whose value differs from the running configuration; Shadowed the keys whose
+	// environment override wins over the file.
+	Changed, Shadowed []string
+	// ErrorClass is a config.Reload* class for a rejected or refused attempt; ErrorKeys the key paths involved.
+	ErrorClass string
+	ErrorKeys  []string
+	// Reason is set for a refused attempt: shutting_down.
+	Reason string
+	// Counts holds the added and removed ranges per list, for the lists that changed.
+	Counts     map[string]ListCount
+	StartedAt  time.Time
+	FinishedAt time.Time
+}
+
+// ListCount is how many ranges one list gained and lost.
+type ListCount struct {
+	Added   int `json:"added"`
+	Removed int `json:"removed"`
+}
+
+// Err returns a sanitized error (class and key path only) for a rejected or refused attempt, nil otherwise.
+func (o *ReloadOutcome) Err() error {
+	if o.Result != ReloadRejected && o.Result != ReloadRefused {
+		return nil
+	}
+	if len(o.ErrorKeys) > 0 {
+		return fmt.Errorf("reload %s: %s: %s", o.Result, o.ErrorClass, strings.Join(o.ErrorKeys, ", "))
+	}
+	return fmt.Errorf("reload %s: %s", o.Result, o.ErrorClass)
+}
+
+// ReloadLast is the last finished attempt as written to the status file: no ranges and no error text.
+type ReloadLast struct {
+	FileSHA256 string    `json:"file_sha256,omitempty"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	Result     string    `json:"result"`
+	ErrorClass string    `json:"error_class,omitempty"`
+	Keys       []string  `json:"keys,omitempty"`
+	Generation uint64    `json:"generation"`
+}
+
+// ReloadStatus is the content of <data_dir>/reload-status.json, which "hallpass reload" reads (ADR-0069 §4).
+type ReloadStatus struct {
+	PID       int         `json:"pid"`
+	StartedAt time.Time   `json:"process_started_at"`
+	Attempt   uint64      `json:"attempt"`
+	State     string      `json:"state"`
+	Last      *ReloadLast `json:"last,omitempty"`
+}
+
+// ReadReloadStatus reads the reload status file of a data directory.
+func ReadReloadStatus(dataDir string) (*ReloadStatus, error) {
+	b, err := os.ReadFile(dataDirPath(dataDir)) //nolint:gosec // path inside the operator's data directory
+	if err != nil {
+		return nil, err
+	}
+	var st ReloadStatus
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func dataDirPath(dir string) string { return filepath.Join(dir, store.ReloadStatusFile) }
+
+// Generation returns the policy generation: 1 at start, plus one for every reload that applied a change. It is
+// published after every guard has been swapped.
+func (a *App) Generation() uint64 { return a.reload.gen.Load() }
+
+// reloadGuard is one guard a reload may swap, with the configuration lists that feed it.
+type reloadGuard struct {
+	name    string // list-name prefix: egress, git.lfs, api_proxy
+	g       *egress.Guard
+	allow   []string
+	special []string
+	diff    egress.PolicyDiff
+	lists   egress.Lists
+	before  egress.Lists
+}
+
+// Reload re-reads the configuration file and applies the reloadable keys (ADR-0069 §3): it validates everything
+// first, then swaps the guards present (egress, LFS, API when enabled) and the source addresses, then publishes the
+// generation. Any error keeps the running configuration. Every attempt writes one audit event, metrics, one log line
+// and the status file. The returned error is sanitized (class and key path); the outcome says what happened.
+func (a *App) Reload(ctx context.Context, trigger string) (*ReloadOutcome, error) {
+	r := &a.reload
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.attempt++
+	o := &ReloadOutcome{Attempt: r.attempt, StartedAt: a.Clock.Now(), Generation: r.gen.Load()}
+	a.writeReloadStatus(reloadStateRunning)
+	sensitive := map[string]any{}
+
+	switch {
+	case r.stopping.Load():
+		o.Result, o.ErrorClass = ReloadRefused, config.ReloadRefused
+		o.Reason = "shutting_down"
+	default:
+		a.reloadLocked(o, sensitive)
+	}
+	return a.finishReload(ctx, trigger, o, sensitive)
+}
+
+func (a *App) reloadLocked(o *ReloadOutcome, sensitive map[string]any) {
+	r := &a.reload
+	res, err := config.LoadReload(r.path, r.environ, r.running)
+	if res != nil {
+		o.FileSHA256 = res.FileSHA256
+		o.Changed, o.Shadowed = res.Reloadable, res.Shadowed
+	}
+	if err != nil {
+		o.Result, o.ErrorClass = ReloadRejected, config.ReloadInvalidValue
+		var re *config.ReloadError
+		if errors.As(err, &re) {
+			o.ErrorClass, o.ErrorKeys = re.Class, slices.Clone(re.Keys)
+			if len(o.ErrorKeys) == 0 && re.Key != "" {
+				o.ErrorKeys = []string{re.Key}
+			}
+		}
+		sensitive["error"] = err.Error()
+		return
+	}
+	cfg := res.Config
+
+	// Build every new policy before swapping anything.
+	var gs []*reloadGuard
+	add := func(name string, g *egress.Guard, allow, special []string) error {
+		l, err := egress.ParseLists(allow, special)
+		if err != nil {
+			return err
+		}
+		snap := g.Snapshot()
+		gs = append(gs, &reloadGuard{name: name, g: g, allow: allow, special: special, lists: l, before: snap.Lists,
+			diff: egress.Diff(snap.Lists, l)})
+		return nil
+	}
+	steps := []func() error{
+		func() error { return add("egress", a.Guard, cfg.Egress.AllowCIDRs, cfg.Egress.AllowSpecialCIDRs) },
+		func() error { return add("git.lfs", a.lfsGuard, cfg.Git.LFS.AllowCIDRs, cfg.Git.LFS.AllowSpecialCIDRs) },
+	}
+	if a.apiGuard != nil {
+		steps = append(steps, func() error {
+			return add("api_proxy", a.apiGuard, cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs)
+		})
+	}
+	for _, s := range steps {
+		if err := s(); err != nil {
+			o.Result, o.ErrorClass = ReloadRejected, config.ReloadInvalidValue
+			sensitive["error"] = err.Error()
+			return
+		}
+	}
+	oldSrc, newSrc := a.Credentials.SourceAddresses(), slices.Clone(cfg.Egress.SourceAddresses)
+	srcChanged := !slices.Equal(oldSrc, newSrc)
+
+	changed := len(res.Reloadable) > 0 || srcChanged
+	o.Counts = map[string]ListCount{}
+	ranges := map[string]any{}
+	for _, g := range gs {
+		if !g.diff.Empty() {
+			changed = true
+			o.Counts[g.name+".allow_cidrs"] = ListCount{len(g.diff.Allow.Added), len(g.diff.Allow.Removed)}
+			o.Counts[g.name+".allow_special_cidrs"] = ListCount{len(g.diff.Special.Added), len(g.diff.Special.Removed)}
+			ranges[g.name] = map[string]any{
+				"before":  listStrings(g.before),
+				"after":   listStrings(g.lists),
+				"added":   listStrings(egress.Lists{Allow: g.diff.Allow.Added, Special: g.diff.Special.Added}),
+				"removed": listStrings(egress.Lists{Allow: g.diff.Allow.Removed, Special: g.diff.Special.Removed}),
+			}
+		}
+	}
+	if srcChanged {
+		ranges["source_addresses"] = map[string]any{"before": oldSrc, "after": newSrc}
+	}
+	if len(ranges) > 0 {
+		sensitive["ranges"] = ranges
+	}
+	if !changed {
+		r.running = cfg
+		o.Result = ReloadUnchanged
+		return
+	}
+
+	for _, g := range gs {
+		if err := g.g.Replace(g.allow, g.special); err != nil { // already validated; keep the loud path anyway
+			o.Result, o.ErrorClass = ReloadRejected, config.ReloadInvalidValue
+			sensitive["error"] = err.Error()
+			return
+		}
+	}
+	a.Credentials.SetSourceAddresses(newSrc)
+	r.running = cfg
+	o.Generation = r.gen.Add(1)
+	o.Result = ReloadApplied
+}
+
+func listStrings(l egress.Lists) map[string][]string {
+	conv := func(ps []netip.Prefix) []string {
+		out := make([]string, len(ps))
+		for i, p := range ps {
+			out[i] = p.String()
+		}
+		return out
+	}
+	return map[string][]string{"allow_cidrs": conv(l.Allow), "allow_special_cidrs": conv(l.Special)}
+}
+
+// finishReload records the attempt: audit event, metrics, log line, status file.
+func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome, sensitive map[string]any) (*ReloadOutcome, error) {
+	r := &a.reload
+	o.FinishedAt = a.Clock.Now()
+	ok := o.Result == ReloadApplied || o.Result == ReloadUnchanged
+	keys := o.Changed
+	if len(o.ErrorKeys) > 0 {
+		keys = o.ErrorKeys
+	}
+	r.last = &ReloadLast{FileSHA256: o.FileSHA256, StartedAt: o.StartedAt, FinishedAt: o.FinishedAt, Result: o.Result,
+		ErrorClass: o.ErrorClass, Keys: slices.Clone(keys), Generation: o.Generation}
+
+	details := map[string]any{"attempt": o.Attempt, "generation": o.Generation, "trigger": trigger, "result": o.Result}
+	if o.FileSHA256 != "" {
+		details["file_sha256"] = o.FileSHA256
+	}
+	if len(o.Changed) > 0 {
+		details["changed_keys"] = o.Changed
+	}
+	if len(o.Shadowed) > 0 {
+		details["shadowed_keys"] = o.Shadowed
+	}
+	if len(o.Counts) > 0 {
+		details["ranges"] = o.Counts
+	}
+	action, outcome := "config.reload_failed", audit.OutcomeFailure
+	if ok {
+		action, outcome = "config.reloaded", audit.OutcomeSuccess
+		details["changed"] = o.Result == ReloadApplied
+	} else {
+		details["error_class"] = o.ErrorClass
+		if len(o.ErrorKeys) > 0 {
+			details["error_keys"] = o.ErrorKeys
+		}
+	}
+	if o.Reason != "" {
+		details["reason"] = o.Reason
+	}
+	ev := audit.Event{Actor: audit.System, Action: action, Outcome: outcome, Target: audit.Target{Type: "config", ID: "egress"},
+		Details: details}
+	if len(sensitive) > 0 {
+		ev.Sensitive = sensitive
+	}
+	actx := context.WithoutCancel(ctx)
+	if err := a.Store.W().TxNamed(actx, "config.reload", func(tx *store.Tx) error {
+		_, err := a.Audit.Append(actx, tx, ev)
+		return err
+	}); err != nil {
+		a.Log.Error("config reload: audit event not written", slog.Uint64("attempt", o.Attempt), slog.String("error_class", "audit_error"))
+	}
+
+	a.Metrics.ConfigReload(o.Result, o.FinishedAt)
+	a.writeReloadStatus(reloadStateIdle)
+
+	attrs := []any{slog.Uint64("attempt", o.Attempt), slog.Uint64("generation", o.Generation), slog.String("result", o.Result),
+		slog.String("trigger", trigger), slog.String("changed_keys", strings.Join(o.Changed, ","))}
+	for name, c := range o.Counts {
+		attrs = append(attrs, slog.Int(name+".added", c.Added), slog.Int(name+".removed", c.Removed))
+	}
+	if ok {
+		a.Log.Info("config reloaded", attrs...)
+	} else {
+		attrs = append(attrs, slog.String("error_class", o.ErrorClass), slog.String("error_keys", strings.Join(o.ErrorKeys, ",")))
+		a.Log.Error("config reload failed; the previous configuration stays in force", attrs...)
+	}
+	for _, k := range o.Shadowed {
+		a.Log.Warn("config reload: the file changed a key that an environment variable overrides; the variable wins until a restart",
+			slog.String("key", k), slog.String("env", config.EnvPrefix+strings.ToUpper(strings.ReplaceAll(k, ".", "_"))))
+	}
+	return o, o.Err()
+}
+
+// writeReloadStatus rewrites the status file by rename. Callers hold the reload mutex (or run before serving).
+func (a *App) writeReloadStatus(state string) {
+	r := &a.reload
+	st := ReloadStatus{PID: os.Getpid(), StartedAt: r.started, Attempt: r.attempt, State: state, Last: r.last}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	final := a.Store.Path(store.ReloadStatusFile)
+	tmp := final + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		a.Log.Warn("reload status file not written", slog.String("error_class", "status_write"))
+		return
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		a.Log.Warn("reload status file not written", slog.String("error_class", "status_write"))
+	}
+}
+
+// writeReloadStatusLocked takes the reload mutex and rewrites the status file (at serve start, so a "running" state
+// left by a crash does not survive a restart).
+func (a *App) writeReloadStatusLocked(state string) {
+	a.reload.mu.Lock()
+	defer a.reload.mu.Unlock()
+	a.writeReloadStatus(state)
+}
+
+// runReloads reloads on every value of the signal channel until ctx ends. A reload that arrives while the gateway
+// shuts down is recorded as refused (Reload checks the flag).
+func (a *App) runReloads(ctx context.Context) {
+	ch := a.reload.signals
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			_, _ = a.Reload(ctx, ReloadTriggerSignal)
+		}
+	}
+}
