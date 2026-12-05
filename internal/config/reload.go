@@ -38,7 +38,9 @@ type ReloadError struct {
 	Class string
 	// Key is the dotted key path the error is about (the first one when several), or empty when none applies.
 	Key string
-	// Keys lists every key path involved, sorted; for ReloadRestartRequired it is the changed restart-only keys.
+	// Keys lists the key paths the error is about, sorted. It is empty when none applies or none can be attributed
+	// (read and parse errors, and validation problems that name no known key). For ReloadRestartRequired it is every
+	// changed restart-only key.
 	Keys []string
 	// Err is the underlying error and carries the message.
 	Err error

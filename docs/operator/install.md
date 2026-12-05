@@ -114,6 +114,8 @@ sends SIGTERM, which drains sessions for up to `shutdown.drain_timeout` (30 s) b
 To listen on port 22 directly, prefer a firewall redirect (`22 → 2222`). Otherwise grant `CAP_NET_BIND_SERVICE` as
 described in the unit's comments.
 
+Changing an egress list does not need a restart. `systemctl reload hallpass` re-reads `/etc/hallpass/hallpass.yaml` and waits for the result. Other keys need `systemctl restart hallpass`. See [reload.md](reload.md) and [configuration-management.md](configuration-management.md).
+
 ### 6. Gateway host key and first steps
 
 ```sh
