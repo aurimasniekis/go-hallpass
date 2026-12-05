@@ -18,6 +18,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/audit"
 	"github.com/aurimasniekis/go-hallpass/internal/config"
 	"github.com/aurimasniekis/go-hallpass/internal/egress"
+	"github.com/aurimasniekis/go-hallpass/internal/procident"
 	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
@@ -47,13 +48,19 @@ type reloadState struct {
 	running  *config.Config // the configuration last applied: the next reload compares against it
 	attempt  uint64
 	last     *ReloadLast
-	started  time.Time
+	started  time.Time // when the process started (kernel view), else when the App was built
+	pidNS    string    // identity of the PID namespace, empty when unknown
 	stopping atomic.Bool
 	gen      atomic.Uint64
 }
 
 func (r *reloadState) init(cfg *config.Config, now time.Time) {
 	r.running, r.started = cfg, now
+	// Real process identity for "hallpass reload" (ADR-0069 §1.2); without /proc the CLI cannot verify either.
+	if t, err := procident.StartTime(os.Getpid()); err == nil {
+		r.started = t
+	}
+	r.pidNS, _ = procident.PIDNamespace()
 	r.gen.Store(1)
 }
 
@@ -110,6 +117,7 @@ type ReloadLast struct {
 type ReloadStatus struct {
 	PID       int         `json:"pid"`
 	StartedAt time.Time   `json:"process_started_at"`
+	PIDNS     string      `json:"pid_namespace,omitempty"`
 	Attempt   uint64      `json:"attempt"`
 	State     string      `json:"state"`
 	Last      *ReloadLast `json:"last,omitempty"`
@@ -369,7 +377,7 @@ func (a *App) finishReload(ctx context.Context, trigger string, o *ReloadOutcome
 // writeReloadStatus rewrites the status file by rename. Callers hold the reload mutex (or run before serving).
 func (a *App) writeReloadStatus(state string) {
 	r := &a.reload
-	st := ReloadStatus{PID: os.Getpid(), StartedAt: r.started, Attempt: r.attempt, State: state, Last: r.last}
+	st := ReloadStatus{PID: os.Getpid(), StartedAt: r.started, PIDNS: r.pidNS, Attempt: r.attempt, State: state, Last: r.last}
 	b, err := json.Marshal(st)
 	if err != nil {
 		return

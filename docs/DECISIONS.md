@@ -1986,6 +1986,18 @@
           only while that lock is held, so a stale or reused PID is never signalled. flock has no query operation, so
           the CLI probes with `LOCK_NB` and releases at once. A `serve` starting in that window fails with
           `ErrLocked`; this is why the probe runs only when `--pid` is not given.
+          **Process identity (lock-probe path only, Linux):** the server records `process_started_at` (its kernel start
+          time: boot time plus `starttime` of `/proc/self/stat`, second precision) and `pid_namespace` (the link
+          target of `/proc/self/ns/pid`, i.e. the namespace inode) in `reload-status.json`. Before signalling the
+          holder the CLI requires (a) its own PID namespace to equal the recorded one, else exit 4 with "run hallpass
+          reload inside the server's PID namespace/container", and (b) the start time of `/proc/<holder>/stat` to equal
+          `process_started_at` within 2 s, else exit 4. A status file without these fields (an older server) fails the
+          check. This closes a stale status file combined with PID reuse in a container, and a CLI on the host reading a
+          container's data directory (the lock holder's PID there means nothing in the host namespace). Nothing is
+          signalled in either case. `--pid` is unchanged: it is the caller's explicit statement (systemd's
+          `$MAINPID`, `docker exec ... --pid 1`). Without `/proc` (non-Linux builds) the server records only its
+          start as seen by its clock, the CLI skips the check, and the run-inside-the-container rule stays an operator
+          obligation. This tightens a guard; it does not relax any requirement.
        3. It reads the reload status file (§4), notes the attempt counter `N` and the server PID in it, sends
           `SIGHUP` and waits (`--timeout`, default 30 s) for a **finished attempt newer than `N` whose
           `file_sha256` equals the hash it computed**. An attempt that loaded different bytes (the file changed
