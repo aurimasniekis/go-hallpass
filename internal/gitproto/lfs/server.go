@@ -538,7 +538,7 @@ func (s *session) get(ctx context.Context, req *request) error {
 		return werr
 	}
 	defer rc.Close()
-	n, err := s.stream(rc, oid, size)
+	n, err := s.stream(ctx, rc, oid, size)
 	if err != nil {
 		s.object("get-object", oid, size, n, 200, streamResult(ctx, err), start)
 		_ = s.w.w.Flush() // what was sent stays sent; the stream is never terminated
@@ -550,7 +550,7 @@ func (s *session) get(ctx context.Context, req *request) error {
 
 // stream sends the 200 header and the object, verifying size and SHA-256. The last data packet is only sent once the
 // whole object has been read and checked; on a mismatch the final flush-pkt is never sent.
-func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
+func (s *session) stream(ctx context.Context, src io.Reader, oid string, size int64) (int64, error) {
 	if err := s.w.line("status 200"); err != nil {
 		return 0, err
 	}
@@ -568,6 +568,11 @@ func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
 	lr := io.LimitReader(src, size+1)
 	for {
 		n, err := io.ReadFull(lr, cur)
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			// A failed read (the channel ended, the transfer was cancelled) discards what came with it and the
+			// held packet: nothing is forwarded after the failure.
+			return total + int64(n), err
+		}
 		if n > 0 {
 			total += int64(n)
 			if total > size {
@@ -575,6 +580,9 @@ func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
 			}
 			h.Write(cur[:n])
 			if prevN > 0 {
+				if cerr := ctx.Err(); cerr != nil {
+					return total, cerr
+				}
 				if werr := s.w.data(prev[:prevN]); werr != nil {
 					return total, &agentWriteError{werr}
 				}
@@ -585,17 +593,20 @@ func (s *session) stream(src io.Reader, oid string, size int64) (int64, error) {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			break
 		}
-		if err != nil {
-			return total, err
-		}
 	}
 	if total != size || hex.EncodeToString(h.Sum(nil)) != oid {
 		return total, ErrMismatch
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return total, cerr
 	}
 	if prevN > 0 {
 		if err := s.w.data(prev[:prevN]); err != nil {
 			return total, &agentWriteError{err}
 		}
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return total, cerr
 	}
 	if err := s.w.flush(); err != nil {
 		return total, &agentWriteError{err}

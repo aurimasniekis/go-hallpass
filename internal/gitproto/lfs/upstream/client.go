@@ -219,6 +219,11 @@ func (c *Client) send(ctx context.Context, method string, t *target, u *url.URL,
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := c.http.Do(req)
+	if err == nil && ctx.Err() != nil {
+		// The channel ended (or the request timed out) while the response arrived: nothing of it is forwarded.
+		_ = resp.Body.Close()
+		err = ctx.Err()
+	}
 	if err != nil {
 		var ue *upstreamError
 		if errors.As(err, &ue) {
@@ -507,13 +512,14 @@ func (c *Client) Get(ctx context.Context, oid string, size int64) (io.ReadCloser
 			cancel()
 			return nil, bad
 		}
-		return &getBody{body: resp.Body, cancel: cancel, wd: wd, oid: oid, size: size, h: sha256.New()}, nil
+		return &getBody{ctx: tctx, body: resp.Body, cancel: cancel, wd: wd, oid: oid, size: size, h: sha256.New()}, nil
 	}
 }
 
 // getBody streams a download, failing with an error wrapping lfs.ErrMismatch when the body is longer or shorter
 // than the object or has another SHA-256.
 type getBody struct {
+	ctx    context.Context // ends with the channel or the idle watchdog; nothing is delivered after it
 	body   io.ReadCloser
 	cancel context.CancelFunc
 	wd     *watchdog
@@ -528,9 +534,18 @@ func (g *getBody) Read(p []byte) (int, error) {
 	if g.err != nil {
 		return 0, g.err
 	}
+	if cerr := g.ctx.Err(); cerr != nil {
+		g.err = g.wd.failure(fail(502, cerr, "the transfer from storage was cancelled"))
+		return 0, g.err
+	}
 	g.wd.start()
 	n, err := g.body.Read(p)
 	g.wd.stop()
+	if cerr := g.ctx.Err(); cerr != nil {
+		// Cancelled during the read: the bytes (and an EOF) that raced the cancel are dropped.
+		g.err = g.wd.failure(fail(502, cerr, "the transfer from storage was cancelled"))
+		return 0, g.err
+	}
 	if int64(n) > g.size-g.n {
 		g.err = fail(502, lfs.ErrMismatch, "storage sent more data than the object's size")
 		return 0, g.err

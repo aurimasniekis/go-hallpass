@@ -547,6 +547,109 @@ func TestIdleTimeout(t *testing.T) {
 	}
 }
 
+// rtFunc is a fake storage transport.
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// cancelAt is a body that cancels the channel while the transfer is in progress.
+type cancelAt struct {
+	data   []byte
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (b *cancelAt) Read(p []byte) (int, error) {
+	b.reads++
+	b.cancel()
+	n := copy(p, b.data)
+	return n, io.EOF // a complete, valid object racing the cancel
+}
+func (b *cancelAt) Close() error { return nil }
+
+func storageResponse(r *http.Request, body io.ReadCloser, n int) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: http.Header{}, ContentLength: int64(n), Body: body, Request: r}
+}
+
+func TestDownloadCancelDuringTransfer(t *testing.T) {
+	f := newFx(t, lfs.Download)
+	data := []byte("0123456789")
+	oid := f.ref.put(data)
+	f.mustBatch(lfs.Object{OID: oid, Size: int64(len(data))})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &cancelAt{data: data, cancel: cancel}
+	f.c.http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+		return storageResponse(r, body, len(data)), nil
+	})
+	rc, err := f.c.Get(ctx, oid, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	n, err := rc.Read(make([]byte, 64))
+	if n != 0 || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("read after the channel ended delivered %d bytes, err %v", n, err)
+	}
+	if n, err := rc.Read(make([]byte, 64)); n != 0 || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("second read: %d bytes, err %v", n, err)
+	}
+}
+
+// A transfer ended only by the idle watchdog (the parent context is alive) delivers nothing that raced it: Read must
+// use the transfer's own context, not the caller's.
+func TestDownloadWatchdogCancelDuringRead(t *testing.T) {
+	f := newFx(t, lfs.Download, func(o *Options) { o.IdleTimeout = 100 * time.Millisecond })
+	data := []byte("0123456789")
+	oid := f.ref.put(data)
+	f.mustBatch(lfs.Object{OID: oid, Size: int64(len(data))})
+	f.c.http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+		return storageResponse(r, &stallThenData{ctx: r.Context(), data: data}, len(data)), nil
+	})
+	rc, err := f.c.Get(context.Background(), oid, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	n, err := rc.Read(make([]byte, 64))
+	if n != 0 || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("read after the watchdog fired delivered %d bytes, err %v", n, err)
+	}
+	if statusOfErr(err) != 504 {
+		t.Fatalf("err = %v, want an idle timeout", err)
+	}
+}
+
+// stallThenData blocks until the transfer's context ends (the watchdog fired), then returns a complete object.
+type stallThenData struct {
+	ctx  context.Context
+	data []byte
+}
+
+func (b *stallThenData) Read(p []byte) (int, error) {
+	<-b.ctx.Done()
+	return copy(p, b.data), io.EOF
+}
+func (b *stallThenData) Close() error { return nil }
+
+func TestDownloadCancelBeforeResponse(t *testing.T) {
+	f := newFx(t, lfs.Download)
+	data := []byte("0123456789")
+	oid := f.ref.put(data)
+	f.mustBatch(lfs.Object{OID: oid, Size: int64(len(data))})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.c.http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+		cancel() // the channel ends while the response is on its way
+		return storageResponse(r, io.NopCloser(bytes.NewReader(data)), len(data)), nil
+	})
+	rc, err := f.c.Get(ctx, oid, int64(len(data)))
+	if err == nil {
+		rc.Close()
+		t.Fatal("a response that arrived after the channel ended was forwarded")
+	}
+}
+
 func TestNew(t *testing.T) {
 	f := newFx(t, lfs.Download)
 	base := f.c.o
