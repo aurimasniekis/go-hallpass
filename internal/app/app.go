@@ -188,13 +188,15 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, opts ...Opti
 	a.Agents.OnKeyRevoke(a.Access.KeyRevokedHook)
 	a.Inventory.OnDisable(a.Access.TargetDisabledHook)
 	a.Enforcer = access.NewEnforcer(a.Access, a.Bus, cfg.Access.EnforcementTick.D())
-	// Git LFS hosts are reached through their own public-only egress policy, like API hosts (ADR-0065 §3.2).
-	if a.lfsGuard, err = egress.NewPublic(cfg.Git.LFS.AllowCIDRs, cfg.Git.LFS.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D()); err != nil {
+	// Git LFS hosts are reached through their own public-only egress policy, like API hosts (ADR-0065 §3.2). The
+	// public guards track their (pooled HTTP) connections so a narrowing reload can close them; a.Guard stays
+	// untracked because SSH destination connections end only through the enforcer (ADR-0069 §3).
+	if a.lfsGuard, err = egress.NewPublic(cfg.Git.LFS.AllowCIDRs, cfg.Git.LFS.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D(), egress.WithTracking()); err != nil {
 		return nil, fmt.Errorf("git lfs egress: %w", err)
 	}
 	a.APIService = apiproxy.NewService(a.Store, a.Keyring, a.Audit, a.Bus, a.Inventory, a.Clock)
 	if cfg.APIProxy.Enabled {
-		apiGuard, err := egress.NewPublic(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D())
+		apiGuard, err := egress.NewPublic(cfg.APIProxy.AllowCIDRs, cfg.APIProxy.AllowSpecialCIDRs, nil, cfg.SSH.DialTimeout.D(), egress.WithTracking())
 		if err != nil {
 			return nil, err
 		}
