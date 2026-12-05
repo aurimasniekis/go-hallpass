@@ -248,7 +248,9 @@ func (g *Guard) trackedLen() int {
 	return len(g.conns)
 }
 
-// trackedConn is a connection in a tracked guard's set; Close removes it from the set.
+// trackedConn is a connection in a tracked guard's set; Close removes it from the set. It wraps the dialed connection
+// and is therefore not a *net.TCPConn: callers that need TCP-specific methods (CloseWrite, SetLinger, ...) cannot type
+// assert on connections from a tracked guard.
 type trackedConn struct {
 	net.Conn
 	g      *Guard
@@ -258,14 +260,21 @@ type trackedConn struct {
 	err    error
 }
 
+// Close closes the connection and removes it from the set. Like net.Conn implementations in the standard library, a
+// second Close (including one after a sweep closed the connection) returns net.ErrClosed.
 func (c *trackedConn) Close() error {
+	first := false
 	c.once.Do(func() {
+		first = true
 		c.closed.Store(true)
 		c.g.mu.Lock()
 		delete(c.g.conns, c)
 		c.g.mu.Unlock()
 		c.err = c.Conn.Close()
 	})
+	if !first {
+		return net.ErrClosed
+	}
 	return c.err
 }
 

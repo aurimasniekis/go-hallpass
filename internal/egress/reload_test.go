@@ -382,7 +382,7 @@ func TestSweepClosesOnlyDenied(t *testing.T) {
 	if g.trackedLen() != 1 {
 		t.Fatalf("tracked set %d, want 1", g.trackedLen())
 	}
-	if err := c1.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := c1.Close(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("second Close: %v", err)
 	}
 }
@@ -392,7 +392,7 @@ func TestSweepClosesOnlyDenied(t *testing.T) {
 func TestTrackedSetEmptyAfterChurn(t *testing.T) {
 	srv := newHoldServer(t, "127.0.0.1")
 	g := newGuardA(t, WithTracking())
-	const n = 200
+	const n = 100 // bounded: every dial is a real loopback connection
 	var open []net.Conn
 	for i := range n {
 		c, err := g.Dial(context.Background(), "127.0.0.1", srv.port)
@@ -406,8 +406,12 @@ func TestTrackedSetEmptyAfterChurn(t *testing.T) {
 		if got := g.trackedLen(); got != len(open)+1 {
 			t.Fatalf("cycle %d: tracked %d, want %d", i, got, len(open)+1)
 		}
-		_ = c.Close()
-		_ = c.Close()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("second Close: %v", err)
+		}
 	}
 	if got := g.trackedLen(); got != len(open) {
 		t.Fatalf("tracked %d, want %d", got, len(open))
@@ -489,7 +493,12 @@ func TestReplaceRace(t *testing.T) {
 			time.Sleep(20 * time.Microsecond) // let some dials complete under each policy
 		}
 	}()
-	const workers, iters = 1000, 6
+	// 1000 goroutines hammer the policy, but only maxDials real loopback connections are opened, at most maxInFlight at
+	// a time (repeated runs of an unbounded version filled the shared conntrack table). Dial iterations beyond the
+	// budget fall back to AllowedAddr, which needs no connection.
+	const workers, iters, maxDials, maxInFlight = 1000, 6, 200, 32
+	sem := make(chan struct{}, maxInFlight)
+	var dialBudget atomic.Int64
 	var wg sync.WaitGroup
 	var dialsOK, dialsDenied atomic.Int64
 	for w := range workers {
@@ -509,8 +518,14 @@ func TestReplaceRace(t *testing.T) {
 						t.Errorf("torn read: name resolving to both addresses passed: %v", err)
 					}
 				default:
+					if dialBudget.Add(1) > maxDials {
+						_ = g.AllowedAddr(ip1)
+						continue
+					}
 					r := &dialRec{}
+					sem <- struct{}{}
 					c, err := g.Dial(context.WithValue(ctx, dialRecKey{}, r), "127.0.0.1", srv.port)
+					<-sem
 					start := r.start.Load()
 					if r.controls.Load() > 0 && r.control.Load() != start {
 						t.Errorf("Control checked generation %d, Dial started with %d", r.control.Load(), start)
@@ -537,6 +552,9 @@ func TestReplaceRace(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	<-swapperDone
+	if dialsOK.Load()+dialsDenied.Load() == 0 {
+		t.Fatal("no dial ran")
+	}
 	if swaps.Load() < 2 {
 		t.Fatalf("only %d swaps happened during the test", swaps.Load())
 	}
@@ -553,7 +571,9 @@ func TestReplaceStressNoEscape(t *testing.T) {
 	srv := newHoldServer(t, "127.0.0.1")
 	g := newGuardA(t, WithTracking())
 	ctx := context.Background()
-	for round := range 20 {
+	// Bounded: rounds*workers*dialsEach = 240 loopback connections in total.
+	const rounds, workers, dialsEach, before = 5, 8, 6, 16
+	for round := range rounds {
 		if err := g.Replace(polAAllow, polASpecial); err != nil {
 			t.Fatal(err)
 		}
@@ -562,21 +582,16 @@ func TestReplaceStressNoEscape(t *testing.T) {
 			conns     []*trackedConn
 			replaced  atomic.Bool
 			lateOpen  atomic.Int64
-			stop      = make(chan struct{})
 			wg        sync.WaitGroup
-			got       = make(chan struct{}, 64)
+			got       = make(chan struct{}, workers*dialsEach)
 			afterDial atomic.Int64
 		)
-		for range 16 {
+		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
+				for range dialsEach {
+					time.Sleep(200 * time.Microsecond) // spread the dials across the Replace
 					c, err := g.Dial(ctx, "127.0.0.1", srv.port)
 					if err != nil {
 						if !errors.Is(err, ErrDenied) {
@@ -601,7 +616,7 @@ func TestReplaceStressNoEscape(t *testing.T) {
 				}
 			}()
 		}
-		for range 64 { // connections are open before the narrowing
+		for range before { // connections are open before the narrowing
 			<-got
 		}
 		if err := g.Replace(polBAllow, polBSpecial); err != nil {
@@ -615,8 +630,6 @@ func TestReplaceStressNoEscape(t *testing.T) {
 			}
 		}
 		mu.Unlock()
-		time.Sleep(10 * time.Millisecond) // let dials that return after Replace happen
-		close(stop)
 		wg.Wait()
 		if n := lateOpen.Load(); n != 0 {
 			t.Errorf("round %d: %d dials returning after Replace yielded an open connection", round, n)
