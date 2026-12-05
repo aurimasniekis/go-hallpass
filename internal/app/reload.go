@@ -276,10 +276,17 @@ func (a *App) reloadLocked(ctx context.Context, o *ReloadOutcome, sensitive map[
 		return
 	}
 
-	for _, g := range gs {
+	for i, g := range gs {
 		if err := g.g.Replace(g.allow, g.special); err != nil { // already validated; keep the loud path anyway
 			o.Result, o.ErrorClass = ReloadRejected, config.ReloadInvalidValue
 			sensitive["error"] = err.Error()
+			// A partial swap is not rolled back: guards before this one are already narrowed and their own sweeps ran
+			// in Replace. a.Guard is gs[0] (see steps), so i > 0 means it was swapped: live SSH channels must still be
+			// checked against it, or they would outlive the narrowing. Unreachable in practice (the lists were parsed
+			// above), hence untested.
+			if i > 0 && gs[0].g == a.Guard {
+				o.ChannelsEnded = a.Enforcer.EgressChanged(ctx, o.StartedAt)
+			}
 			return
 		}
 	}

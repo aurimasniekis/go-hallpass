@@ -72,18 +72,20 @@ func dialDetail(err error) string {
 	return "destination connection failed"
 }
 
-// upstreamAddr is the peer address of a destination connection (access.Live.Upstream), or the zero Addr when it is not a
-// TCP address. Destination connections come from egress.Guard.Dial, so it is always one in practice.
-func upstreamAddr(c interface{ RemoteAddr() net.Addr }) netip.Addr {
-	ta, ok := c.RemoteAddr().(*net.TCPAddr)
-	if !ok {
-		return netip.Addr{}
+// upstreamAddr is the peer address of a destination connection (access.Live.Upstream). ok is false when the peer is not
+// a TCP address: the zero Addr is never checked by the enforcer, so callers fail closed and refuse such a channel
+// rather than register it unchecked. Destination connections come from egress.Guard.Dial, so this is always ok in
+// practice.
+func upstreamAddr(c interface{ RemoteAddr() net.Addr }) (addr netip.Addr, ok bool) {
+	ta, isTCP := c.RemoteAddr().(*net.TCPAddr)
+	if !isTCP {
+		return netip.Addr{}, false
 	}
 	ip, ok := netip.AddrFromSlice(ta.IP)
 	if !ok {
-		return netip.Addr{}
+		return netip.Addr{}, false
 	}
-	return ip.Unmap()
+	return ip.Unmap(), true
 }
 
 func isAuthError(err error) bool {
@@ -103,13 +105,20 @@ func roleEnd(res *Result, live *access.Live) {
 	}
 }
 
+// refusalSource is the part of *access.Live that openRefusal reads (an interface so that a unit test can drive each
+// attribution without an enforcer).
+type refusalSource interface {
+	EgressRefused() bool
+	EndDetail() (access.RoleEnd, bool)
+}
+
 // openRefusal attributes a channel that Enforcer.Register refused because its role was edited while it was opening
 // (ADR-0067 item 8): the refusal keeps its failed_before_start reason and exit code, and its close data names the role,
 // the version the re-check read and the role_changed detail. The agent is not told more than before.
 //
 // A channel refused because the egress policy no longer allows its destination (a narrowing reload while it was
 // opening, ADR-0069 §3) is attributed the same way, with the egress_changed reason in its detail and no address.
-func openRefusal(res Result, live *access.Live) Result {
+func openRefusal(res Result, live refusalSource) Result {
 	if live.EgressRefused() {
 		res.Detail = "egress policy changed while the channel was opening (" + access.ReasonEgressChanged + ")"
 		return res
