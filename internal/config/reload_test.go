@@ -169,14 +169,18 @@ func TestLoadReload(t *testing.T) {
 			reloadable: []string{"egress.allow_cidrs"}, restartOnly: []string{"ssh.dial_timeout"}},
 		{name: "environment shadows a changed key", file: minimalProd + "egress:\n  allow_cidrs: [172.16.0.0/12]\n",
 			env: []string{"HALLPASS_EGRESS_ALLOW_CIDRS=10.0.0.0/8"}, shadowed: []string{"egress.allow_cidrs"}},
+		{name: "environment set but the file is silent is not shadowed", file: base + "ssh:\n  dial_timeout: 7s\n",
+			env:   []string{"HALLPASS_EGRESS_SOURCE_ADDRESSES=198.51.100.9/32"},
+			class: ReloadRestartRequired, key: "ssh.dial_timeout", restartOnly: []string{"ssh.dial_timeout"}, reloadable: []string{"egress.source_addresses"}},
 		{name: "environment equal to the file is not shadowed", file: base,
 			env: []string{"HALLPASS_EGRESS_ALLOW_CIDRS=10.0.0.0/8"}},
 		{name: "invalid CIDR", file: minimalProd + "egress:\n  allow_cidrs: [" + secret + "x]\n",
 			class: ReloadInvalidValue, key: "egress.allow_cidrs"},
 		{name: "unknown key", file: base + "egres:\n  x: 1\n", class: ReloadUnknownKey, key: "egres"},
+		{name: "nested unknown key is a full path", file: minimalProd + "egress:\n  allow_cdirs: [10.0.0.0/8]\n", class: ReloadUnknownKey, key: "egress.allow_cdirs"},
 		{name: "syntax error", file: "public_url: [\n", class: ReloadParseError},
 		{name: "bad environment value", file: base, env: []string{"HALLPASS_API_PROXY_ENABLED=maybe"},
-			class: ReloadEnvironment, key: "api_proxy.enabled"},
+			class: ReloadInvalidValue, key: "api_proxy.enabled"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,20 +218,42 @@ func TestLoadReload(t *testing.T) {
 
 func TestLoadReloadMissingFile(t *testing.T) {
 	_, err := LoadReload(filepath.Join(t.TempDir(), "absent.yaml"), nil, Default())
-	if re := reloadErr(t, err); re.Class != ReloadFileUnreadable || re.Key != "" {
+	if re := reloadErr(t, err); re.Class != ReloadReadError || re.Key != "" {
 		t.Fatalf("got %+v", re)
 	}
 }
 
-func TestLoadReloadReadsOnce(t *testing.T) {
-	// The hash is of the decoded bytes: a file that changes after the read cannot make them disagree.
-	running := reloadSetup(t, minimalProd)
-	path := writeFile(t, minimalProd+"egress:\n  allow_cidrs: [10.0.0.0/8]\n")
-	res, err := LoadReload(path, nil, running)
-	if err != nil {
-		t.Fatal(err)
+func TestLoadReloadUnknownKeyNeverQuotesValues(t *testing.T) {
+	// A mapping key that is really a value (a mis-indented list item) must not be reported as a key.
+	file := minimalProd + "egress:\n  allow_cidrs: [10.0.0.0/8]\n  203.0.113.77/32: x\n"
+	_, err := LoadReload(writeFile(t, file), nil, Default())
+	re := reloadErr(t, err)
+	if re.Class != ReloadUnknownKey || re.Key != "" || len(re.Keys) != 0 {
+		t.Fatalf("class %q key %q keys %v", re.Class, re.Key, re.Keys)
 	}
-	if len(res.Config.Egress.AllowCIDRs) != 1 || !slices.Equal(res.Reloadable, []string{"egress.allow_cidrs"}) {
-		t.Fatalf("%+v", res)
+}
+
+func TestLoadReloadRunningIsLastApplied(t *testing.T) {
+	startup := reloadSetup(t, minimalProd)
+	path := writeFile(t, minimalProd+"egress:\n  allow_cidrs: [10.0.0.0/8]\n")
+	res, err := LoadReload(path, nil, startup)
+	if err != nil || !slices.Equal(res.Reloadable, []string{"egress.allow_cidrs"}) {
+		t.Fatalf("first reload: %v %+v", err, res)
+	}
+	again, err := LoadReload(path, nil, res.Config)
+	if err != nil || len(again.Reloadable) != 0 || len(again.RestartOnly) != 0 {
+		t.Fatalf("repeated reload reports a change: %v %+v", err, again)
+	}
+}
+
+func TestConfigFileSizeLimit(t *testing.T) {
+	big := minimalProd + "# " + strings.Repeat("x", maxConfigBytes) + "\n"
+	path := writeFile(t, big)
+	if _, err := Load(path, nil); err == nil {
+		t.Fatal("Load accepted an oversize file")
+	}
+	_, err := LoadReload(path, nil, Default())
+	if re := reloadErr(t, err); re.Class != ReloadReadError {
+		t.Fatalf("class %q", re.Class)
 	}
 }

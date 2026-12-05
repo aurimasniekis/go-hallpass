@@ -11,19 +11,21 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // Error classes of a failed reload. They are stable identifiers: audit events, metrics and status text carry the
 // class and the key path, never the message, because messages may quote configuration values (ADR-0069 §4).
 const (
-	ReloadFileUnreadable  = "file_unreadable"
+	ReloadReadError       = "read_error"
 	ReloadParseError      = "parse_error"
 	ReloadUnknownKey      = "unknown_key"
 	ReloadInvalidValue    = "invalid_value"
-	ReloadEnvironment     = "environment_error"
 	ReloadRestartRequired = "restart_required"
-	ReloadInternal        = "internal"
+	ReloadRefused         = "refused"
 )
 
 // maxConfigBytes bounds the configuration file, as in Load.
@@ -57,7 +59,8 @@ type ReloadResult struct {
 	// RestartOnly lists the key paths of restart-only keys whose effective value differs from the running one.
 	RestartOnly []string
 	// Shadowed lists the key paths whose environment override (HALLPASS_*) makes the effective value differ from
-	// the file's: the file asks for another value than the one in force, and a reload cannot change the environment.
+	// the file's: the environment variable is set, the key is present in the file and the file asks for another value
+	// than the one in force. A reload cannot change the environment.
 	Shadowed []string
 }
 
@@ -87,21 +90,23 @@ func AllKeys() []string {
 }
 
 // LoadReload reads the file at path once, decodes those bytes with the environment environ and validates them like
-// Load, then compares the result with running (the configuration the process started with). It reports the changed
+// Load, then compares the result with running: the configuration last applied, not the one the process started
+// with, so the caller passes the previous result's Config after each successful reload and a repeated reload of an
+// unchanged file reports no change. It reports the changed
 // reloadable keys, the changed restart-only keys and the keys shadowed by the environment.
 //
 // Failures return a *ReloadError. When the only problem is a change of restart-only keys, the result is returned
 // together with a ReloadRestartRequired error so the caller can still report the diff. path must not be empty.
 func LoadReload(path string, environ []string, running *Config) (*ReloadResult, error) {
 	if running == nil {
-		return nil, &ReloadError{Class: ReloadInternal, Err: errors.New("reload needs the running configuration")}
+		return nil, &ReloadError{Class: ReloadRefused, Err: errors.New("reload needs the running configuration")}
 	}
 	if path == "" {
-		return nil, &ReloadError{Class: ReloadFileUnreadable, Err: errors.New("no configuration file to reload")}
+		return nil, &ReloadError{Class: ReloadReadError, Err: errors.New("no configuration file to reload")}
 	}
 	data, err := readConfigFile(path)
 	if err != nil {
-		return nil, &ReloadError{Class: ReloadFileUnreadable, Err: err}
+		return nil, &ReloadError{Class: ReloadReadError, Err: err}
 	}
 	sum := sha256.Sum256(data)
 	res := &ReloadResult{FileSHA256: hex.EncodeToString(sum[:])}
@@ -111,12 +116,13 @@ func LoadReload(path string, environ []string, running *Config) (*ReloadResult, 
 	cfg := Default()
 	for _, c := range []*Config{fileOnly, cfg} {
 		if err := decode(bytes.NewReader(data), c); err != nil {
-			return res, decodeError(path, err)
+			return res, decodeError(path, data, err)
 		}
 	}
 	if err := applyEnv(cfg, environ); err != nil {
 		return res, environmentError(err)
 	}
+	inFile := keysInFile(data)
 	if err := cfg.Validate(); err != nil {
 		return res, validationError(err)
 	}
@@ -132,7 +138,7 @@ func LoadReload(path string, environ []string, running *Config) (*ReloadResult, 
 				res.RestartOnly = append(res.RestartOnly, k)
 			}
 		}
-		if _, ok := envSet[envName(strings.Split(k, "."))]; ok && !sameValue(newKeys[k], fileKeys[k]) {
+		if _, ok := envSet[envName(strings.Split(k, "."))]; ok && inFile[k] && !sameValue(newKeys[k], fileKeys[k]) {
 			res.Shadowed = append(res.Shadowed, k)
 		}
 	}
@@ -187,19 +193,90 @@ func sameValue(a, b reflect.Value) bool {
 	return reflect.DeepEqual(a.Interface(), b.Interface())
 }
 
-var unknownFieldRE = regexp.MustCompile(`field (\S+) not found in type`)
+var unknownFieldRE = regexp.MustCompile(`line (\d+): field (\S+) not found in type`)
 
-func decodeError(path string, err error) *ReloadError {
+// keySegmentRE is what a key path segment may look like. Anything else in an error text may be a configuration value
+// (a mis-indented list item parses as a field name), so it never becomes a key.
+var keySegmentRE = regexp.MustCompile(`^[a-z0-9_]+$`)
+
+func decodeError(path string, data []byte, err error) *ReloadError {
+	wrapped := fmt.Errorf("parse %s: %w", path, err)
 	if m := unknownFieldRE.FindStringSubmatch(err.Error()); m != nil {
-		return &ReloadError{Class: ReloadUnknownKey, Key: m[1], Keys: []string{m[1]}, Err: fmt.Errorf("parse %s: %w", path, err)}
+		line, _ := strconv.Atoi(m[1])
+		key := unknownKeyPath(data, line, m[2])
+		re := &ReloadError{Class: ReloadUnknownKey, Err: wrapped}
+		if key != "" {
+			re.Key, re.Keys = key, []string{key}
+		}
+		return re
 	}
-	return &ReloadError{Class: ReloadParseError, Err: fmt.Errorf("parse %s: %w", path, err)}
+	return &ReloadError{Class: ReloadParseError, Err: wrapped}
+}
+
+// unknownKeyPath returns the full dotted path of the mapping key called name on the given line, or "" when it cannot
+// be found or any segment is not a plain key name.
+func unknownKeyPath(data []byte, line int, name string) string {
+	var doc yaml.Node
+	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return ""
+	}
+	var find func(n *yaml.Node, prefix []string) []string
+	find = func(n *yaml.Node, prefix []string) []string {
+		if n.Kind != yaml.MappingNode {
+			return nil
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			p := append(append([]string(nil), prefix...), k.Value)
+			if k.Line == line && k.Value == name {
+				return p
+			}
+			if r := find(v, p); r != nil {
+				return r
+			}
+		}
+		return nil
+	}
+	p := find(doc.Content[0], nil)
+	for _, s := range p {
+		if !keySegmentRE.MatchString(s) {
+			return ""
+		}
+	}
+	return strings.Join(p, ".")
+}
+
+// keysInFile reports which known configuration keys the file sets explicitly.
+func keysInFile(data []byte) map[string]bool {
+	out := map[string]bool{}
+	var doc yaml.Node
+	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return out
+	}
+	for _, k := range AllKeys() {
+		n := doc.Content[0]
+		for _, seg := range strings.Split(k, ".") {
+			var next *yaml.Node
+			if n.Kind == yaml.MappingNode {
+				for i := 0; i+1 < len(n.Content); i += 2 {
+					if n.Content[i].Value == seg {
+						next = n.Content[i+1]
+					}
+				}
+			}
+			if n = next; n == nil {
+				break
+			}
+		}
+		out[k] = n != nil
+	}
+	return out
 }
 
 var envErrRE = regexp.MustCompile(`^environment (HALLPASS_[A-Z0-9_]+):`)
 
 func environmentError(err error) *ReloadError {
-	re := &ReloadError{Class: ReloadEnvironment, Err: err}
+	re := &ReloadError{Class: ReloadInvalidValue, Err: err}
 	if m := envErrRE.FindStringSubmatch(err.Error()); m != nil {
 		for _, k := range AllKeys() {
 			if envName(strings.Split(k, ".")) == m[1] {
