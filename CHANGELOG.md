@@ -16,6 +16,13 @@ agent JSON schemas, the recording format and the database schema).
   main into a branch, pushed to that branch, was and is accepted; both cases now have end-to-end tests with real git
   (ADR-0070).
 
+### Security
+
+- GO-2026-7052: excessive CPU use in `ReverseProxy` when forwarding many trailers. HallPass now builds with Go 1.27.5
+  (`go.mod`, `tools/go.mod`, the container build image and the helper images of the scripts) and `golang.org/x/net`
+  v0.64.0, which fix the standard library and `x/net` HTTP/2 code the API proxy relies on. Also updated the
+  `golang.org/x/crypto`, `sync`, `sys` and `text` modules to their latest releases.
+
 ## [0.11.1] - 2026-12-05
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
