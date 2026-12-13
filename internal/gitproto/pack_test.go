@@ -123,8 +123,8 @@ func TestScanPackAncestry(t *testing.T) {
 		t.Errorf("rewritten history reported as fast-forward")
 	}
 	// Pushing a commit the host already has (no pack objects for it) cannot be proven.
-	if got := scan(t, r.pack(false, a, "^"+a)).AncestryOf(c, a); got != Unknown {
-		t.Errorf("existing commit = %s", got)
+	if g := scan(t, r.pack(false, a, "^"+a)); g.AncestryOf(c, a) != Unknown || g.Has(a) {
+		t.Errorf("existing commit = %s, in pack %v", g.AncestryOf(c, a), g.Has(a))
 	}
 	// A brand-new root unrelated to the old tip: the whole history is in the pack.
 	r.run(nil, "checkout", "-q", "--orphan", "other")
@@ -134,6 +134,45 @@ func TestScanPackAncestry(t *testing.T) {
 	}
 	if got := scan(t, r.pack(false, e)).AncestryOf(e, e); got != FastForward {
 		t.Errorf("same id = %s", got)
+	}
+}
+
+// A merge on top of the old tip is a fast-forward even when the pack does not hold its other parent (a branch the host
+// already has); a merge neither of whose parents leads to the old tip is not, and a parent missing from the pack never
+// counts as reaching the old tip.
+func TestScanPackMergeAncestry(t *testing.T) {
+	r := newGitRepo(t)
+	base := r.commit("base")
+	r.run(nil, "switch", "-q", "-c", "feature")
+	old := r.commit("feature")
+	r.run(nil, "switch", "-q", "main")
+	main1 := r.commit("main 1")
+	main2 := r.commit("main 2")
+	r.run(nil, "switch", "-q", "feature")
+	r.run(nil, "merge", "-q", "--no-ff", "--no-edit", "main")
+	merge := strings.TrimSpace(r.run(nil, "rev-parse", "HEAD"))
+	for _, thin := range []bool{false, true} {
+		// The host has feature (old) and main (main2): the pack holds the merge commit only.
+		g := scan(t, r.pack(thin, merge, "^"+old, "^"+main2))
+		if !g.Has(merge) || g.Has(main2) {
+			t.Fatalf("thin=%v: pack holds merge %v, main2 %v", thin, g.Has(merge), g.Has(main2))
+		}
+		if got := g.AncestryOf(old, merge); got != FastForward {
+			t.Errorf("thin=%v: merge on top of the old tip = %s", thin, got)
+		}
+		if got := g.AncestryOf(main1, merge); got == FastForward {
+			t.Errorf("thin=%v: a commit behind a parent missing from the pack reported as reached", thin)
+		}
+	}
+	// A merge of two branches neither of which holds old: refused.
+	r.run(nil, "switch", "-q", "-c", "other", base)
+	side := r.commit("side")
+	r.run(nil, "merge", "-q", "--no-ff", "--no-edit", "main")
+	bad := strings.TrimSpace(r.run(nil, "rev-parse", "HEAD"))
+	for _, revs := range [][]string{{bad, "^" + old, "^" + main2}, {bad, "^" + old}} {
+		if got := scan(t, r.pack(false, revs...)).AncestryOf(old, bad); got == FastForward {
+			t.Errorf("merge of %s and main without the old tip (pack %v) reported as fast-forward", side, revs)
+		}
 	}
 }
 

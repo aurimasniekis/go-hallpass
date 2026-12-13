@@ -155,6 +155,10 @@ func (p *Proxy) gitPushGate(ctx context.Context, s *Session, reg *access.Channel
 				// git reused deltas against objects the host already has (a thin pack, typical after a repack with
 				// bitmaps): the new commits may be among them. A pack without such deltas can be proven.
 				reason = "cannot prove a fast-forward from the pushed commits; force-push is blocked (the pack holds deltas against objects only the host has, which can hide the new commits: push again with git push --no-thin)"
+			case ff == gitproto.Unknown && !graph.Has(u.New):
+				// git did not send the new tip: the host already has it (it is in another ref), so the pack holds none of
+				// its history and the gateway cannot read it. A merge made on top of the branch tip is provable.
+				reason = "cannot prove a fast-forward: the host already has the new commit, so the push does not carry its history; force-push is blocked (merge it on top of the branch with git merge --no-ff and push that merge)"
 			case ff == gitproto.Unknown:
 				reason = "cannot prove a fast-forward from the pushed commits; force-push is blocked (push new commits on top of the branch)"
 			}

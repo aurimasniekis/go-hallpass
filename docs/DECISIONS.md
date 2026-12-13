@@ -2267,6 +2267,27 @@
   `systemctl reload`, the metric and the audit log all show. Values set through the environment cannot be reloaded.
   `SIGHUP` no longer stops the gateway.
 
+### ADR-0070 — Git: refusal for a fast-forward to a commit the host already has
+
+- **Status:** accepted (2026-12-13). Not a weakening: the fast-forward rule (ADR-0047 force-push) is unchanged; only
+  the refusal message and the docs change.
+- **Context:** a fast-forward of an existing branch to a commit the host already has (for example, a merge that was
+  first pushed to another branch, or a branch moved to a tip of main) was refused with "cannot prove a fast-forward
+  from the pushed commits ... (push new commits on top of the branch)", with or without `git push --no-thin`. git
+  sends only the objects the host lacks, so the pack does not hold the new tip and the proof is Unknown. The report
+  read this as the walk giving up on a merge whose other parent is not in the pack. That case already works: the
+  walk follows every parent, skips the ones outside the pack, and only the old tip itself proves the update. Both
+  cases are reproduced with real git through the gateway (`internal/app/git_push_merge_e2e_test.go`) and in
+  `internal/gitproto` (`TestScanPackMergeAncestry`).
+- **Decision:** the rule stays: an update that cannot be proven from the pack is refused. When the new tip is not in
+  the pack and the pack is not thin, the refusal says that the host already has the new commit and tells the agent to
+  merge it on top of the branch with `git merge --no-ff` and push that merge, which carries the branch tip as a
+  parent and is proven. A thin pack keeps the `--no-thin` hint (ADR-0063): there the new tip may be hidden behind a
+  delta. `CommitGraph.Has` only selects the message; it proves nothing.
+- **Alternatives:** proving the update by reading the new tip's history from the host (bounded, commits only, opt-in
+  per profile, failing closed). It trusts the host's answer, so it is left for a separate ADR and operator decision.
+- **Consequences:** agents get an actionable message; pushes that were refused are still refused.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |

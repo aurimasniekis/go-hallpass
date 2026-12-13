@@ -7,6 +7,15 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- Git push gate: with force-push blocked, a fast-forward of an existing branch to a commit the host already has (for
+  example, a merge first pushed to another branch) is still refused, because git does not send that commit and
+  HallPass cannot read its history. The refusal now says so and tells the agent to merge it on top of the branch with
+  `git merge --no-ff` and push that merge, instead of the generic "push new commits on top of the branch". A merge of
+  main into a branch, pushed to that branch, was and is accepted; both cases now have end-to-end tests with real git
+  (ADR-0070).
+
 ## [0.11.1] - 2026-12-05
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
