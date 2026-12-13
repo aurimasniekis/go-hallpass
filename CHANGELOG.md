@@ -5,7 +5,15 @@ All notable changes to HallPass are documented in this file. The format follows
 [docs/VERSIONING.md](docs/VERSIONING.md) (Semantic Versioning for the binary, with separate versioning for the REST API,
 agent JSON schemas, the recording format and the database schema).
 
-## [Unreleased]
+## [0.11.2] - 2026-12-13
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+### Changed
+
+- The updated `golang.org/x/crypto/ssh` (v0.60.0) now rejects SSH host certificates that list no principals. Operators
+  who use host certificates without principals must reissue them with principals.
 
 ### Fixed
 
@@ -601,7 +609,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.9.0...v0.10.0
