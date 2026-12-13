@@ -13,7 +13,7 @@ set -euo pipefail
 image=${1:-hallpass:local}
 soak=${2:-2m}
 out=${OUT:-$PWD/recovery-drill-report.txt}
-helper=${HELPER_IMAGE:-docker.io/library/golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea}
+helper=${HELPER_IMAGE:-docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
 work=$(mktemp -d)
 id="hallpass-drill-$$"
 data_vol="$id-data" kek_vol="$id-kek" bak_vol="$id-backup"
