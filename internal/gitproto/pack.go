@@ -97,6 +97,14 @@ type resolver struct {
 // ancestry is Unknown. "git push --no-thin" sends every pushed commit readable.
 func (g *CommitGraph) Thin() bool { return g.thin }
 
+// Has reports whether the commit id was read or rebuilt from the pack. git leaves out commits the host already has, so
+// a pushed tip missing from a pack that is not thin is normally a commit the host has (in any of its refs). Has only
+// tells why AncestryOf is Unknown; it never proves anything.
+func (g *CommitGraph) Has(id string) bool {
+	_, ok := g.parents[id]
+	return ok
+}
+
 // Fast-forward results.
 const (
 	FastForward    = "fast-forward"
