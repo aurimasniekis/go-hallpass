@@ -45,7 +45,33 @@ SELECT * FROM integrity_chain WHERE seq > ? ORDER BY seq LIMIT ?;
 INSERT INTO quarantine_files (original_path, quarantine_path, reason, at) VALUES (?, ?, ?, ?);
 
 -- name: ExpiredSessions :many
-SELECT id FROM access_sessions WHERE state = 'closed' AND delete_after IS NOT NULL AND delete_after < ? LIMIT ?;
+SELECT id, delete_after FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < sqlc.arg(due)
+  AND delete_after >= sqlc.arg(after_delete_after)
+  AND (delete_after > sqlc.arg(after_delete_after) OR id > sqlc.arg(after_id))
+ORDER BY delete_after, id LIMIT sqlc.arg(lim);
+
+-- name: MarkSessionPurged :execrows
+UPDATE access_sessions SET purged_at = sqlc.arg(now)
+WHERE id = sqlc.arg(id) AND state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < sqlc.arg(now);
+
+-- name: ScheduledSessions :many
+SELECT s.id, s.closed_at, s.retention_class, s.delete_after,
+  (SELECT count(*) FROM recording_segments r WHERE r.access_session_id = s.id AND r.state != 'deleted') AS live_segments
+FROM access_sessions s INDEXED BY ix_sessions_retention
+WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL
+  AND s.delete_after >= sqlc.arg(after_delete_after)
+  AND (s.delete_after > sqlc.arg(after_delete_after) OR s.id > sqlc.arg(after_id))
+ORDER BY s.delete_after, s.id LIMIT sqlc.arg(lim);
+
+-- name: RescheduleSessionDeleteAfter :execrows
+UPDATE access_sessions SET delete_after = sqlc.arg(new_delete_after)
+WHERE id = sqlc.arg(id) AND state = 'closed' AND purged_at IS NULL AND delete_after = sqlc.arg(old_delete_after);
+
+-- name: StuckOpenSessions :many
+SELECT s.id FROM access_sessions s JOIN grants g ON g.id = s.grant_id
+WHERE s.state != 'closed'
+  AND min(g.expires_at, coalesce(g.ended_at, g.expires_at)) < CAST(sqlc.arg(ended_before) AS INTEGER)
+ORDER BY s.opened_at, s.id LIMIT sqlc.arg(lim);
 
 -- name: SetSessionDeleteAfter :exec
 UPDATE access_sessions SET delete_after = ? WHERE id = ? AND delete_after IS NULL;

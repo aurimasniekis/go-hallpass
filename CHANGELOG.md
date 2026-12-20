@@ -5,6 +5,35 @@ All notable changes to HallPass are documented in this file. The format follows
 [docs/VERSIONING.md](docs/VERSIONING.md) (Semantic Versioning for the binary, with separate versioning for the REST API,
 agent JSON schemas, the recording format and the database schema).
 
+## [Unreleased]
+
+### Changed
+
+- Recording retention: a changed `recording.default_retention` or `recording.retention_classes` now applies at the next
+  start to every closed session that is scheduled and not yet due, not only to sessions closed after the change.
+  Recordings that a shorter retention makes due are deleted 24 hours after the start at the earliest; the change is
+  logged and audited (`recording.retention_changed`) with the number of sessions and segments affected before anything
+  is deleted (ADR-0073, security-relevant). Database migration 0036 adds `access_sessions.purged_at`.
+
+### Upgrade notes
+
+- **Back up first** (see [docs/operator/recording.md](docs/operator/recording.md#changing-the-retention)): recordings
+  are deleted permanently.
+- The first start applies the current retention to every scheduled session, so a retention cut made earlier takes
+  effect 24 hours after the upgrade.
+- The fix below releases any backlog of overdue sessions (more than 100 were due): they are deleted within about 10
+  minutes of the start, with no grace period.
+
+### Fixed
+
+- Retention queries use the retention index, and rescheduling pages through sessions by key instead of re-reading
+  from the start.
+- A session with a segment skipped for an invalid ID is no longer marked purged.
+- Recording retention stopped deleting once more than 100 sessions were due: it re-selected the same, already deleted
+  sessions on every run. Finished sessions are now marked purged and skipped.
+- Sessions still open an hour after their grant ended are logged as a warning, since their recordings are never
+  scheduled for deletion.
+
 ## [0.11.2] - 2026-12-13
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

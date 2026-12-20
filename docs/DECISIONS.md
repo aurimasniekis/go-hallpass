@@ -2288,11 +2288,160 @@
   per profile, failing closed). It trusts the host's answer, so it is left for a separate ADR and operator decision.
 - **Consequences:** agents get an actionable message; pushes that were refused are still refused.
 
-### ADR-0071 — `hallpass reload --status` reports despite an unverifiable process identity (security-relevant change)
+### ADR-0071 — Compress the remote backup database snapshot before sealing (DRAFT, security-relevant change)
+
+- **Status:** **proposed (draft for operator review; nothing is implemented).** **Security-relevant change, flagged for
+  operator review:** it changes the HPBAK1 backup format (ADR-0054), amends `docs/formats/hpbak1.md` §5 and adds a
+  decompression step on the restore path.
+- **Acceptance precondition:** the ADR is not accepted, and nothing is implemented, until the ratio and timings below
+  have been measured on a **copy of a real database** (a `Snapshot` of a production-like database, never the live
+  file) and the result is recorded here. If the measured gain is below about 1.3×, the ADR is withdrawn.
+- **Context:** a remote backup uploads about as many bytes as the database has (a 787 MiB database uploads about
+  790 MiB). Confirmed from the code: `Seal` (`internal/backup/sealed.go`) cuts the plaintext into 64 KiB frames and
+  encrypts them as read; `CreateRemote` (`internal/backup/remote.go`) passes the SQLite snapshot straight to `Seal`.
+  The snapshot is already produced by `Snapshot` (`internal/backup/backup.go`) with `VACUUM INTO`, so free pages are
+  already gone and the gain below comes on top of that. There is no compression step. The overhead is the 16-byte tag
+  and 4-byte length per frame (about 0.03%). **Measured** (generated 48–51 MiB SQLite databases shaped like HallPass
+  tables: 120k audit rows with random hashes, UUID keys and JSON details, 60k session rows; one run with plain-JSON
+  details, one with the details replaced by random bytes to imitate field encryption, `PurposeField`): gzip -6 gives
+  2.17× and 1.58×; zstd -3 gives 2.23× and 1.61×. So the expected gain is **about 1.6–2.2×, not 3–10×**. Hashes,
+  UUIDs and sealed fields do not compress, and the real ratio depends on the share of those columns.
+- **Decision (proposed):**
+  - Compress the database snapshot (`kind = database`) with **zstd** before framing, then encrypt (compress-then-
+    encrypt). The manifest stays uncompressed (small).
+  - **Why compress-then-encrypt is acceptable here.** The key is irrelevant to a length oracle: CRIME/BREACH-style
+    leaks depend only on the compressed length. The premise "an attacker cannot inject content" is **not** true: agents
+    do put chosen content into the database (requests, commands, session metadata). The **combined adversary** is an
+    agent (or anyone who can cause rows to be written) that can also read the backup bucket and so sees the size of
+    each hourly backup. The risk is low for these reasons, not for the reason of fresh keys:
+    1. Secrets and free text are sealed at field level with `PurposeField` (reason, comment, details, secret, client
+       secret, body and other columns in the `FieldColumn` list in `internal/app/app.go`). In the snapshot they are
+       random bytes, so a guess supplied by the adversary cannot compress against them. **Rule:** anything confidential
+       must be a field-sealed column; a new confidential plaintext column is a bug against this ADR.
+    2. What stays in plaintext is metadata (ids, timestamps, names, hashes). The bucket holder gets **one size sample
+       per backup**, and that sample is noisy because every other change to the database also moves the size; a
+       guess-and-compare attack needs many clean samples with one variable changed.
+    3. The size of the object already tracks the database size today (ADR-0054, THREAT_MODEL T-24); this adds a coarse
+       hint of compressibility.
+    Residual risk accepted. **THREAT_MODEL T-24 is updated in the implementation change** (it is not changed by this
+    draft) to name the combined adversary, the field-sealing rule and the noisy single sample.
+  - **Versioned format, `HPBAK1` magic kept (amends hpbak1.md §5).** §5 says any change to layout, labels, frame size
+    or primitives needs a new magic (`HPBAK2`). This ADR **records an amendment to §5** instead: a change that only
+    adds a header member, bumps the header version `v` and is covered by the header hash `H` (the AAD of every frame)
+    does not need a new magic. Reason: the framing, labels, frame size and primitives are unchanged, so one magic and
+    one framing reader (`sealedReader`) serve both versions, and the reader only branches on `v` after
+    authentication. A new magic would add a second parser for no extra safety, because the header is authenticated.
+    The header gains `comp` (`"zstd"`; absent or `"none"` is invalid in v2; `comp` is invalid in v1). `v: 1` objects
+    are unchanged and stay valid. Removing or changing `comp` or `v` fails authentication of frame 0 (no downgrade
+    or "decompress as plaintext" confusion). Old binaries fail closed: `h.V != sealedVersion` gives `bad header`, and
+    the unknown member is also refused by `DisallowUnknownFields`. The DEK-wrap AAD does not bind `v`; that is
+    harmless because every object has a fresh DEK and the frames bind the whole header. §5 is edited in the same
+    change, next to §2 and §4.
+  - **Readers handle both.** `OpenSealed` accepts `v: 1` and `v: 2`; for v2 it wraps the authenticated plaintext in a
+    zstd reader. `remote-download` is the only database caller of `OpenSealed`; `Verify` and `Restore` work on the
+    downloaded plaintext and are unaffected. New writers always write v2 for the database; manifests stay v1.
+  - **The v2 reader MUST drain the sealed stream to EOF.** HPBAK1's guarantees against truncation (a missing final
+    frame) and trailing data come from `sealedReader` and hold only when it is read to `io.EOF`. A zstd decoder can
+    report the end of its stream as soon as its frame ends, without reading further (for example when the compressed
+    length is an exact multiple of 64 KiB and the final sealed frame is empty, or when bytes follow the final frame).
+    So after the zstd decoder returns EOF the v2 reader must read the underlying `sealedReader` until `io.EOF` and
+    fail with the existing truncation or trailing-data error on anything else (any further plaintext bytes, a missing
+    final frame, frames after the final one). This is required of the reader whatever the decoder happens to do today.
+    Manifest SHA-256 is a second check, not a replacement.
+  - **Decompression bomb and decoder limits.** Frames are authenticated before they reach the decompressor, so only a
+    holder of the KEK can produce data for it. The output is already bounded: `downloadFile` copies through
+    `io.LimitReader(r, f.Size+1)` and checks size and SHA-256 against the manifest (`f.Size` is the plaintext snapshot
+    size, the manifest limit is 512 MiB), and no caller opens a database object without a manifest, so there is no
+    separate "fixed cap" path. What remains is decoder memory, set explicitly (klauspost defaults are generous):
+    `zstd.WithDecoderMaxWindow(32 MiB)` (at or above the writer's window; larger windows are rejected),
+    `WithDecoderLowmem(true)`, `WithDecoderConcurrency(1)`, and `WithDecoderMaxMemory` as a further bound.
+  - **Encoder settings and staging.** `zstd.WithEncoderLevel(zstd.SpeedDefault)` (zstd -3),
+    `WithEncoderConcurrency(1)` (the default is GOMAXPROCS and unbounded in memory terms), a fixed window
+    (`WithWindowSize(8 MiB)`) so memory is a known constant of a few tens of MiB. Expected CPU for zstd -3 on about
+    800 MiB: a few seconds (to be confirmed by the measurement precondition above), which is why gzip (several times
+    slower on the same input) is not chosen. `putSealed` already stages a sealed copy next to the snapshot, so staging
+    today needs about 2× the database; with compression the sealed copy shrinks and peak staging falls to about 1.5×.
+    The pipeline stays streaming (snapshot file → zstd encoder → `Seal`).
+  - **Dependency:** `github.com/klauspost/compress` (BSD-3, pure Go) is already an indirect dependency (v1.20.2 in
+    go.mod and go.sum) and becomes a direct one; no new module. This is not new cryptography.
+  - **Tests:** round trip v2; v1 object still opens; `comp` stripped, altered or added to v1 fails; **truncation: the
+    final (empty) sealed frame dropped after a complete zstd stream fails; trailing data: bytes after the final frame
+    and extra frames after the zstd end fail**; decoder window above the limit fails; bomb cap via a manifest size
+    smaller than the stream; mixed old and new backups through `remote-download`. `docs/formats/hpbak1.md` gains
+    §2/§4/§5 changes.
+- **Alternatives:** stdlib `compress/gzip` or `flate` (no new dependency; ratio within about 3% of zstd on the
+  measurement, but several times slower, which matters for a 1 GiB-class snapshot on an hourly job); a new magic
+  `HPBAK2` (clearer separation, but a second parser for no extra safety since the header is authenticated; chosen
+  against, with the §5 amendment recorded above); compressing per frame (worse ratio, 64 KiB windows); **storage-layer
+  compression is not an option**: objects are ciphertext, which does not compress, and S3-compatible stores do not
+  compress transparently, so client-side compress-then-encrypt is the only place a gain can come from. (`VACUUM INTO`
+  before sealing is not an alternative: `Snapshot` already does it.) Non-format levers remain available and
+  independent: a lower retention count and a lower backup frequency, since bucket cost grows with retained backups ×
+  database size (segments are shared and uploaded once); do nothing (bucket cost stays about 1× the database per
+  retained backup).
+- **Consequences:** about 1.6–2.2× smaller database uploads on a database like the test one (to be confirmed on real
+  data, see the precondition); slightly more CPU on backup and restore. `ListRemote` `Bytes` sums object sizes, so it
+  reports **compressed** sizes after this change while `RemoteResult.DBBytes` stays the plaintext size; the operator
+  docs and release notes say so, so a smaller `Bytes` is not read as database shrinkage. Backups made by a new version
+  cannot be restored by an older binary (it refuses cleanly); the release notes must say so. Not externally reviewed
+  (R-02) and this ADR extends the unreviewed format.
+
+### ADR-0072 — `hallpass reload --status` reports despite an unverifiable process identity (security-relevant change)
 
 - **Problem.** `--status` ran the ADR-0069 §1.2 identity check and exited 4 whenever the identity could not be checked (status file without identity fields, CLI in another PID namespace, unreadable `/proc` entry), hiding a `restart_required` result (exit 3) from configuration management.
-- **Decision.** `--status` signals nothing, so an *unverifiable* identity only prints a warning on stderr and the status file's result is reported. A *proven* mismatch (same boot and namespace, different start ticks or boot id: stale status of a dead process or reused PID) still exits 4. A signalling reload (no `--status`) is unchanged: every identity failure refuses to signal.
-- **Residual risk.** With an unverifiable identity, `--status` can report a stale result of the same file bytes if the lock is held by a non-serving process that reuses the recorded PID. No process is signalled and the result is bound to the file hash.
+- **Decision.** `--status` signals nothing, so an *unverifiable* identity only prints a warning on stderr and the status file's result is reported. The boot id is compared first because it is kernel-wide: a status file from before a reboot exits 4 even when the CLI is in another PID namespace or the holder's start ticks are unreadable. A *proven* mismatch (different boot id, or same namespace with different start ticks: stale status of a dead process or reused PID) still exits 4. A signalling reload (no `--status`) is unchanged: every identity failure refuses to signal.
+- **Residual risk.** With an unverifiable identity, `--status` can report a stale result of the same file bytes if the lock is held by a non-serving process that reuses the recorded PID. Two cases make this likely rather than theoretical: (1) in a container the server is usually PID 1, so PID reuse after a restart within the same boot is the norm and the boot id alone cannot tell the instances apart; (2) the startup window before `Serve` rewrites the status file, in which the lock holder is the new server but the file still describes the previous one. Impact is low: nothing is signalled, the result is bound to the file hash, and at worst one extra restart follows.
+
+### ADR-0073 — Recording retention: a changed retention applies to closed sessions already scheduled (security-relevant change)
+
+- **Status:** proposed (2026-12-20), awaiting operator review. **Security-relevant change:** recordings of sessions
+  closed before a retention change can be deleted earlier than the deletion time they had (when the retention is
+  shortened), and kept longer (when it is lengthened).
+- **Context:** the retention job gave each closed session `delete_after = closed_at + retention(class)` once, with the
+  retention in force when it first saw the session (`SetSessionDeleteAfter ... WHERE delete_after IS NULL`). It runs
+  every 10 minutes, so every session closed before a change kept its old time: lowering `recording.default_retention`
+  from 90 to 7 days deleted nothing for up to 90 days, and raising it did not keep anything longer. A second defect made
+  this worse: the job selected due sessions with `LIMIT 100` and no way to tell finished sessions apart, so once more
+  than 100 sessions were due it re-selected the same, already deleted ones on every run and never reached the rest.
+- **Decision:**
+  1. **When:** the retention keys are restart-only (ADR-0069 §2), so the configured retention is applied once per
+     process, at startup, by the retention job's goroutine before it deletes anything (`RescheduleRetention`). If that
+     pass fails, the job deletes nothing and retries every 10 minutes. No per-session copy of the retention is stored:
+     recomputing `closed_at + retention(class)` from the configuration is the only source of truth and is idempotent.
+  2. **What:** every closed session that has a `delete_after`, is not purged, and is not due yet gets
+     `closed_at + retention(class)` with its role's retention class. Lengthening extends it. Sessions already past
+     their `delete_after` keep it and are deleted as scheduled (they may already be partly deleted).
+  3. **Guard:** a shortened retention never brings a deletion closer than `now + 24h` (`RetentionChangeGrace`): a
+     session the new retention makes due gets `max(closed_at + retention, min(old delete_after, now + 24h))`. A session
+     already due within the grace period keeps its time, so restarts do not postpone it. The minimum retention stays
+     24 h (validation).
+  4. **Show it first:** before any session is updated, the pass logs the change (warning when deletions come earlier)
+     and writes the audit event `recording.retention_changed` (actor `system`, target `config`/`recording.retention`)
+     with the retention in force and the counts: sessions and not-yet-deleted segments shortened, due within the grace
+     period, extended, the earliest new deletion time, and the number of stuck sessions. Updates follow in short
+     batches; a pass interrupted halfway is planned and audited again for the remainder at the next start.
+  5. **Purged sessions:** a new column `access_sessions.purged_at` (migration 0036) is set when the job has deleted a
+     session's segments and cleared its timeline payloads, in the same transaction as the payload deletion and only
+     while the session is still due. The job selects only sessions not purged (ordered by `delete_after`, repeating
+     batches in one run), and rescheduling never touches them. The migration backfills sessions already finished.
+  6. **Stuck sessions:** a session that is still not closed an hour after its grant ended (a channel row that never
+     closed) never gets a `delete_after`. It is not force-closed (that would end recording guarantees of a live
+     channel); it is logged as a warning on every retention run and counted in the audit event. A restart reconciles
+     channels of the previous process and closes such sessions.
+  7. **Unchanged:** each deletion writes the same `recording.deleted` audit event and MACed tombstone in the same
+     transaction as the `deleted` mark, with the session's `delete_after` at deletion time; `verify` checks it as
+     before (deletion after the recorded `delete_after`) and passes after a retroactive deletion (tests).
+- **Alternatives:** (a) storing the retention applied per session and comparing it: more state, the same result;
+  (b) applying a change immediately without a grace period: a mistyped value (`7h` rejected, but `7d` for `70d`
+  is valid) would delete recordings within 10 minutes; (c) a separate operator command with a dry run: possible later,
+  the audit event and the grace period give the same visibility without another code path; (d) a reloadable retention:
+  out of scope, the keys stay restart-only.
+- **Consequences:** shortening the retention deletes the recordings of older sessions 24 hours after the restart at the
+  latest; reverting the configuration and restarting within those 24 hours restores the old times. Backups taken earlier
+  still contain the deleted recordings until they expire (backup.md). Tests: `internal/recording/retention_test.go`
+  (shorten, lengthen, class overrides, already deleted, more due sessions than one batch, stuck open, verify and audit
+  chain after deletion) and `internal/store/migrate_retention_test.go` (backfill). Implemented and tested; not
+  externally verified.
 
 ## 2. Open review items (operator decisions required)
 

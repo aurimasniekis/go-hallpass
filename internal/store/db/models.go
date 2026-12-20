@@ -38,6 +38,7 @@ type AccessSession struct {
 	CloseReason    sql.NullString
 	RetentionClass string
 	DeleteAfter    sql.NullInt64
+	PurgedAt       sql.NullInt64
 }
 
 type ActionToken struct {
