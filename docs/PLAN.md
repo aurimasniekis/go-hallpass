@@ -1168,6 +1168,8 @@ not-yet-anchored data. A built-in scheduled anchor push to S3 Object Lock is a s
 Retention classes (`default` 90 d, configurable per server group/role). The retention job selects closed sessions past `delete_after`.
 It deletes segment files (fsync dir), sets segment state `deleted` (keeping the hash, chain entry and tombstone), deletes `timeline_events` payload rows
 but keeps a summary, and writes an audit event. Backups taken earlier still contain the data until they expire, which the operator guide documents.
+A changed retention applies at the next start to closed sessions already scheduled and not yet due, with a 24 h grace period for
+deletions it brings forward and an audited `recording.retention_changed` event (ADR-0073).
 
 ### 13.10 Backup consistency (HP-OPS-003)
 
@@ -1540,7 +1542,7 @@ check · R recovery drill · SR security review · D documentation review.
 - [x] `HP-REC-010` Unified timeline, distinct streams — WP21 — evidence: E — ✅ tested: one timeline per access session across connections (grouped by connection/channel), concurrent terminals replay as separate per-channel streams with separate stdout/stderr for exec (SessionTimeline, ReplayPanel tests)
 - [x] `HP-REC-011` No silent event drops — WP12 — evidence: U, FI, S — ✅ tested: TestRecorderBackpressure (block then fail, never drop)
 - [ ] `HP-REC-012` Destination-side audit integration — WP25 — evidence: O, D — ◐ implemented + tested (unit/integration): signed collector batches, certificate/managed-key correlation, sealed details, provenance labels (internal/destaudit, cmd/hallpass-collector, httpapi TestAdministrationFlow); OpenSSH+auditd container test pending; ADR-0037
-- [x] `HP-REC-013` Retention and deletion — WP12 — evidence: I, E — ✅ tested: per-role-class retention, deletion removes files and payloads with an audited MACed tombstone (recording tests, ADR-0043), backup interaction documented (docs/operator/recording.md, backup.md); UI shows retention class and delete-after
+- [x] `HP-REC-013` Retention and deletion — WP12 — evidence: I, E — ✅ tested: per-role-class retention, deletion removes files and payloads with an audited MACed tombstone (recording tests, ADR-0043), backup interaction documented (docs/operator/recording.md, backup.md); UI shows retention class and delete-after; a changed retention applies to sessions already scheduled, with a 24 h grace and an audit event (ADR-0073, retention_test.go)
 - [x] `HP-REC-014` Restricted, audited download — WP21 — evidence: E, I — ✅ tested: playback (recording.play) and export (recording.export, recent auth + MFA) separate and audited; default export is the ciphertext bundle, plaintext opt-in (httpapi TestAdministrationFlow checkBundle; ADR-0040); UI encrypted/decrypted export actions (ExportButton)
 
 #### HP-CRY — Cryptography and key management

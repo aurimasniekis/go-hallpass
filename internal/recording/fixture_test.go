@@ -35,6 +35,8 @@ type fx struct {
 	grant  *access.Grant
 	conn   string
 	opID   string
+	inv    *inventory.Service
+	srvID  string
 	// adminOp is an enabled administrator (revocations re-read the operator).
 	adminOp policy.OperatorInfo
 }
@@ -92,6 +94,7 @@ func newFx(t *testing.T) *fx {
 	f.keyID = keys[0].ID
 	srv, err := inv.CreateServer(f.ctx, admin, inventory.ServerInput{Alias: ptr("web1"), Address: ptr("10.0.0.1")})
 	must(t, err)
+	f.inv, f.srvID = inv, srv.ID
 	role, err := inv.CreateRole(f.ctx, admin, srv.ID, inventory.RoleInput{Alias: ptr("inspect"), RemoteUser: ptr("ro"), MaxConcurrent: ptr(10), MaxConcurrentPerAgent: ptr(10)})
 	must(t, err)
 	_, err = pol.CreateRule(f.ctx, admin, policy.Rule{Name: "sre", Effect: policy.EffectAllow, Level: policy.LevelRequestable, Enabled: true,

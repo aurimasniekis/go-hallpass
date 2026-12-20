@@ -254,6 +254,8 @@ func exists(p string) bool {
 
 // ApplyRetention deletes recordings of closed sessions past their retention and keeps tombstones (HP-REC-013).
 // Sessions without a deletion time get one: closed_at + retention(class), where class is the role's retention class.
+// A session is marked purged once its segments are deleted and its timeline payloads cleared, and is not selected
+// again (ADR-0073). Changed retention for sessions already scheduled is applied by RescheduleRetention.
 // Each deletion is marked in one transaction with an audit event (recording.deleted) and an authenticated tombstone
 // that verification requires for every deleted segment (SR-17). Files are removed only at their canonical location.
 func (svc *Service) ApplyRetention(ctx context.Context, retention func(class string) time.Duration) (int, error) {
@@ -279,15 +281,37 @@ func (svc *Service) ApplyRetention(ctx context.Context, retention func(class str
 			return 0, err
 		}
 	}
-	expired, err := svc.s.R().ExpiredSessions(ctx, db.ExpiredSessionsParams{DeleteAfter: sql.NullInt64{Int64: svc.opts.Clock.Now().UnixMicro(), Valid: true}, Limit: 100})
-	if err != nil {
-		return 0, err
-	}
 	deleted := 0
+	for {
+		expired, err := svc.s.R().ExpiredSessions(ctx, expiredParams(svc.opts.Clock.Now()))
+		if err != nil {
+			return deleted, err
+		}
+		n, purged, err := svc.purgeSessions(ctx, expired)
+		deleted += n
+		if err != nil || int64(len(expired)) < retentionBatch || purged == 0 {
+			if err == nil {
+				_, err = svc.StuckSessions(ctx)
+			}
+			return deleted, err
+		}
+	}
+}
+
+// retentionBatch is how many due sessions ApplyRetention selects at a time (a variable for tests).
+var retentionBatch int64 = 100
+
+func expiredParams(now time.Time) db.ExpiredSessionsParams {
+	return db.ExpiredSessionsParams{DeleteAfter: sql.NullInt64{Int64: now.UnixMicro(), Valid: true}, Limit: retentionBatch}
+}
+
+// purgeSessions deletes the segments of due sessions and clears their timeline payloads, marking each session
+// purged in the same transaction as the payload deletion. It returns the segments deleted and the sessions purged.
+func (svc *Service) purgeSessions(ctx context.Context, expired []string) (deleted, purged int, err error) {
 	for _, sid := range expired {
 		segs, err := svc.s.R().SegmentsForSession(ctx, sid)
 		if err != nil {
-			return deleted, err
+			return deleted, purged, err
 		}
 		for _, seg := range segs {
 			if seg.State == "deleted" {
@@ -295,19 +319,25 @@ func (svc *Service) ApplyRetention(ctx context.Context, retention func(class str
 			}
 			ok, err := svc.deleteSegment(ctx, seg)
 			if err != nil {
-				return deleted, err
+				return deleted, purged, err
 			}
 			if ok {
 				deleted++
 			}
 		}
 		if err := svc.s.W().TxNamed(ctx, "recording.retention_timeline", func(tx *store.Tx) error {
+			now := tx.NowMicros()
+			n, err := tx.Q.MarkSessionPurged(ctx, db.MarkSessionPurgedParams{Now: sql.NullInt64{Int64: now, Valid: true}, ID: sid})
+			if err != nil || n == 0 {
+				return err
+			}
+			purged++
 			return tx.Q.DeleteSessionTimelinePayloads(ctx, sql.NullString{String: sid, Valid: true})
 		}); err != nil {
-			return deleted, err
+			return deleted, purged, err
 		}
 	}
-	return deleted, nil
+	return deleted, purged, nil
 }
 
 // deleteSegment removes one segment's files and records the tombstone. A row whose IDs are invalid has no

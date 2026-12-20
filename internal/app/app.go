@@ -340,8 +340,29 @@ func (a *App) RunBackground(ctx context.Context) (wait func()) {
 		})
 	})
 	wg.Go(func() {
+		rc := a.Cfg.Recording
+		ret := recording.Retention{Default: rc.DefaultRetention.D(), Classes: rc.RetentionClasses, For: rc.RetentionFor}
+		// The retention keys are restart-only, so the configured retention is applied to sessions already scheduled
+		// once per process, before the job deletes anything under the previous schedule (ADR-0073).
+		rescheduled := false
+		reschedule := func(ctx context.Context) error {
+			if rescheduled {
+				return nil
+			}
+			if _, err := a.Recording.RescheduleRetention(ctx, ret); err != nil {
+				return fmt.Errorf("apply the retention to scheduled sessions: %w", err)
+			}
+			rescheduled = true
+			return nil
+		}
+		if err := reschedule(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("recording retention: rescheduling failed; deletions wait until it succeeds", obs.Err(err))
+		}
 		jobs.Periodic(ctx, log, "recording.retention", 10*time.Minute, false, func(ctx context.Context) error {
-			_, err := a.Recording.ApplyRetention(ctx, a.Cfg.Recording.RetentionFor)
+			if err := reschedule(ctx); err != nil {
+				return err
+			}
+			_, err := a.Recording.ApplyRetention(ctx, ret.For)
 			return err
 		})
 	})
