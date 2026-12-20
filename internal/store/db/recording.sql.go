@@ -216,27 +216,42 @@ func (q *Queries) DeleteSessionTimelinePayloads(ctx context.Context, accessSessi
 }
 
 const expiredSessions = `-- name: ExpiredSessions :many
-SELECT id FROM access_sessions WHERE state = 'closed' AND delete_after IS NOT NULL AND delete_after < ? LIMIT ?
+SELECT id, delete_after FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?1
+  AND delete_after >= ?2
+  AND (delete_after > ?2 OR id > ?3)
+ORDER BY delete_after, id LIMIT ?4
 `
 
 type ExpiredSessionsParams struct {
-	DeleteAfter sql.NullInt64
-	Limit       int64
+	Due              sql.NullInt64
+	AfterDeleteAfter sql.NullInt64
+	AfterID          string
+	Lim              int64
 }
 
-func (q *Queries) ExpiredSessions(ctx context.Context, arg ExpiredSessionsParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, expiredSessions, arg.DeleteAfter, arg.Limit)
+type ExpiredSessionsRow struct {
+	ID          string
+	DeleteAfter sql.NullInt64
+}
+
+func (q *Queries) ExpiredSessions(ctx context.Context, arg ExpiredSessionsParams) ([]ExpiredSessionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, expiredSessions,
+		arg.Due,
+		arg.AfterDeleteAfter,
+		arg.AfterID,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ExpiredSessionsRow{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var i ExpiredSessionsRow
+		if err := rows.Scan(&i.ID, &i.DeleteAfter); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -494,6 +509,24 @@ func (q *Queries) MarkSegmentDeleted(ctx context.Context, id string) (int64, err
 	return result.RowsAffected()
 }
 
+const markSessionPurged = `-- name: MarkSessionPurged :execrows
+UPDATE access_sessions SET purged_at = ?1
+WHERE id = ?2 AND state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?1
+`
+
+type MarkSessionPurgedParams struct {
+	Now sql.NullInt64
+	ID  string
+}
+
+func (q *Queries) MarkSessionPurged(ctx context.Context, arg MarkSessionPurgedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markSessionPurged, arg.Now, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const openSegments = `-- name: OpenSegments :many
 SELECT id, access_session_id, channel_id, ordinal, path, format, key_id, wrapped_dek, header_sha256, state, first_seq, last_seq, records, frames, bytes, ciphertext_sha256, end_reason, opened_at, finalized_at, verified_at, verify_result FROM recording_segments WHERE state = 'open' ORDER BY opened_at
 `
@@ -556,6 +589,78 @@ type RecordVerificationParams struct {
 func (q *Queries) RecordVerification(ctx context.Context, arg RecordVerificationParams) error {
 	_, err := q.db.ExecContext(ctx, recordVerification, arg.VerifiedAt, arg.VerifyResult, arg.ID)
 	return err
+}
+
+const rescheduleSessionDeleteAfter = `-- name: RescheduleSessionDeleteAfter :execrows
+UPDATE access_sessions SET delete_after = ?1
+WHERE id = ?2 AND state = 'closed' AND purged_at IS NULL AND delete_after = ?3
+`
+
+type RescheduleSessionDeleteAfterParams struct {
+	NewDeleteAfter sql.NullInt64
+	ID             string
+	OldDeleteAfter sql.NullInt64
+}
+
+func (q *Queries) RescheduleSessionDeleteAfter(ctx context.Context, arg RescheduleSessionDeleteAfterParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, rescheduleSessionDeleteAfter, arg.NewDeleteAfter, arg.ID, arg.OldDeleteAfter)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const scheduledSessions = `-- name: ScheduledSessions :many
+SELECT s.id, s.closed_at, s.retention_class, s.delete_after,
+  (SELECT count(*) FROM recording_segments r WHERE r.access_session_id = s.id AND r.state != 'deleted') AS live_segments
+FROM access_sessions s INDEXED BY ix_sessions_retention
+WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL
+  AND s.delete_after >= ?1
+  AND (s.delete_after > ?1 OR s.id > ?2)
+ORDER BY s.delete_after, s.id LIMIT ?3
+`
+
+type ScheduledSessionsParams struct {
+	AfterDeleteAfter sql.NullInt64
+	AfterID          string
+	Lim              int64
+}
+
+type ScheduledSessionsRow struct {
+	ID             string
+	ClosedAt       sql.NullInt64
+	RetentionClass string
+	DeleteAfter    sql.NullInt64
+	LiveSegments   int64
+}
+
+func (q *Queries) ScheduledSessions(ctx context.Context, arg ScheduledSessionsParams) ([]ScheduledSessionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, scheduledSessions, arg.AfterDeleteAfter, arg.AfterID, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ScheduledSessionsRow{}
+	for rows.Next() {
+		var i ScheduledSessionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClosedAt,
+			&i.RetentionClass,
+			&i.DeleteAfter,
+			&i.LiveSegments,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const segmentsByState = `-- name: SegmentsByState :many
@@ -856,6 +961,41 @@ type SetSessionDeleteAfterParams struct {
 func (q *Queries) SetSessionDeleteAfter(ctx context.Context, arg SetSessionDeleteAfterParams) error {
 	_, err := q.db.ExecContext(ctx, setSessionDeleteAfter, arg.DeleteAfter, arg.ID)
 	return err
+}
+
+const stuckOpenSessions = `-- name: StuckOpenSessions :many
+SELECT s.id FROM access_sessions s JOIN grants g ON g.id = s.grant_id
+WHERE s.state != 'closed'
+  AND min(g.expires_at, coalesce(g.ended_at, g.expires_at)) < CAST(?1 AS INTEGER)
+ORDER BY s.opened_at, s.id LIMIT ?2
+`
+
+type StuckOpenSessionsParams struct {
+	EndedBefore int64
+	Lim         int64
+}
+
+func (q *Queries) StuckOpenSessions(ctx context.Context, arg StuckOpenSessionsParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, stuckOpenSessions, arg.EndedBefore, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateSegmentKey = `-- name: UpdateSegmentKey :execrows

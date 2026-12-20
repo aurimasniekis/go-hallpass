@@ -885,7 +885,7 @@ func (q *Queries) GetRequestByIdempotencyKey(ctx context.Context, arg GetRequest
 }
 
 const getSession = `-- name: GetSession :one
-SELECT id, grant_id, state, seq_reserved, opened_at, closed_at, close_reason, retention_class, delete_after FROM access_sessions WHERE id = ?
+SELECT id, grant_id, state, seq_reserved, opened_at, closed_at, close_reason, retention_class, delete_after, purged_at FROM access_sessions WHERE id = ?
 `
 
 func (q *Queries) GetSession(ctx context.Context, id string) (AccessSession, error) {
@@ -901,12 +901,13 @@ func (q *Queries) GetSession(ctx context.Context, id string) (AccessSession, err
 		&i.CloseReason,
 		&i.RetentionClass,
 		&i.DeleteAfter,
+		&i.PurgedAt,
 	)
 	return i, err
 }
 
 const getSessionByGrant = `-- name: GetSessionByGrant :one
-SELECT id, grant_id, state, seq_reserved, opened_at, closed_at, close_reason, retention_class, delete_after FROM access_sessions WHERE grant_id = ?
+SELECT id, grant_id, state, seq_reserved, opened_at, closed_at, close_reason, retention_class, delete_after, purged_at FROM access_sessions WHERE grant_id = ?
 `
 
 func (q *Queries) GetSessionByGrant(ctx context.Context, grantID string) (AccessSession, error) {
@@ -922,6 +923,7 @@ func (q *Queries) GetSessionByGrant(ctx context.Context, grantID string) (Access
 		&i.CloseReason,
 		&i.RetentionClass,
 		&i.DeleteAfter,
+		&i.PurgedAt,
 	)
 	return i, err
 }

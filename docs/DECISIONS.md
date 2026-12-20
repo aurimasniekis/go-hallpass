@@ -2386,6 +2386,57 @@
   cannot be restored by an older binary (it refuses cleanly); the release notes must say so. Not externally reviewed
   (R-02) and this ADR extends the unreviewed format.
 
+### ADR-0073 — Recording retention: a changed retention applies to closed sessions already scheduled (security-relevant change)
+
+- **Status:** proposed (2026-12-20), awaiting operator review. **Security-relevant change:** recordings of sessions
+  closed before a retention change can be deleted earlier than the deletion time they had (when the retention is
+  shortened), and kept longer (when it is lengthened).
+- **Context:** the retention job gave each closed session `delete_after = closed_at + retention(class)` once, with the
+  retention in force when it first saw the session (`SetSessionDeleteAfter ... WHERE delete_after IS NULL`). It runs
+  every 10 minutes, so every session closed before a change kept its old time: lowering `recording.default_retention`
+  from 90 to 7 days deleted nothing for up to 90 days, and raising it did not keep anything longer. A second defect made
+  this worse: the job selected due sessions with `LIMIT 100` and no way to tell finished sessions apart, so once more
+  than 100 sessions were due it re-selected the same, already deleted ones on every run and never reached the rest.
+- **Decision:**
+  1. **When:** the retention keys are restart-only (ADR-0069 §2), so the configured retention is applied once per
+     process, at startup, by the retention job's goroutine before it deletes anything (`RescheduleRetention`). If that
+     pass fails, the job deletes nothing and retries every 10 minutes. No per-session copy of the retention is stored:
+     recomputing `closed_at + retention(class)` from the configuration is the only source of truth and is idempotent.
+  2. **What:** every closed session that has a `delete_after`, is not purged, and is not due yet gets
+     `closed_at + retention(class)` with its role's retention class. Lengthening extends it. Sessions already past
+     their `delete_after` keep it and are deleted as scheduled (they may already be partly deleted).
+  3. **Guard:** a shortened retention never brings a deletion closer than `now + 24h` (`RetentionChangeGrace`): a
+     session the new retention makes due gets `max(closed_at + retention, min(old delete_after, now + 24h))`. A session
+     already due within the grace period keeps its time, so restarts do not postpone it. The minimum retention stays
+     24 h (validation).
+  4. **Show it first:** before any session is updated, the pass logs the change (warning when deletions come earlier)
+     and writes the audit event `recording.retention_changed` (actor `system`, target `config`/`recording.retention`)
+     with the retention in force and the counts: sessions and not-yet-deleted segments shortened, due within the grace
+     period, extended, the earliest new deletion time, and the number of stuck sessions. Updates follow in short
+     batches; a pass interrupted halfway is planned and audited again for the remainder at the next start.
+  5. **Purged sessions:** a new column `access_sessions.purged_at` (migration 0036) is set when the job has deleted a
+     session's segments and cleared its timeline payloads, in the same transaction as the payload deletion and only
+     while the session is still due. The job selects only sessions not purged (ordered by `delete_after`, repeating
+     batches in one run), and rescheduling never touches them. The migration backfills sessions already finished.
+  6. **Stuck sessions:** a session that is still not closed an hour after its grant ended (a channel row that never
+     closed) never gets a `delete_after`. It is not force-closed (that would end recording guarantees of a live
+     channel); it is logged as a warning on every retention run and counted in the audit event. A restart reconciles
+     channels of the previous process and closes such sessions.
+  7. **Unchanged:** each deletion writes the same `recording.deleted` audit event and MACed tombstone in the same
+     transaction as the `deleted` mark, with the session's `delete_after` at deletion time; `verify` checks it as
+     before (deletion after the recorded `delete_after`) and passes after a retroactive deletion (tests).
+- **Alternatives:** (a) storing the retention applied per session and comparing it: more state, the same result;
+  (b) applying a change immediately without a grace period: a mistyped value (`7h` rejected, but `7d` for `70d`
+  is valid) would delete recordings within 10 minutes; (c) a separate operator command with a dry run: possible later,
+  the audit event and the grace period give the same visibility without another code path; (d) a reloadable retention:
+  out of scope, the keys stay restart-only.
+- **Consequences:** shortening the retention deletes the recordings of older sessions 24 hours after the restart at the
+  latest; reverting the configuration and restarting within those 24 hours restores the old times. Backups taken earlier
+  still contain the deleted recordings until they expire (backup.md). Tests: `internal/recording/retention_test.go`
+  (shorten, lengthen, class overrides, already deleted, more due sessions than one batch, stuck open, verify and audit
+  chain after deletion) and `internal/store/migrate_retention_test.go` (backfill). Implemented and tested; not
+  externally verified.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |

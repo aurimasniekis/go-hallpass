@@ -19,7 +19,7 @@ I/O, so a modified row cannot point them at a file outside `recordings/`.
 | `queue_records`, `queue_bytes` | 1024, 1 MiB | Bounded queue between the session and the writer. When full, the session is slowed (SSH window backpressure), never dropped. |
 | `block_timeout` | `10s` | How long a full queue may block before the recording is declared failed. |
 | `retention_classes` | – | Per-class overrides, `class=duration` entries matched to the role's `retention_class`, e.g. `["sensitive=8760h"]`. |
-| `default_retention` | `2160h` (90 days) | Time after a session closes before its recordings are deleted (tombstones remain). |
+| `default_retention` | `2160h` (90 days) | Time after a session closes before its recordings are deleted (tombstones remain). A change applies to sessions already closed at the next start ([Changing the retention](#changing-the-retention)). |
 
 Terminal input is not recorded unless a role enables `record_input`.
 
@@ -104,8 +104,8 @@ and is audited (`recording.exported`). Playback in the UI uses `recording.play` 
 
 A background job runs every 10 minutes. It gives each closed session `delete_after = closed_at + default_retention`
 (or the role's retention class), then, for sessions past `delete_after`, deletes the recording files at their canonical
-location, marks the segments `deleted` and clears timeline payloads. Rows and integrity-chain entries are kept, so
-verification still proves what existed.
+location, marks the segments `deleted`, clears timeline payloads and marks the session purged (`purged_at`). Rows and
+integrity-chain entries are kept, so verification still proves what existed. Purged sessions are not selected again.
 
 Each deletion writes, in the same transaction as the `deleted` mark:
 
@@ -113,6 +113,58 @@ Each deletion writes, in the same transaction as the `deleted` mark:
   the chain entry and `delete_after`);
 - a retention tombstone in `recording_tombstones`: segment, session, prior state, chain entry, `delete_after`, deletion
   time and the audit event ID, MACed with the manifest key.
+
+### Changing the retention
+
+`default_retention` and `retention_classes` are restart-only (a reload that changes them is rejected with
+`restart_required`). At every start, before the job deletes anything, HallPass applies the configured retention to
+every closed session that is scheduled, not purged and not yet due: `delete_after = closed_at + retention(class)`
+(ADR-0073).
+
+- **Longer retention:** those sessions are kept until their new time.
+- **Shorter retention:** those sessions are deleted earlier, but **never sooner than 24 hours after the start**. A
+  session the new retention makes due already gets `delete_after = start + 24h`; one that was already due within those
+  24 hours keeps its time, so restarting again does not postpone it.
+- Sessions already past their `delete_after` keep it and are deleted as scheduled; purged sessions are never changed.
+
+Before changing anything, HallPass logs the change (a warning when recordings will be deleted earlier) and writes the
+audit event `recording.retention_changed` (actor `system`, target `config` `recording.retention`) with the new
+`default_retention` and `retention_classes` and the counts:
+
+| Detail | Meaning |
+|---|---|
+| `sessions_shortened`, `segments_shortened` | Sessions whose deletion comes earlier, and their segments not deleted yet. |
+| `sessions_due`, `segments_due` | Of those, the ones deleted within the 24-hour grace period. |
+| `sessions_extended`, `segments_extended` | Sessions kept longer. |
+| `earliest_deletion` | The earliest new `delete_after` (microseconds since the epoch). |
+| `stuck_open_sessions` | Sessions still not closed an hour after their grant ended (see below). |
+
+**Upgrading to this version.** Take a backup first (`backup.md`): deletions are permanent.
+
+- The first start after the upgrade applies the current retention to every scheduled session. A retention cut made
+  earlier (a shorter `default_retention` or class) that never reached sessions already closed therefore takes effect
+  24 hours after the upgrade.
+- Sessions that were already overdue are not delayed by the grace period. Earlier versions stopped deleting once more
+  than 100 sessions were due, so a backlog of overdue sessions may exist; the fix releases it and those sessions are
+  deleted within about 10 minutes of the start, with no grace period.
+
+If the counts are not what you intended, restore the previous values and restart within 24 hours: the old deletion
+times come back, and nothing new has been deleted by the retention change (the overdue backlog above is deleted
+on that first start regardless). The job does not delete anything until this pass has succeeded; a
+failure is logged and retried every 10 minutes. Deleted recordings stay in older backups until those expire
+(`backup.md`).
+
+Example: lowering `default_retention` from `2160h` to `168h` deletes the recordings of every session that closed more
+than 6 days ago 24 hours after the restart, and later sessions at 7 days after they closed.
+
+**Sessions stuck open.** A session gets a `delete_after` only when it closes, which happens within seconds of its grant
+ending once none of its channels is live. A session still not closed an hour after its grant ended (a channel row that
+was never closed) is logged on every retention run (`access sessions are still open long after their grant ended`,
+with up to 10 session IDs) and counted in `recording.retention_changed`. HallPass does not force-close it: a restart
+marks channels of the previous process interrupted and closes such sessions, after which they are scheduled as usual.
+A session still reported after a restart is a bug; report it with the session ID.
+
+### Tombstones and verification
 
 `verify` and `anchors verify` accept a `deleted` segment only with its tombstone (`verify` also checks the MAC and the audit
 event). Recordings deleted before schema version 19 have no tombstone and are reported as `corrupt`; check them against

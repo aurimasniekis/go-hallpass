@@ -254,6 +254,8 @@ func exists(p string) bool {
 
 // ApplyRetention deletes recordings of closed sessions past their retention and keeps tombstones (HP-REC-013).
 // Sessions without a deletion time get one: closed_at + retention(class), where class is the role's retention class.
+// A session is marked purged once its segments are deleted and its timeline payloads cleared, and is not selected
+// again (ADR-0073). Changed retention for sessions already scheduled is applied by RescheduleRetention.
 // Each deletion is marked in one transaction with an audit event (recording.deleted) and an authenticated tombstone
 // that verification requires for every deleted segment (SR-17). Files are removed only at their canonical location.
 func (svc *Service) ApplyRetention(ctx context.Context, retention func(class string) time.Duration) (int, error) {
@@ -279,35 +281,85 @@ func (svc *Service) ApplyRetention(ctx context.Context, retention func(class str
 			return 0, err
 		}
 	}
-	expired, err := svc.s.R().ExpiredSessions(ctx, db.ExpiredSessionsParams{DeleteAfter: sql.NullInt64{Int64: svc.opts.Clock.Now().UnixMicro(), Valid: true}, Limit: 100})
-	if err != nil {
-		return 0, err
-	}
 	deleted := 0
-	for _, sid := range expired {
-		segs, err := svc.s.R().SegmentsForSession(ctx, sid)
+	// Keyset paging over (delete_after, id): a session that cannot be purged (and so stays scheduled for the next
+	// run) is passed over, not re-selected, so it cannot starve the valid sessions behind it.
+	due := svc.opts.Clock.Now()
+	var afterDue int64
+	afterID := ""
+	for {
+		expired, err := svc.s.R().ExpiredSessions(ctx, expiredParams(due, afterDue, afterID))
 		if err != nil {
 			return deleted, err
 		}
+		ids := make([]string, len(expired))
+		for i, e := range expired {
+			ids[i] = e.ID
+		}
+		n, _, err := svc.purgeSessions(ctx, ids)
+		deleted += n
+		if err != nil || int64(len(expired)) < retentionBatch {
+			if err == nil {
+				_, err = svc.StuckSessions(ctx)
+			}
+			return deleted, err
+		}
+		last := expired[len(expired)-1]
+		afterDue, afterID = last.DeleteAfter.Int64, last.ID
+	}
+}
+
+// retentionBatch is how many due sessions ApplyRetention selects at a time (a variable for tests).
+var retentionBatch int64 = 100
+
+func expiredParams(now time.Time, afterDue int64, afterID string) db.ExpiredSessionsParams {
+	return db.ExpiredSessionsParams{Due: sql.NullInt64{Int64: now.UnixMicro(), Valid: true},
+		AfterDeleteAfter: sql.NullInt64{Int64: afterDue, Valid: true}, AfterID: afterID, Lim: retentionBatch}
+}
+
+// purgeSessions deletes the segments of due sessions and clears their timeline payloads, marking each session
+// purged in the same transaction as the payload deletion. It returns the segments deleted and the sessions purged.
+func (svc *Service) purgeSessions(ctx context.Context, expired []string) (deleted, purged int, err error) {
+	for _, sid := range expired {
+		segs, err := svc.s.R().SegmentsForSession(ctx, sid)
+		if err != nil {
+			return deleted, purged, err
+		}
+		skipped := false
 		for _, seg := range segs {
 			if seg.State == "deleted" {
 				continue
 			}
+			if _, err := svc.SegmentFile(seg); err != nil {
+				skipped = true
+				svc.log.Error("retention skipped a segment with an invalid id; the session stays scheduled", slog.String(obs.FieldSegmentID, seg.ID), obs.Err(err))
+				// the session must not be marked purged
+				continue
+			}
 			ok, err := svc.deleteSegment(ctx, seg)
 			if err != nil {
-				return deleted, err
+				return deleted, purged, err
 			}
 			if ok {
 				deleted++
 			}
 		}
+		if skipped {
+			continue // a segment with an invalid id is still undeleted: leave the session scheduled for verify to report
+		}
 		if err := svc.s.W().TxNamed(ctx, "recording.retention_timeline", func(tx *store.Tx) error {
+			now := tx.NowMicros()
+			n, err := tx.Q.MarkSessionPurged(ctx, db.MarkSessionPurgedParams{Now: sql.NullInt64{Int64: now, Valid: true}, ID: sid})
+			if err != nil || n == 0 {
+				return err
+			}
+			purged++
 			return tx.Q.DeleteSessionTimelinePayloads(ctx, sql.NullString{String: sid, Valid: true})
 		}); err != nil {
-			return deleted, err
+			return deleted, purged, err
 		}
 	}
-	return deleted, nil
+	return deleted, purged, nil
 }
 
 // deleteSegment removes one segment's files and records the tombstone. A row whose IDs are invalid has no
