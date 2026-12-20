@@ -5,7 +5,22 @@ All notable changes to HallPass are documented in this file. The format follows
 [docs/VERSIONING.md](docs/VERSIONING.md) (Semantic Versioning for the binary, with separate versioning for the REST API,
 agent JSON schemas, the recording format and the database schema).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-20
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
+### Upgrade notes
+
+- **Take a backup first** (see [docs/operator/backup.md](docs/operator/backup.md)). Recordings are deleted permanently, and a
+  backup made by this release cannot be restored by an older binary.
+- **Overdue recordings are deleted about 10 minutes after the first start.** This includes the backlog that the purge bug
+  below held back. Recordings older than the current retention are deleted about 24 hours after the first start at the
+  earliest. See [docs/operator/recording.md](docs/operator/recording.md).
+- **Migration 0036 is forward-only.** It adds `access_sessions.purged_at`. There is no down migration: to go back, restore
+  a backup taken before the upgrade with the previous binary.
+- **New backups are HPBAK1 v2** (zstd-compressed database snapshot). Older binaries cannot read them, so do not downgrade
+  if you need to restore backups made by this release. Keep a 0.12.0 or later binary wherever you restore.
 
 ### Changed
 
@@ -14,18 +29,17 @@ agent JSON schemas, the recording format and the database schema).
   Recordings that a shorter retention makes due are deleted 24 hours after the start at the earliest; the change is
   logged and audited (`recording.retention_changed`) with the number of sessions and segments affected before anything
   is deleted (ADR-0073, security-relevant). Database migration 0036 adds `access_sessions.purged_at`.
-
-### Upgrade notes
-
-- **Back up first** (see [docs/operator/recording.md](docs/operator/recording.md#changing-the-retention)): recordings
-  are deleted permanently.
-- The first start applies the current retention to every scheduled session, so a retention cut made earlier takes
-  effect 24 hours after the upgrade.
-- The fix below releases any backlog of overdue sessions (more than 100 were due): they are deleted within about 10
-  minutes of the start, with no grace period.
+- Remote backups compress the database snapshot with zstd before it is sealed (ADR-0071, security-relevant). New
+  backups are HPBAK1 header version 2 with `comp=zstd`, bound into the frame authentication data. Existing version 1
+  backups and their manifests still restore. Older binaries refuse version 2 backups.
 
 ### Fixed
 
+- `hallpass reload --status` exits 3 when the server needs a restart (ADR-0072, security-relevant). It used to exit 4
+  whenever the process identity could not be checked, which hid that result from configuration management. Now only a
+  proven mismatch (a status file from before a reboot, or a stale process) exits 4; an unverifiable identity prints a
+  warning and reports the status file's result. A reload that signals the server is unchanged and still refuses when the
+  identity cannot be verified.
 - Retention queries use the retention index, and rescheduling pages through sessions by key instead of re-reading
   from the start.
 - A session with a segment skipped for an invalid ID is no longer marked purged.
@@ -638,7 +652,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.10.0...v0.11.0
