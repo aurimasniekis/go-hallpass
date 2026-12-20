@@ -111,7 +111,14 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 		// A stale status file plus a reused PID, or a CLI in another PID namespace (the host, against a container's
 		// data directory), must not reach another process (ADR-0069 §1.2).
 		if err := verifyIdentity(env, st, holder); err != nil {
-			return &exitError{code: reloadExitNoResult, err: err}
+			// --status signals nothing, so an identity that cannot be checked (older status file, other PID namespace,
+			// hidden /proc entry) only costs certainty and is reported as a warning. A proven mismatch (same boot and
+			// namespace, different start time: a stale status of a dead process) still ends in exit 4.
+			var ue *identityUnverifiableError
+			if !*status || !errors.As(err, &ue) {
+				return &exitError{code: reloadExitNoResult, err: err}
+			}
+			fmt.Fprintf(stderr, "warning: %v; reporting the status file's result without process identity\n", ue)
 		}
 		pid = holder
 	}
@@ -159,32 +166,47 @@ func runReload(ctx context.Context, env reloadEnv, args []string, stdout, stderr
 // namespace as this CLI, and the same boot and start ticks the server recorded. Nothing is signalled on a mismatch. Where /proc is
 // not available there is nothing to compare and the check is skipped.
 func verifyIdentity(env reloadEnv, st *app.ReloadStatus, holder int) error {
+	unverifiable := func(err error) error { return &identityUnverifiableError{err: err} }
 	if !env.supported {
 		return nil
 	}
 	own, err := env.ownNS()
 	if err != nil || own == "" {
-		return errors.New("cannot determine this process's PID namespace; nothing signalled (use --pid)")
+		return unverifiable(errors.New("cannot determine this process's PID namespace; nothing signalled"))
+	}
+	// The boot id is kernel-wide, so it is compared first: a status file from before a reboot is stale whatever the PID
+	// namespace or the readability of the holder's start ticks.
+	if st.BootID != "" {
+		if boot, err := env.bootID(); err == nil && boot != "" && boot != st.BootID {
+			return fmt.Errorf("pid %d is not the process the reload status describes (status file from before a reboot); nothing signalled", holder)
+		}
 	}
 	if st.PIDNS == "" || st.StartTicks == 0 || st.BootID == "" {
-		return errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server or use --pid; nothing signalled")
+		return unverifiable(errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server; nothing signalled"))
 	}
 	if st.PIDNS != own {
-		return errors.New("run hallpass reload inside the server's PID namespace/container; nothing signalled")
+		return unverifiable(errors.New("run hallpass reload inside the server's PID namespace/container; nothing signalled"))
 	}
 	boot, err := env.bootID()
 	if err != nil || boot == "" {
-		return errors.New("cannot read the kernel boot id; nothing signalled (use --pid)")
+		return unverifiable(errors.New("cannot read the kernel boot id; nothing signalled"))
 	}
 	ticks, err := env.startTicks(holder)
 	if err != nil {
-		return fmt.Errorf("cannot read the start time of pid %d; nothing signalled", holder)
+		return unverifiable(fmt.Errorf("cannot read the start time of pid %d; nothing signalled", holder))
 	}
 	if boot != st.BootID || ticks != st.StartTicks {
 		return fmt.Errorf("pid %d is not the process the reload status describes (stale status or reused PID); nothing signalled", holder)
 	}
 	return nil
 }
+
+// identityUnverifiableError marks an identity check that could not be completed, as opposed to one that found a
+// different process. "hallpass reload --status" tolerates it (nothing is signalled); a signalling reload does not.
+type identityUnverifiableError struct{ err error }
+
+func (e *identityUnverifiableError) Error() string { return e.err.Error() }
+func (e *identityUnverifiableError) Unwrap() error { return e.err }
 
 // matches reports whether the status describes a finished attempt of the running server for this file.
 func matches(st *app.ReloadStatus, pid int, hash string) bool {

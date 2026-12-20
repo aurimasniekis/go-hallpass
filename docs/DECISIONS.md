@@ -2386,6 +2386,12 @@
   cannot be restored by an older binary (it refuses cleanly); the release notes must say so. Not externally reviewed
   (R-02) and this ADR extends the unreviewed format.
 
+### ADR-0072 — `hallpass reload --status` reports despite an unverifiable process identity (security-relevant change)
+
+- **Problem.** `--status` ran the ADR-0069 §1.2 identity check and exited 4 whenever the identity could not be checked (status file without identity fields, CLI in another PID namespace, unreadable `/proc` entry), hiding a `restart_required` result (exit 3) from configuration management.
+- **Decision.** `--status` signals nothing, so an *unverifiable* identity only prints a warning on stderr and the status file's result is reported. The boot id is compared first because it is kernel-wide: a status file from before a reboot exits 4 even when the CLI is in another PID namespace or the holder's start ticks are unreadable. A *proven* mismatch (different boot id, or same namespace with different start ticks: stale status of a dead process or reused PID) still exits 4. A signalling reload (no `--status`) is unchanged: every identity failure refuses to signal.
+- **Residual risk.** With an unverifiable identity, `--status` can report a stale result of the same file bytes if the lock is held by a non-serving process that reuses the recorded PID. Two cases make this likely rather than theoretical: (1) in a container the server is usually PID 1, so PID reuse after a restart within the same boot is the norm and the boot id alone cannot tell the instances apart; (2) the startup window before `Serve` rewrites the status file, in which the lock holder is the new server but the file still describes the previous one. Impact is low: nothing is signalled, the result is bound to the file hash, and at worst one extra restart follows.
+
 ### ADR-0073 — Recording retention: a changed retention applies to closed sessions already scheduled (security-relevant change)
 
 - **Status:** proposed (2026-12-20), awaiting operator review. **Security-relevant change:** recordings of sessions
