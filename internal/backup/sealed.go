@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/aurimasniekis/go-hallpass/internal/keyring"
@@ -30,6 +31,10 @@ import (
 // final flag, so truncation and appended data are detected. The DEK is not stored in the database, because the
 // database snapshot is what it protects: opening a sealed object needs only the KEK, like a restore.
 //
+// Header v1 is the plain framing (manifests, and database snapshots made before ADR-0071). Header v2 adds the member
+// "comp": "zstd": the plaintext is zstd-compressed before framing (ADR-0071). The header, and so "v" and "comp", is
+// bound by H into every frame, so removing or changing either fails to authenticate frame 0.
+//
 // This format has not had external cryptographic review (DECISIONS.md R-02).
 const (
 	SealedMagic = "HPBAK1\n\x00"
@@ -37,11 +42,18 @@ const (
 	SealedKindDatabase = "database"
 	SealedKindManifest = "manifest"
 
-	sealedVersion   = 1
+	sealedVersion1  = 1 // plain framing
+	sealedVersion2  = 2 // adds "comp" (ADR-0071)
+	sealedCompZstd  = "zstd"
 	sealedFrameMax  = 65536
 	sealedMaxHeader = 4096
 	sealedDEKSize   = 32
 	sealedSaltSize  = 16
+
+	// Decoder limits for v2 (ADR-0071). The writer's window is sealedZstdWindow; larger windows are refused.
+	sealedZstdWindow    = 8 << 20
+	sealedZstdMaxWindow = 32 << 20
+	sealedZstdMaxMemory = 64 << 20
 )
 
 var (
@@ -57,6 +69,8 @@ type sealedHeader struct {
 	KEKID      string `json:"kek_id"`
 	Salt       []byte `json:"salt"`
 	WrappedDEK []byte `json:"wrapped_dek"`
+	// Comp is the compression of the plaintext. It is absent in v1 and "zstd" in v2.
+	Comp *string `json:"comp,omitempty"`
 }
 
 func sealedDEKAAD(kind, backupID string) []byte {
@@ -91,8 +105,33 @@ func sealedNonce(i uint64, final bool) []byte {
 	return n
 }
 
-// Seal writes src to dst as an HPBAK1 object of the given kind for backupID, wrapping a fresh DEK with kek.
+// Seal writes src to dst as an HPBAK1 v1 object (no compression) of the given kind for backupID, wrapping a fresh DEK
+// with kek.
 func Seal(dst io.Writer, src io.Reader, kek keyring.KeyWrapper, kind, backupID string) error {
+	return sealObject(dst, src, kek, kind, backupID, sealedVersion1, nil)
+}
+
+// SealCompressed writes src to dst as an HPBAK1 v2 object: src is compressed with zstd, then sealed (ADR-0071).
+func SealCompressed(dst io.Writer, src io.Reader, kek keyring.KeyWrapper, kind, backupID string) error {
+	pr, pw := io.Pipe()
+	go func() {
+		enc, err := zstd.NewWriter(pw, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(sealedZstdWindow))
+		if err == nil {
+			_, err = io.Copy(enc, src)
+			if cerr := enc.Close(); err == nil {
+				err = cerr
+			}
+		}
+		_ = pw.CloseWithError(err) // nil closes with io.EOF
+	}()
+	comp := sealedCompZstd
+	err := sealObject(dst, pr, kek, kind, backupID, sealedVersion2, &comp)
+	_ = pr.CloseWithError(err) // stops the compressor when sealing failed early
+	return err
+}
+
+func sealObject(dst io.Writer, src io.Reader, kek keyring.KeyWrapper, kind, backupID string, version int, comp *string) error {
 	dek := make([]byte, sealedDEKSize)
 	salt := make([]byte, sealedSaltSize)
 	if _, err := rand.Read(dek); err != nil {
@@ -106,7 +145,7 @@ func Seal(dst io.Writer, src io.Reader, kek keyring.KeyWrapper, kind, backupID s
 	if err != nil {
 		return fmt.Errorf("wrap backup key: %w", err)
 	}
-	header, err := json.Marshal(sealedHeader{V: sealedVersion, Kind: kind, BackupID: backupID, KEKID: kek.ID(), Salt: salt, WrappedDEK: wrapped})
+	header, err := json.Marshal(sealedHeader{V: version, Kind: kind, BackupID: backupID, KEKID: kek.ID(), Salt: salt, WrappedDEK: wrapped, Comp: comp})
 	if err != nil {
 		return err
 	}
@@ -190,11 +229,26 @@ func OpenSealed(src io.Reader, kek keyring.KeyWrapper, wantKind, wantBackupID st
 	if _, err := io.ReadFull(br, header); err != nil {
 		return nil, SealedInfo{}, fmt.Errorf("%w: short header", ErrSealed)
 	}
+	// The header is parsed before anything is authenticated: v and comp are only trusted once frame 0 opens, because
+	// H covers them. A version this reader does not implement is refused by name before its members are checked.
+	var probe struct {
+		V int `json:"v"`
+	}
+	if err := json.Unmarshal(header, &probe); err != nil || probe.V < sealedVersion1 {
+		return nil, SealedInfo{}, fmt.Errorf("%w: bad header", ErrSealed)
+	}
+	if probe.V > sealedVersion2 {
+		return nil, SealedInfo{}, fmt.Errorf("%w: unsupported HPBAK1 header version %d (this build reads 1 and %d)", ErrSealed, probe.V, sealedVersion2)
+	}
 	var h sealedHeader
 	dec := json.NewDecoder(bytes.NewReader(header))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&h); err != nil || h.V != sealedVersion || len(h.Salt) != sealedSaltSize || h.Kind == "" || h.BackupID == "" {
+	if err := dec.Decode(&h); err != nil || len(h.Salt) != sealedSaltSize || h.Kind == "" || h.BackupID == "" {
 		return nil, SealedInfo{}, fmt.Errorf("%w: bad header", ErrSealed)
+	}
+	// Members are per version: comp is invalid in v1 and required (as "zstd") in v2.
+	if (h.V == sealedVersion1 && h.Comp != nil) || (h.V == sealedVersion2 && (h.Comp == nil || *h.Comp != sealedCompZstd)) {
+		return nil, SealedInfo{}, fmt.Errorf("%w: bad header (comp)", ErrSealed)
 	}
 	info := SealedInfo{Kind: h.Kind, BackupID: h.BackupID, KEKID: h.KEKID}
 	if (wantKind != "" && h.Kind != wantKind) || (wantBackupID != "" && h.BackupID != wantBackupID) {
@@ -212,7 +266,59 @@ func OpenSealed(src io.Reader, kek keyring.KeyWrapper, wantKind, wantBackupID st
 	if err != nil {
 		return nil, info, err
 	}
-	return &sealedReader{r: br, aead: aead, aad: sealedHeaderHash(header)}, info, nil
+	sr := &sealedReader{r: br, aead: aead, aad: sealedHeaderHash(header)}
+	if h.V == sealedVersion1 {
+		return sr, info, nil
+	}
+	zr, err := zstd.NewReader(sr, zstd.WithDecoderMaxWindow(sealedZstdMaxWindow), zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(sealedZstdMaxMemory))
+	if err != nil {
+		return nil, info, err
+	}
+	return &zstdReader{sr: sr, zr: zr}, info, nil
+}
+
+// zstdReader decompresses the authenticated plaintext of a v2 object. A zstd decoder may report the end of its
+// stream without reading the sealed stream to its end, so at the zstd end this reader drains the sealed stream to
+// io.EOF: that is what detects a missing final frame and data after it (ADR-0071).
+type zstdReader struct {
+	sr  *sealedReader
+	zr  *zstd.Decoder
+	err error
+}
+
+func (z *zstdReader) Read(p []byte) (int, error) {
+	if z.err != nil {
+		return 0, z.err
+	}
+	n, err := z.zr.Read(p)
+	if err == nil {
+		return n, nil
+	}
+	if errors.Is(err, io.EOF) {
+		err = z.drain()
+	} else if !errors.Is(err, ErrSealed) {
+		err = fmt.Errorf("%w: decompress: %v", ErrSealed, err) //nolint:errorlint // the zstd error is informational
+	}
+	z.err = err
+	z.zr.Close()
+	return n, err
+}
+
+func (z *zstdReader) drain() error {
+	var b [1]byte
+	for {
+		n, err := z.sr.Read(b[:])
+		if n > 0 {
+			return fmt.Errorf("%w: data after the end of the compressed stream", ErrSealed)
+		}
+		if errors.Is(err, io.EOF) {
+			return io.EOF
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 type sealedReader struct {

@@ -99,10 +99,21 @@ refers to), uploaded as:
 <prefix>recordings/<shard>/<session>/<seg>.hprec finalized and interrupted segments, as stored, shared by backups
 ```
 
-- **Encryption.** The snapshot and the manifest are sealed with a fresh data key per object, wrapped by the KEK
-  (HPBAK1). The database cannot hold that key, because it is the database copy being protected; opening a backup
-  needs only the KEK, like a restore. Segments are already HPREC1 ciphertext. The bucket never sees plaintext, but
-  object keys and sizes reveal session and segment IDs, counts and times.
+- **Encryption and compression.** The database snapshot is compressed with zstd and then sealed; the manifest is sealed
+  as it is. Each object has a fresh data key, wrapped by the KEK (HPBAK1 versions 2 and 1, ADR-0071). The database
+  cannot hold that key, because it is the database copy being protected; opening a backup needs only the KEK, like a
+  restore. Segments are already HPREC1 ciphertext. The bucket never sees plaintext, but object keys and sizes reveal
+  session and segment IDs, counts and times, and the size of the database object also hints at how well the database
+  compresses (THREAT_MODEL T-24).
+- **Compression and sizes.** Expect the database object to be roughly 1.6–2.2× smaller than the database (measured on
+  generated databases; the real ratio depends on how much of the database is hashes, IDs and sealed fields, which do
+  not compress). The `bytes` of a listed backup (`hallpass backup remote-list`, the console) is the sum of the
+  **compressed** object sizes, so a smaller number after upgrading is not database shrinkage; the size of a run's
+  database is still reported uncompressed.
+- **Upgrades and old backups.** A new version reads both old (version 1) and new (version 2) database objects, so
+  older backups still restore. A backup made by a new version **cannot be restored by an older binary**: it refuses it
+  as an invalid header. Keep a binary that reads version 2 (this release or later) wherever you restore, and take a
+  fresh backup after upgrading.
 - **Uploads.** A segment is uploaded once and reused by later backups unless its data key was rewrapped (its key ID
   changed), and is then uploaded again. A run uploads the database snapshot and changed segments only.
 - **Retention**, after each successful run: keep the newest `keep_last` successful backups and the newest backup of

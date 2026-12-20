@@ -255,6 +255,7 @@ func putFile(ctx context.Context, objs ObjectStore, key, src string, size int64,
 }
 
 // putSealed seals src into the staging directory and uploads it, returning the uploaded size.
+// The database snapshot is zstd-compressed before sealing (HPBAK1 v2, ADR-0071); the manifest stays v1.
 func putSealed(ctx context.Context, objs ObjectStore, key, src string, kek keyring.KeyWrapper, kind, backupID string) (int64, error) {
 	in, err := openRegular(src)
 	if err != nil {
@@ -266,7 +267,11 @@ func putSealed(ctx context.Context, objs ObjectStore, key, src string, kek keyri
 	if err != nil {
 		return 0, err
 	}
-	err = Seal(out, in, kek, kind, backupID)
+	if kind == SealedKindDatabase {
+		err = SealCompressed(out, in, kek, kind, backupID)
+	} else {
+		err = Seal(out, in, kek, kind, backupID)
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}

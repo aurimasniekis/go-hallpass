@@ -2288,10 +2288,16 @@
   per profile, failing closed). It trusts the host's answer, so it is left for a separate ADR and operator decision.
 - **Consequences:** agents get an actionable message; pushes that were refused are still refused.
 
-### ADR-0071 — Compress the remote backup database snapshot before sealing (DRAFT, security-relevant change)
+### ADR-0071 — Compress the remote backup database snapshot before sealing (security-relevant change)
 
-- **Status:** **proposed (draft for operator review; nothing is implemented).** **Security-relevant change, flagged for
-  operator review:** it changes the HPBAK1 backup format (ADR-0054), amends `docs/formats/hpbak1.md` §5 and adds a
+- **Status:** **accepted by the operator 2026-12-20 (PR #81); implemented (2026-12-20), unit and integration tested,
+  not externally reviewed.** Implementation notes: the manifest stays v1; the writer is `SealCompressed` and the
+  reader wraps the sealed stream in `zstdReader`, which drains the sealed stream to EOF; a header version above 2 is
+  reported as "unsupported HPBAK1 header version"; `comp` is a per-version member (absent in v1, exactly `"zstd"` in
+  v2); the decoder limits are a 32 MiB window and 64 MiB decoder memory. The ratio and timing measurement on a copy
+  of a **real** database, named below as the acceptance precondition, is **not recorded by this change**: the
+  operator accepted the ADR on the generated-database figures. **Security-relevant change, flagged for operator
+  review:** it changes the HPBAK1 backup format (ADR-0054), amends `docs/formats/hpbak1.md` §5 and adds a
   decompression step on the restore path.
 - **Acceptance precondition:** the ADR is not accepted, and nothing is implemented, until the ratio and timings below
   have been measured on a **copy of a real database** (a `Snapshot` of a production-like database, never the live
@@ -2329,14 +2335,17 @@
     or primitives needs a new magic (`HPBAK2`). This ADR **records an amendment to §5** instead: a change that only
     adds a header member, bumps the header version `v` and is covered by the header hash `H` (the AAD of every frame)
     does not need a new magic. Reason: the framing, labels, frame size and primitives are unchanged, so one magic and
-    one framing reader (`sealedReader`) serve both versions, and the reader only branches on `v` after
-    authentication. A new magic would add a second parser for no extra safety, because the header is authenticated.
+    one framing reader (`sealedReader`) serve both versions, and the zstd decoder only ever receives plaintext that
+    was authenticated under the header the reader parsed (`OpenSealed` reads `v` and `comp` from the header before any
+    frame is opened, and a changed one fails frame 0). A new magic would add a second parser for no extra safety, because the header is authenticated.
     The header gains `comp` (`"zstd"`; absent or `"none"` is invalid in v2; `comp` is invalid in v1). `v: 1` objects
     are unchanged and stay valid. Removing or changing `comp` or `v` fails authentication of frame 0 (no downgrade
     or "decompress as plaintext" confusion). Old binaries fail closed: `h.V != sealedVersion` gives `bad header`, and
-    the unknown member is also refused by `DisallowUnknownFields`. The DEK-wrap AAD does not bind `v`; that is
-    harmless because every object has a fresh DEK and the frames bind the whole header. §5 is edited in the same
-    change, next to §2 and §4.
+    the unknown member is also refused by `DisallowUnknownFields`. New readers report a `v` above 2 as "unsupported
+    HPBAK1 header version", not as a generic bad header. The DEK-wrap AAD does not bind `v`; that is
+    harmless because every object has a fresh DEK and the frames bind the whole header. §5 is edited in the
+    implementation change, next to §2 and §4 (it also states the boundary: anything an old reader would not reject, or
+    that touches the layout, labels, frame size or primitives, still needs a new magic).
   - **Readers handle both.** `OpenSealed` accepts `v: 1` and `v: 2`; for v2 it wraps the authenticated plaintext in a
     zstd reader. `remote-download` is the only database caller of `OpenSealed`; `Verify` and `Restore` work on the
     downloaded plaintext and are unaffected. New writers always write v2 for the database; manifests stay v1.
@@ -2461,3 +2470,4 @@
 | R-18 | **Git LFS through git remotes** (ADR-0065, security-relevant). | **Implemented (ADR-0065, T0–T6, 2026-12-04; design, threat analysis and task split in [security/git-lfs.md](security/git-lfs.md)) and externally verified against GitHub ([evidence/r18-lfs-github-2026-12-04.md](evidence/r18-lfs-github-2026-12-04.md)):** the gateway terminates git-lfs's pure SSH protocol (`git-lfs-transfer`) and acts as the LFS client towards the host with the profile's SSH credential (`git-lfs-authenticate` upstream, then the host's HTTPS batch API), `download` with `git-read`, `upload` with `git-write`, opt-in per profile (default off), finite default byte limits, no locking capability; the host's LFS tokens and storage URLs never reach agents; metadata recording. `git-lfs-authenticate` from agents is refused (exit 81); profiles that have not opted in get exit 82. Tests: security e2e tests in `internal/app/git_lfs_e2e_security_test.go` and the package tests (TEST_STRATEGY.md, R-18). Operator note: git-lfs runs 8 concurrent transfers by default and the role default `max_concurrent_per_agent` is 2, so agents set `lfs.concurrenttransfers 1` or operators raise the limit for roles that use LFS. Open: the Terraform provider's `lfs` block (separate repository), locks and relaying to hosts that serve `git-lfs-transfer` (T7), other hosts than GitHub, and whether to close R-18 as resolved. | — |
 | R-19 | **Role edits end affected live channels** (ADR-0067, accepted 2026-12-04, implemented, security-related; from the PR #31 security review; revised after the design review). | Before ADR-0067 a role edit that kept the role requestable affected new SSH channels only. Implemented: one shared channel check at open (T2a, split out) and live, a `role.changed` event plus a database cursor, passes on a separate coalescing worker in short read transactions with deadlines anchored to the enqueue time (the 5 s bound holds with many roles queued), monotonic role-version tombstones, a per-channel terminate for API tunnel channels, a canonical settings fingerprint (an identical re-save ends nothing), end reason `role_changed`, fail closed; API tunnels stay per request; server-level settings out of scope with residual risk (including a host key retired after a compromise). Decided 2026-12-04 in ADR-0067 (operator, recommended answers): (a) yes, (b) no, (c) no, (d) yes: the per-request API host check (T4) and a per-batch LFS host re-read (T4); the `server.changed` trigger is deferred. Implemented (ADR-0067 T2a to T6; the residual risks are in THREAT_MODEL T-27 to T-29). Re-reviewed in [PR #49](https://github.com/aurimasniekis/go-hallpass/pull/49#pullrequestreview-6187527878). Released in 0.10.0. | — |
 | R-20 | **Live reload of the egress configuration** (ADR-0069, accepted 2026-12-05, security-related; T1–T7 implemented: guard swap, `App.Reload` and `SIGHUP`, audit, metrics, status file, API and console view, `hallpass reload` and `ExecReload=`; live enforcement of a narrowing: `egress_changed`, HTTP connection sweep). | **Accepted (operator decision 2026-12-05, "Recommended for all five"):** `SIGHUP` reloads instead of stopping the gateway; `hallpass reload` and systemd `ExecReload=` re-read the configuration file (no API write, no file watch, no API trigger endpoint in v1); reloadable: `egress.*`, `git.lfs.*` and `api_proxy.*` allow lists and `egress.source_addresses`; all-or-nothing validation, a reload that changes restart-only keys is rejected as a whole (CLI exit code 3, so configuration management restarts on that code only); atomic guard swap with a post-dial re-check; live SSH channels to a now-denied destination end through the enforcer (`egress_changed`), pooled HTTP connections of the API proxy and LFS clients are closed; audit event, metrics, status in `GET /system/egress`, no address values in plain audit, log or status text. | Implemented (ADR-0069 T1–T7, merged in PRs #66–#71 and the docs change of this PR; tests in TEST_STRATEGY.md). Open: `systemd-analyze verify` in CI and verification on a host. Not externally verified. |
+| R-21 | **Compressed remote backups** (ADR-0071, accepted 2026-12-20, security-relevant; implemented: HPBAK1 header v2 with `comp: zstd`, drain-to-EOF reader, decoder limits; THREAT_MODEL T-24 updated). | Accepted by the operator on the generated-database measurements. **Open:** the ratio and timing measurement on a copy of a real database (the ADR's acceptance precondition) is not recorded; the ADR is withdrawn if the gain is below about 1.3×. Not externally reviewed (R-02). | Measurement |
