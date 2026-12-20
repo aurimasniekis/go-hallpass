@@ -172,17 +172,24 @@ func verifyIdentity(env reloadEnv, st *app.ReloadStatus, holder int) error {
 	}
 	own, err := env.ownNS()
 	if err != nil || own == "" {
-		return unverifiable(errors.New("cannot determine this process's PID namespace; nothing signalled (use --pid)"))
+		return unverifiable(errors.New("cannot determine this process's PID namespace; nothing signalled"))
+	}
+	// The boot id is kernel-wide, so it is compared first: a status file from before a reboot is stale whatever the PID
+	// namespace or the readability of the holder's start ticks.
+	if st.BootID != "" {
+		if boot, err := env.bootID(); err == nil && boot != "" && boot != st.BootID {
+			return fmt.Errorf("pid %d is not the process the reload status describes (status file from before a reboot); nothing signalled", holder)
+		}
 	}
 	if st.PIDNS == "" || st.StartTicks == 0 || st.BootID == "" {
-		return unverifiable(errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server or use --pid; nothing signalled"))
+		return unverifiable(errors.New("the server's status file has no process identity (it predates the identity check, or it could not read /proc); restart the server; nothing signalled"))
 	}
 	if st.PIDNS != own {
 		return unverifiable(errors.New("run hallpass reload inside the server's PID namespace/container; nothing signalled"))
 	}
 	boot, err := env.bootID()
 	if err != nil || boot == "" {
-		return unverifiable(errors.New("cannot read the kernel boot id; nothing signalled (use --pid)"))
+		return unverifiable(errors.New("cannot read the kernel boot id; nothing signalled"))
 	}
 	ticks, err := env.startTicks(holder)
 	if err != nil {

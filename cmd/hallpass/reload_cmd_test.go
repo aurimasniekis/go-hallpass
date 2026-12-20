@@ -221,7 +221,9 @@ func TestReloadLockHolderIdentityMismatch(t *testing.T) {
 	}{
 		{"PID namespace mismatch", "inside the server's PID namespace/container", func(*app.ReloadStatus) { f.ns = "pid:[4026532999]" }},
 		{"start ticks mismatch", "stale status or reused PID", func(*app.ReloadStatus) { f.ticks = testTicks + 1 }},
-		{"boot id mismatch", "stale status or reused PID", func(*app.ReloadStatus) { f.boot = "other-boot" }},
+		{"boot id mismatch", "status file from before a reboot", func(*app.ReloadStatus) { f.boot = "other-boot" }},
+		{"boot id mismatch beats a foreign PID namespace", "before a reboot", func(*app.ReloadStatus) { f.boot = "other-boot"; f.ns = "pid:[4026532999]" }},
+		{"boot id mismatch beats unreadable start ticks", "before a reboot", func(*app.ReloadStatus) { f.boot = "other-boot"; f.ticksErr = errors.New("gone") }},
 		{"own namespace unreadable", "cannot determine this process's PID namespace", func(*app.ReloadStatus) { f.nsErr = errors.New("no /proc") }},
 		{"own namespace empty", "cannot determine this process's PID namespace", func(*app.ReloadStatus) { f.ns = "" }},
 		{"start ticks unreadable", "cannot read the start time", func(*app.ReloadStatus) { f.ticksErr = errors.New("gone") }},
@@ -229,7 +231,7 @@ func TestReloadLockHolderIdentityMismatch(t *testing.T) {
 		{"status without start ticks", "predates the identity check", func(st *app.ReloadStatus) { st.StartTicks = 0 }},
 		{"status without boot id", "predates the identity check", func(st *app.ReloadStatus) { st.BootID = "" }},
 		{"status without namespace", "predates the identity check", func(st *app.ReloadStatus) { st.PIDNS = "" }},
-		{"status without any identity", "restart the server or use --pid", func(st *app.ReloadStatus) {
+		{"status without any identity", "restart the server; nothing signalled", func(st *app.ReloadStatus) {
 			*st = app.ReloadStatus{PID: st.PID, Attempt: st.Attempt, State: st.State, Last: st.Last}
 		}},
 	} {
@@ -454,11 +456,19 @@ func TestReloadStatusToleratesUnverifiableIdentity(t *testing.T) {
 	for name, mutate := range map[string]func(){
 		"start ticks mismatch": func() { f.ticks = testTicks + 1 },
 		"boot id mismatch":     func() { f.boot = "other-boot" },
+		// The boot id is kernel-wide: a pre-reboot status file is stale even from another PID namespace or with
+		// unreadable start ticks.
+		"boot id mismatch, other PID namespace":    func() { f.boot = "other-boot"; f.ns = "pid:[4026532999]" },
+		"boot id mismatch, start ticks unreadable": func() { f.boot = "other-boot"; f.ticksErr = errors.New("hidden") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer reset()
 			mutate()
-			if code, _, errs := f.run("--status"); code != 4 || !strings.Contains(errs, "stale status or reused PID") {
+			want := "stale status or reused PID"
+			if strings.HasPrefix(name, "boot id") {
+				want = "before a reboot"
+			}
+			if code, _, errs := f.run("--status"); code != 4 || !strings.Contains(errs, want) {
 				t.Fatalf("exit %d: %s", code, errs)
 			}
 		})
