@@ -139,13 +139,22 @@ audit event `recording.retention_changed` (actor `system`, target `config` `reco
 | `earliest_deletion` | The earliest new `delete_after` (microseconds since the epoch). |
 | `stuck_open_sessions` | Sessions still not closed an hour after their grant ended (see below). |
 
+**Upgrading to this version.** Take a backup first (`backup.md`): deletions are permanent.
+
+- The first start after the upgrade applies the current retention to every scheduled session. A retention cut made
+  earlier (a shorter `default_retention` or class) that never reached sessions already closed therefore takes effect
+  24 hours after the upgrade.
+- Sessions that were already overdue are not delayed by the grace period. Earlier versions stopped deleting once more
+  than 100 sessions were due, so a backlog of overdue sessions may exist; the fix releases it and those sessions are
+  deleted within about 10 minutes of the start, with no grace period.
+
 If the counts are not what you intended, restore the previous values and restart within 24 hours: the old deletion
 times come back and nothing has been deleted. The job does not delete anything until this pass has succeeded; a
 failure is logged and retried every 10 minutes. Deleted recordings stay in older backups until those expire
 (`backup.md`).
 
 Example: lowering `default_retention` from `2160h` to `168h` deletes the recordings of every session that closed more
-than 7 days ago 24 hours after the restart, and later sessions at 7 days after they closed.
+than 6 days ago 24 hours after the restart, and later sessions at 7 days after they closed.
 
 **Sessions stuck open.** A session gets a `delete_after` only when it closes, which happens within seconds of its grant
 ending once none of its channels is live. A session still not closed an hour after its grant ended (a channel row that

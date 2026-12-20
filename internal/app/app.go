@@ -344,27 +344,11 @@ func (a *App) RunBackground(ctx context.Context) (wait func()) {
 		ret := recording.Retention{Default: rc.DefaultRetention.D(), Classes: rc.RetentionClasses, For: rc.RetentionFor}
 		// The retention keys are restart-only, so the configured retention is applied to sessions already scheduled
 		// once per process, before the job deletes anything under the previous schedule (ADR-0073).
-		rescheduled := false
-		reschedule := func(ctx context.Context) error {
-			if rescheduled {
-				return nil
-			}
-			if _, err := a.Recording.RescheduleRetention(ctx, ret); err != nil {
-				return fmt.Errorf("apply the retention to scheduled sessions: %w", err)
-			}
-			rescheduled = true
-			return nil
-		}
+		reschedule, run := retentionTasks(a.Recording, ret)
 		if err := reschedule(ctx); err != nil && ctx.Err() == nil {
 			log.Warn("recording retention: rescheduling failed; deletions wait until it succeeds", obs.Err(err))
 		}
-		jobs.Periodic(ctx, log, "recording.retention", 10*time.Minute, false, func(ctx context.Context) error {
-			if err := reschedule(ctx); err != nil {
-				return err
-			}
-			_, err := a.Recording.ApplyRetention(ctx, ret.For)
-			return err
-		})
+		jobs.Periodic(ctx, log, "recording.retention", 10*time.Minute, false, run)
 	})
 	wg.Go(func() {
 		jobs.Periodic(ctx, log, "auth.purge_expired", 15*time.Minute, false, func(ctx context.Context) error {
@@ -480,4 +464,34 @@ func SealedColumns() []keyring.Column {
 		{Table: "oidc_providers", IDColumn: "id", BlobColumn: "client_secret_enc", Purpose: keyring.PurposeField,
 			AAD: func(id string) []byte { return []byte("hallpass/oidc-client-secret/v1|" + id) }},
 	}
+}
+
+// retentionRecorder is the part of the recording service the retention job uses.
+type retentionRecorder interface {
+	RescheduleRetention(ctx context.Context, r recording.Retention) (*recording.RescheduleResult, error)
+	ApplyRetention(ctx context.Context, retention func(class string) time.Duration) (int, error)
+}
+
+// retentionTasks returns the once-per-process reschedule step and the periodic retention run. The run applies the
+// reschedule first and deletes nothing until it has succeeded (ADR-0073).
+func retentionTasks(rec retentionRecorder, ret recording.Retention) (reschedule, run func(context.Context) error) {
+	rescheduled := false
+	reschedule = func(ctx context.Context) error {
+		if rescheduled {
+			return nil
+		}
+		if _, err := rec.RescheduleRetention(ctx, ret); err != nil {
+			return fmt.Errorf("apply the retention to scheduled sessions: %w", err)
+		}
+		rescheduled = true
+		return nil
+	}
+	run = func(ctx context.Context) error {
+		if err := reschedule(ctx); err != nil {
+			return err
+		}
+		_, err := rec.ApplyRetention(ctx, ret.For)
+		return err
+	}
+	return reschedule, run
 }

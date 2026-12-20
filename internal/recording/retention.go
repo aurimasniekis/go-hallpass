@@ -46,6 +46,9 @@ type RescheduleResult struct {
 // Changed reports whether the pass changed any session's delete_after.
 func (r *RescheduleResult) Changed() bool { return r.Shortened+r.Extended > 0 }
 
+// scheduledPage is how many scheduled sessions RescheduleRetention reads at a time (a variable for tests).
+var scheduledPage int64 = 500
+
 type reschedule struct {
 	id       string
 	old, new int64
@@ -66,13 +69,16 @@ func (svc *Service) RescheduleRetention(ctx context.Context, r Retention) (*Resc
 	res := &RescheduleResult{}
 	var changes []reschedule
 	var earliest int64
-	for after := ""; ; {
-		rows, err := svc.s.R().ScheduledSessions(ctx, db.ScheduledSessionsParams{After: after, Lim: 500})
+	// Keyset paging over (delete_after, id), the order of the retention index: every page is a range scan.
+	var afterDue int64
+	for afterID := ""; ; {
+		rows, err := svc.s.R().ScheduledSessions(ctx, db.ScheduledSessionsParams{
+			AfterDeleteAfter: sql.NullInt64{Int64: afterDue, Valid: true}, AfterID: afterID, Lim: scheduledPage})
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			after = row.ID
+			afterDue, afterID = row.DeleteAfter.Int64, row.ID
 			old := row.DeleteAfter.Int64
 			if old <= nowUs || !row.ClosedAt.Valid {
 				continue // already due: deleted as scheduled
@@ -101,7 +107,7 @@ func (svc *Service) RescheduleRetention(ctx context.Context, r Retention) (*Resc
 			}
 			changes = append(changes, reschedule{id: row.ID, old: old, new: next})
 		}
-		if len(rows) < 500 {
+		if int64(len(rows)) < scheduledPage {
 			break
 		}
 	}

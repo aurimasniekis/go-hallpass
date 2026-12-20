@@ -216,7 +216,7 @@ func (q *Queries) DeleteSessionTimelinePayloads(ctx context.Context, accessSessi
 }
 
 const expiredSessions = `-- name: ExpiredSessions :many
-SELECT id FROM access_sessions WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
+SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
 ORDER BY delete_after, id LIMIT ?
 `
 
@@ -599,14 +599,17 @@ func (q *Queries) RescheduleSessionDeleteAfter(ctx context.Context, arg Reschedu
 const scheduledSessions = `-- name: ScheduledSessions :many
 SELECT s.id, s.closed_at, s.retention_class, s.delete_after,
   (SELECT count(*) FROM recording_segments r WHERE r.access_session_id = s.id AND r.state != 'deleted') AS live_segments
-FROM access_sessions s
-WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL AND s.id > ?1
-ORDER BY s.id LIMIT ?2
+FROM access_sessions s INDEXED BY ix_sessions_retention
+WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL
+  AND s.delete_after >= ?1
+  AND (s.delete_after > ?1 OR s.id > ?2)
+ORDER BY s.delete_after, s.id LIMIT ?3
 `
 
 type ScheduledSessionsParams struct {
-	After string
-	Lim   int64
+	AfterDeleteAfter sql.NullInt64
+	AfterID          string
+	Lim              int64
 }
 
 type ScheduledSessionsRow struct {
@@ -618,7 +621,7 @@ type ScheduledSessionsRow struct {
 }
 
 func (q *Queries) ScheduledSessions(ctx context.Context, arg ScheduledSessionsParams) ([]ScheduledSessionsRow, error) {
-	rows, err := q.db.QueryContext(ctx, scheduledSessions, arg.After, arg.Lim)
+	rows, err := q.db.QueryContext(ctx, scheduledSessions, arg.AfterDeleteAfter, arg.AfterID, arg.Lim)
 	if err != nil {
 		return nil, err
 	}

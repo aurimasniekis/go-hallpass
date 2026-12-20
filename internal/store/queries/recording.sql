@@ -45,7 +45,7 @@ SELECT * FROM integrity_chain WHERE seq > ? ORDER BY seq LIMIT ?;
 INSERT INTO quarantine_files (original_path, quarantine_path, reason, at) VALUES (?, ?, ?, ?);
 
 -- name: ExpiredSessions :many
-SELECT id FROM access_sessions WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
+SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
 ORDER BY delete_after, id LIMIT ?;
 
 -- name: MarkSessionPurged :execrows
@@ -55,9 +55,11 @@ WHERE id = sqlc.arg(id) AND state = 'closed' AND purged_at IS NULL AND delete_af
 -- name: ScheduledSessions :many
 SELECT s.id, s.closed_at, s.retention_class, s.delete_after,
   (SELECT count(*) FROM recording_segments r WHERE r.access_session_id = s.id AND r.state != 'deleted') AS live_segments
-FROM access_sessions s
-WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL AND s.id > sqlc.arg(after)
-ORDER BY s.id LIMIT sqlc.arg(lim);
+FROM access_sessions s INDEXED BY ix_sessions_retention
+WHERE s.state = 'closed' AND s.purged_at IS NULL AND s.delete_after IS NOT NULL
+  AND s.delete_after >= sqlc.arg(after_delete_after)
+  AND (s.delete_after > sqlc.arg(after_delete_after) OR s.id > sqlc.arg(after_id))
+ORDER BY s.delete_after, s.id LIMIT sqlc.arg(lim);
 
 -- name: RescheduleSessionDeleteAfter :execrows
 UPDATE access_sessions SET delete_after = sqlc.arg(new_delete_after)

@@ -313,8 +313,13 @@ func (svc *Service) purgeSessions(ctx context.Context, expired []string) (delete
 		if err != nil {
 			return deleted, purged, err
 		}
+		skipped := false
 		for _, seg := range segs {
 			if seg.State == "deleted" {
+				continue
+			}
+			if _, err := svc.SegmentFile(seg); err != nil {
+				skipped = true // deleteSegment skips it and logs; the session must not be marked purged
 				continue
 			}
 			ok, err := svc.deleteSegment(ctx, seg)
@@ -324,6 +329,9 @@ func (svc *Service) purgeSessions(ctx context.Context, expired []string) (delete
 			if ok {
 				deleted++
 			}
+		}
+		if skipped {
+			continue // a segment with an invalid id is still undeleted: leave the session scheduled for verify to report
 		}
 		if err := svc.s.W().TxNamed(ctx, "recording.retention_timeline", func(tx *store.Tx) error {
 			now := tx.NowMicros()

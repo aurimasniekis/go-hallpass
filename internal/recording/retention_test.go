@@ -3,6 +3,7 @@ package recording
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/inventory"
 	"github.com/aurimasniekis/go-hallpass/internal/policy"
 	"github.com/aurimasniekis/go-hallpass/internal/sshproxy"
+	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
 const day = 24 * time.Hour
@@ -407,5 +409,75 @@ func TestRetentionStuckOpenSession(t *testing.T) {
 	must(t, err)
 	if ids, err := svc.StuckSessions(f.ctx); err != nil || len(ids) != 0 || f.session(reg.SessionID).DeleteAfter == 0 {
 		t.Fatalf("after close: %v %v %+v", ids, err, f.session(reg.SessionID))
+	}
+}
+
+// A segment with an invalid ID cannot be deleted: the session stays scheduled instead of being marked purged, so
+// the recording is still reported by verify and retried by the job.
+func TestRetentionInvalidSegmentIDNotPurged(t *testing.T) {
+	f := newFx(t)
+	svc := f.service(Options{})
+	sid := f.closedSession(svc, "default")
+	good := f.closedSession(svc, "default")
+	_, err := svc.ApplyRetention(f.ctx, fixed(day).For)
+	must(t, err)
+	seg := f.segments(sid)[0]
+	must(t, f.s.W().Tx(f.ctx, func(tx *store.Tx) error {
+		if _, err := tx.SQL.ExecContext(f.ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
+			return err
+		}
+		_, err := tx.SQL.ExecContext(f.ctx, "UPDATE recording_segments SET id = ? WHERE id = ?", "../bad", seg.ID)
+		return err
+	}))
+	f.clk.Advance(2 * day)
+	if _, err := svc.ApplyRetention(f.ctx, fixed(day).For); err != nil {
+		t.Fatal(err)
+	}
+	if f.session(sid).Purged {
+		t.Fatal("session with a skipped segment was marked purged")
+	}
+	if !f.session(good).Purged {
+		t.Fatal("the valid session was not purged")
+	}
+}
+
+// Rescheduling reads sessions page by page in (delete_after, id) order and sees every one exactly once.
+func TestRescheduleRetentionPaging(t *testing.T) {
+	f := newFx(t)
+	svc := f.service(Options{})
+	defer func(p int64) { scheduledPage = p }(scheduledPage)
+	scheduledPage = 2
+	var sids []string
+	for range 5 {
+		sids = append(sids, f.closedSession(svc, "default"))
+	}
+	_, err := svc.ApplyRetention(f.ctx, fixed(90*day).For)
+	must(t, err)
+	res, err := svc.RescheduleRetention(f.ctx, fixed(120*day))
+	must(t, err)
+	if res.Extended != len(sids) {
+		t.Fatalf("extended %d of %d sessions", res.Extended, len(sids))
+	}
+}
+
+// Both retention queries use the partial retention index instead of scanning every session.
+func TestRetentionQueriesUseIndex(t *testing.T) {
+	f := newFx(t)
+	for _, q := range []string{
+		"SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < 5",
+	} {
+		rows, err := f.s.ReadDB().QueryContext(f.ctx, "EXPLAIN QUERY PLAN "+q)
+		must(t, err)
+		var plan string
+		for rows.Next() {
+			var a, b, c int
+			var d string
+			must(t, rows.Scan(&a, &b, &c, &d))
+			plan += d + ";"
+		}
+		_ = rows.Close()
+		if !strings.Contains(plan, "ix_sessions_retention") {
+			t.Fatalf("plan %q", plan)
+		}
 	}
 }

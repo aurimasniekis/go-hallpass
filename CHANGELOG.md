@@ -15,8 +15,20 @@ agent JSON schemas, the recording format and the database schema).
   logged and audited (`recording.retention_changed`) with the number of sessions and segments affected before anything
   is deleted (ADR-0073, security-relevant). Database migration 0036 adds `access_sessions.purged_at`.
 
+### Upgrade notes
+
+- **Back up first** (see [docs/operator/recording.md](docs/operator/recording.md#changing-the-retention)): recordings
+  are deleted permanently.
+- The first start applies the current retention to every scheduled session, so a retention cut made earlier takes
+  effect 24 hours after the upgrade.
+- The fix below releases any backlog of overdue sessions (more than 100 were due): they are deleted within about 10
+  minutes of the start, with no grace period.
+
 ### Fixed
 
+- Retention queries use the retention index, and rescheduling pages through sessions by key instead of re-reading
+  from the start.
+- A session with a segment skipped for an invalid ID is no longer marked purged.
 - Recording retention stopped deleting once more than 100 sessions were due: it re-selected the same, already deleted
   sessions on every run. Finished sessions are now marked purged and skipped.
 - Sessions still open an hour after their grant ended are logged as a warning, since their recordings are never
