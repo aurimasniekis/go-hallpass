@@ -216,28 +216,42 @@ func (q *Queries) DeleteSessionTimelinePayloads(ctx context.Context, accessSessi
 }
 
 const expiredSessions = `-- name: ExpiredSessions :many
-SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
-ORDER BY delete_after, id LIMIT ?
+SELECT id, delete_after FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?1
+  AND delete_after >= ?2
+  AND (delete_after > ?2 OR id > ?3)
+ORDER BY delete_after, id LIMIT ?4
 `
 
 type ExpiredSessionsParams struct {
-	DeleteAfter sql.NullInt64
-	Limit       int64
+	Due              sql.NullInt64
+	AfterDeleteAfter sql.NullInt64
+	AfterID          string
+	Lim              int64
 }
 
-func (q *Queries) ExpiredSessions(ctx context.Context, arg ExpiredSessionsParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, expiredSessions, arg.DeleteAfter, arg.Limit)
+type ExpiredSessionsRow struct {
+	ID          string
+	DeleteAfter sql.NullInt64
+}
+
+func (q *Queries) ExpiredSessions(ctx context.Context, arg ExpiredSessionsParams) ([]ExpiredSessionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, expiredSessions,
+		arg.Due,
+		arg.AfterDeleteAfter,
+		arg.AfterID,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ExpiredSessionsRow{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var i ExpiredSessionsRow
+		if err := rows.Scan(&i.ID, &i.DeleteAfter); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

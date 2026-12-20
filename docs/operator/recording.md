@@ -149,7 +149,8 @@ audit event `recording.retention_changed` (actor `system`, target `config` `reco
   deleted within about 10 minutes of the start, with no grace period.
 
 If the counts are not what you intended, restore the previous values and restart within 24 hours: the old deletion
-times come back and nothing has been deleted. The job does not delete anything until this pass has succeeded; a
+times come back, and nothing new has been deleted by the retention change (the overdue backlog above is deleted
+on that first start regardless). The job does not delete anything until this pass has succeeded; a
 failure is logged and retried every 10 minutes. Deleted recordings stay in older backups until those expire
 (`backup.md`).
 

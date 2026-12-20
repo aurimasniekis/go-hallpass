@@ -45,8 +45,10 @@ SELECT * FROM integrity_chain WHERE seq > ? ORDER BY seq LIMIT ?;
 INSERT INTO quarantine_files (original_path, quarantine_path, reason, at) VALUES (?, ?, ?, ?);
 
 -- name: ExpiredSessions :many
-SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < ?
-ORDER BY delete_after, id LIMIT ?;
+SELECT id, delete_after FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < sqlc.arg(due)
+  AND delete_after >= sqlc.arg(after_delete_after)
+  AND (delete_after > sqlc.arg(after_delete_after) OR id > sqlc.arg(after_id))
+ORDER BY delete_after, id LIMIT sqlc.arg(lim);
 
 -- name: MarkSessionPurged :execrows
 UPDATE access_sessions SET purged_at = sqlc.arg(now)

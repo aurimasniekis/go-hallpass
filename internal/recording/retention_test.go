@@ -13,6 +13,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/policy"
 	"github.com/aurimasniekis/go-hallpass/internal/sshproxy"
 	"github.com/aurimasniekis/go-hallpass/internal/store"
+	"github.com/aurimasniekis/go-hallpass/internal/store/db"
 )
 
 const day = 24 * time.Hour
@@ -332,7 +333,7 @@ func TestRescheduleRetentionAlreadyDeleted(t *testing.T) {
 	if res.Changed() || len(f.retentionEvents()) != 0 || f.session(sid).DeleteAfter != scheduled {
 		t.Fatalf("deleted session rescheduled: %+v %+v", res, f.session(sid))
 	}
-	if expired, err := f.s.R().ExpiredSessions(f.ctx, expiredParams(f.clk.Now())); err != nil || len(expired) != 0 {
+	if expired, err := f.s.R().ExpiredSessions(f.ctx, expiredParams(f.clk.Now(), 0, "")); err != nil || len(expired) != 0 {
 		t.Fatalf("purged session selected again: %v %v", expired, err)
 	}
 	ts2, err := f.s.R().GetTombstone(f.ctx, f.segments(sid)[0].ID)
@@ -463,21 +464,70 @@ func TestRescheduleRetentionPaging(t *testing.T) {
 // Both retention queries use the partial retention index instead of scanning every session.
 func TestRetentionQueriesUseIndex(t *testing.T) {
 	f := newFx(t)
-	for _, q := range []string{
-		"SELECT id FROM access_sessions INDEXED BY ix_sessions_retention WHERE state = 'closed' AND purged_at IS NULL AND delete_after IS NOT NULL AND delete_after < 5",
-	} {
-		rows, err := f.s.ReadDB().QueryContext(f.ctx, "EXPLAIN QUERY PLAN "+q)
-		must(t, err)
-		var plan string
-		for rows.Next() {
-			var a, b, c int
-			var d string
-			must(t, rows.Scan(&a, &b, &c, &d))
-			plan += d + ";"
+	for name, q := range map[string]string{"ExpiredSessions": db.ExpiredSessionsSQL, "ScheduledSessions": db.ScheduledSessionsSQL} {
+		args := make([]any, strings.Count(q, "?"))
+		for i := range args {
+			args[i] = 0
 		}
-		_ = rows.Close()
+		plan := func() string {
+			rows, err := f.s.ReadDB().QueryContext(f.ctx, "EXPLAIN QUERY PLAN "+q, args...)
+			must(t, err)
+			defer func() { _ = rows.Close() }()
+			var plan string
+			for rows.Next() {
+				var a, b, c int
+				var d string
+				must(t, rows.Scan(&a, &b, &c, &d))
+				plan += d + ";"
+			}
+			must(t, rows.Err())
+			return plan
+		}()
 		if !strings.Contains(plan, "ix_sessions_retention") {
-			t.Fatalf("plan %q", plan)
+			t.Fatalf("%s: plan %q", name, plan)
 		}
+	}
+}
+
+// Sessions that cannot be purged (a segment with an invalid ID) at the head of the queue do not starve the valid
+// sessions behind them, and stay scheduled for the next run.
+func TestRetentionUnpurgeableDoNotStarve(t *testing.T) {
+	f := newFx(t)
+	svc := f.service(Options{})
+	defer func(b int64) { retentionBatch = b }(retentionBatch)
+	retentionBatch = 2
+	bad1, bad2 := f.closedSession(svc, "default"), f.closedSession(svc, "default")
+	good := f.closedSession(svc, "default")
+	_, err := svc.ApplyRetention(f.ctx, fixed(day).For)
+	must(t, err)
+	for i, sid := range []string{bad1, bad2} {
+		seg := f.segments(sid)[0]
+		must(t, f.s.W().Tx(f.ctx, func(tx *store.Tx) error {
+			if _, err := tx.SQL.ExecContext(f.ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
+				return err
+			}
+			_, err := tx.SQL.ExecContext(f.ctx, "UPDATE recording_segments SET id = ? WHERE id = ?", fmt.Sprintf("../bad%d", i), seg.ID)
+			return err
+		}))
+	}
+	// The bad sessions sort first.
+	must(t, f.s.W().Tx(f.ctx, func(tx *store.Tx) error {
+		_, err := tx.SQL.ExecContext(f.ctx, "UPDATE access_sessions SET delete_after = delete_after - 1000 WHERE id IN (?, ?)", bad1, bad2)
+		return err
+	}))
+	f.clk.Advance(2 * day)
+	if _, err := svc.ApplyRetention(f.ctx, fixed(day).For); err != nil {
+		t.Fatal(err)
+	}
+	if !f.session(good).Purged {
+		t.Fatal("the valid session behind unpurgeable ones was starved")
+	}
+	for _, sid := range []string{bad1, bad2} {
+		if f.session(sid).Purged || f.session(sid).DeleteAfter == 0 {
+			t.Fatalf("unpurgeable session not kept scheduled: %+v", f.session(sid))
+		}
+	}
+	if expired, err := f.s.R().ExpiredSessions(f.ctx, expiredParams(f.clk.Now(), 0, "")); err != nil || len(expired) != 2 {
+		t.Fatalf("unpurgeable sessions not retried next run: %v %v", expired, err)
 	}
 }

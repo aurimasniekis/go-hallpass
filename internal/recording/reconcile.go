@@ -282,27 +282,39 @@ func (svc *Service) ApplyRetention(ctx context.Context, retention func(class str
 		}
 	}
 	deleted := 0
+	// Keyset paging over (delete_after, id): a session that cannot be purged (and so stays scheduled for the next
+	// run) is passed over, not re-selected, so it cannot starve the valid sessions behind it.
+	due := svc.opts.Clock.Now()
+	var afterDue int64
+	afterID := ""
 	for {
-		expired, err := svc.s.R().ExpiredSessions(ctx, expiredParams(svc.opts.Clock.Now()))
+		expired, err := svc.s.R().ExpiredSessions(ctx, expiredParams(due, afterDue, afterID))
 		if err != nil {
 			return deleted, err
 		}
-		n, purged, err := svc.purgeSessions(ctx, expired)
+		ids := make([]string, len(expired))
+		for i, e := range expired {
+			ids[i] = e.ID
+		}
+		n, _, err := svc.purgeSessions(ctx, ids)
 		deleted += n
-		if err != nil || int64(len(expired)) < retentionBatch || purged == 0 {
+		if err != nil || int64(len(expired)) < retentionBatch {
 			if err == nil {
 				_, err = svc.StuckSessions(ctx)
 			}
 			return deleted, err
 		}
+		last := expired[len(expired)-1]
+		afterDue, afterID = last.DeleteAfter.Int64, last.ID
 	}
 }
 
 // retentionBatch is how many due sessions ApplyRetention selects at a time (a variable for tests).
 var retentionBatch int64 = 100
 
-func expiredParams(now time.Time) db.ExpiredSessionsParams {
-	return db.ExpiredSessionsParams{DeleteAfter: sql.NullInt64{Int64: now.UnixMicro(), Valid: true}, Limit: retentionBatch}
+func expiredParams(now time.Time, afterDue int64, afterID string) db.ExpiredSessionsParams {
+	return db.ExpiredSessionsParams{Due: sql.NullInt64{Int64: now.UnixMicro(), Valid: true},
+		AfterDeleteAfter: sql.NullInt64{Int64: afterDue, Valid: true}, AfterID: afterID, Lim: retentionBatch}
 }
 
 // purgeSessions deletes the segments of due sessions and clears their timeline payloads, marking each session
@@ -319,7 +331,9 @@ func (svc *Service) purgeSessions(ctx context.Context, expired []string) (delete
 				continue
 			}
 			if _, err := svc.SegmentFile(seg); err != nil {
-				skipped = true // deleteSegment skips it and logs; the session must not be marked purged
+				skipped = true
+				svc.log.Error("retention skipped a segment with an invalid id; the session stays scheduled", slog.String(obs.FieldSegmentID, seg.ID), obs.Err(err))
+				// the session must not be marked purged
 				continue
 			}
 			ok, err := svc.deleteSegment(ctx, seg)
