@@ -2,8 +2,12 @@ package backup_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,6 +145,112 @@ func TestRemoteDownloadRejects(t *testing.T) {
 	if _, err := backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", filepath.Join(t.TempDir(), "z")); !errors.Is(err, backup.ErrSealed) {
 		t.Fatalf("truncated snapshot: %v", err)
 	}
+}
+
+// The database object of a new remote backup is HPBAK1 v2 (zstd) and the manifest stays v1; a v1 database object
+// (made by an older version) and a v2 one download, verify and restore alike; a bomb is stopped by the manifest size.
+func TestRemoteV2AndV1Database(t *testing.T) {
+	f := newFixture(t)
+	for _, c := range []string{"uptime", "df -h"} {
+		f.finished(c)
+	}
+	ctx := f.ctx
+	srv, objs := remoteStore(t)
+	kek := f.a.Keyring.Wrapper()
+	_, err := backup.CreateRemote(ctx, f.a.Store, kek, objs, backup.RemoteOptions{BackupID: "bkp_1", StageDir: t.TempDir()})
+	must(t, err)
+	const dbKey, manKey = "snapshots/bkp_1/db.hpbak", "snapshots/bkp_1/manifest.hpbak"
+	db, _ := srv.Object("hp-backups", dbKey)
+	man, _ := srv.Object("hp-backups", manKey)
+	if v, comp := sealedHeaderOf(t, db); v != 2 || comp != "zstd" {
+		t.Fatalf("database object header v=%v comp=%q, want 2 zstd", v, comp)
+	}
+	if v, comp := sealedHeaderOf(t, man); v != 1 || comp != "" {
+		t.Fatalf("manifest object header v=%v comp=%q, want 1", v, comp)
+	}
+
+	// v2: downloads, verifies.
+	out2 := filepath.Join(t.TempDir(), "v2")
+	m, err := backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", out2)
+	must(t, err)
+	rep, err := backup.Verify(ctx, out2)
+	must(t, err)
+	if !rep.OK {
+		t.Fatalf("v2 verify: %+v", rep)
+	}
+	plain, err := os.ReadFile(filepath.Join(out2, backup.DBFile))
+	must(t, err)
+
+	// v1: the same snapshot sealed without compression, as an older version wrote it.
+	var v1 bytes.Buffer
+	must(t, backup.Seal(&v1, bytes.NewReader(plain), kek, backup.SealedKindDatabase, "bkp_1"))
+	srv.SetObject("hp-backups", dbKey, v1.Bytes())
+	out1 := filepath.Join(t.TempDir(), "v1")
+	_, err = backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", out1)
+	must(t, err)
+	rep, err = backup.Verify(ctx, out1)
+	must(t, err)
+	if !rep.OK {
+		t.Fatalf("v1 verify: %+v", rep)
+	}
+
+	// A bomb: a valid v2 object under the right key whose plaintext is far larger than the manifest says.
+	var bomb bytes.Buffer
+	must(t, backup.SealCompressed(&bomb, io.LimitReader(zeroReader{}, 32<<20), kek, backup.SealedKindDatabase, "bkp_1"))
+	srv.SetObject("hp-backups", dbKey, bomb.Bytes())
+	if _, err := backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", filepath.Join(t.TempDir(), "bomb")); !errors.Is(err, backup.ErrInvalid) {
+		t.Fatalf("bomb: %v", err)
+	}
+	// A v2 object with its comp removed is refused.
+	srv.SetObject("hp-backups", dbKey, db)
+	srv.SetObject("hp-backups", dbKey, stripComp(t, db))
+	if _, err := backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", filepath.Join(t.TempDir(), "nocomp")); !errors.Is(err, backup.ErrSealed) {
+		t.Fatalf("v2 without comp: %v", err)
+	}
+
+	// Restore of the v2 backup.
+	srv.SetObject("hp-backups", dbKey, db)
+	out := filepath.Join(t.TempDir(), "again")
+	_, err = backup.DownloadRemote(ctx, objs, kek, "", "bkp_1", out)
+	must(t, err)
+	must(t, f.a.Close())
+	target := filepath.Join(t.TempDir(), "restored")
+	if _, err := backup.Restore(ctx, out, target, backup.RestoreOptions{KEKID: m.KEKID}); err != nil {
+		t.Fatal(err)
+	}
+	a2 := openApp(t, testConfig(target, f.cfg.KEK.File))
+	defer a2.Close()
+	vr, err := a2.Recording.Verify(ctx, "")
+	must(t, err)
+	if !vr.OK || !vr.ChainOK || len(vr.Segments) != 2 {
+		t.Fatalf("restored verify: %+v", vr)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func sealedHeaderOf(t *testing.T, obj []byte) (v float64, comp string) {
+	t.Helper()
+	n := int(binary.BigEndian.Uint32(obj[len(backup.SealedMagic):]))
+	var h map[string]any
+	must(t, json.Unmarshal(obj[len(backup.SealedMagic)+4:len(backup.SealedMagic)+4+n], &h))
+	comp, _ = h["comp"].(string)
+	return h["v"].(float64), comp
+}
+
+func stripComp(t *testing.T, obj []byte) []byte {
+	t.Helper()
+	n := int(binary.BigEndian.Uint32(obj[len(backup.SealedMagic):]))
+	start := len(backup.SealedMagic) + 4
+	var h map[string]any
+	must(t, json.Unmarshal(obj[start:start+n], &h))
+	delete(h, "comp")
+	nh, err := json.Marshal(h)
+	must(t, err)
+	out := binary.BigEndian.AppendUint32([]byte(backup.SealedMagic), uint32(len(nh)))
+	return append(append(out, nh...), obj[start+n:]...)
 }
 
 // A backup whose upload fails before the manifest is listed as incomplete and never as restorable.
