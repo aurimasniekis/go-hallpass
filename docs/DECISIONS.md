@@ -2288,6 +2288,56 @@
   per profile, failing closed). It trusts the host's answer, so it is left for a separate ADR and operator decision.
 - **Consequences:** agents get an actionable message; pushes that were refused are still refused.
 
+### ADR-0071 — Compress the remote backup database snapshot before sealing (DRAFT, security-relevant change)
+
+- **Status:** **proposed (draft for operator review; nothing is implemented).** **Security-relevant change, flagged for
+  operator review:** it changes the HPBAK1 backup format (ADR-0054) and adds a decompression step on the restore path.
+- **Context:** a remote backup uploads about as many bytes as the database has (a 787 MiB database uploads about
+  790 MiB). Confirmed from the code: `Seal` (`internal/backup/sealed.go`) cuts the plaintext into 64 KiB frames and
+  encrypts them as read; `CreateRemote` (`internal/backup/remote.go`) passes the SQLite snapshot straight to `Seal`.
+  There is no compression step. The overhead is the 16-byte tag and 4-byte length per frame (about 0.03%).
+  **Measured** (generated 48–51 MiB SQLite databases shaped like HallPass tables: 120k audit rows with random hashes,
+  UUID keys and JSON details, 60k session rows; one run with plain-JSON details, one with the details replaced by random
+  bytes to imitate field encryption, `PurposeField`): gzip -6 gives 2.17× and 1.58×; zstd -3 gives 2.23× and 1.61×.
+  So the expected gain is **about 1.6–2.2×, not 3–10×**. Hashes, UUIDs and sealed fields do not compress, and the real
+  ratio depends on the share of those columns, so a measurement on a real (copied) database is the thing to check
+  before deciding it is worth the change.
+- **Decision (proposed):**
+  - Compress the database snapshot (`kind = database`) with **zstd** before framing, then encrypt (compress-then-
+    encrypt). The manifest stays uncompressed (small).
+  - **Compress-then-encrypt is acceptable here.** The known attacks (CRIME, BREACH) need an attacker who chooses part
+    of the plaintext and observes the ciphertext size across many attempts under the same key. Here the plaintext is
+    the whole database snapshot, an attacker cannot inject chosen content into it with repeated size observations
+    (every object has a fresh data key, and an object is written once). What the bucket holder can learn is the
+    compressed size of one snapshot, which already tracks the database size today (ADR-0054, THREAT_MODEL T-24); this
+    adds a coarse hint of how compressible the content is. Residual risk accepted and recorded in T-24.
+  - **Versioned format:** the magic stays `HPBAK1\n\0`. The header version becomes `v: 2` and gains the member
+    `comp` (`"zstd"`; absent or `"none"` is invalid in v2). `v: 1` objects are unchanged and stay valid. The header is
+    inside the frame AAD hash, so removing or changing `comp` fails authentication of every frame (no downgrade or
+    "decompress as plaintext" confusion). Old binaries reject v2 cleanly (`bad header`) rather than returning
+    compressed bytes as a database.
+  - **Readers handle both.** `OpenSealed` accepts `v: 1` and `v: 2`; for v2 it wraps the authenticated plaintext in a
+    zstd reader. `remote-download`, restore and `remote-list` need no other change. New writers always write v2 for
+    the database; manifests are written v1.
+  - **Decompression bomb:** frames are authenticated before they are decompressed, so only someone with the KEK can
+    produce data that reaches the decompressor. Still, the reader bounds output (the manifest's recorded database size
+    plus slack, otherwise a fixed cap) and the zstd decoder is limited in window size and memory.
+  - **Dependency:** `github.com/klauspost/compress` (BSD-3, pure Go, already in go.sum as an indirect dependency)
+    becomes a direct one. This is not new cryptography.
+  - Streaming: the pipeline stays streaming (snapshot file → zstd encoder → `Seal`); memory use stays bounded.
+  - Tests: round trip v2, v1 object still opens, header `comp` stripped or altered fails, truncated and trailing data,
+    bomb cap, mixed old and new backups through `remote-download`. `docs/formats/hpbak1.md` gains §2/§4 changes.
+- **Alternatives:** stdlib `compress/gzip` or `flate` (no new dependency; ratio within about 3% of zstd on the
+  measurement, but several times slower, which matters for a 1 GiB-class snapshot on an hourly job); a new magic
+  `HPBAK2` (clearer separation, but a second reader path for no extra safety since the header is authenticated);
+  no change to the format but `VACUUM INTO` the snapshot first (removes free pages, orthogonal, could be done
+  independently); compressing per frame (worse ratio, 64 KiB windows); do nothing (bucket cost stays
+  about 1× the database per retained backup).
+- **Consequences:** about 1.6–2.2× smaller database uploads on a database like the test one (to be confirmed on real
+  data); slightly more CPU on backup and restore. Backups made by a new version cannot be restored by an older
+  binary (it refuses cleanly); the release notes must say so. Not externally reviewed (R-02) and this ADR extends the
+  unreviewed format.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
