@@ -418,3 +418,49 @@ func TestReloadDefaultsFitTheUnit(t *testing.T) {
 		t.Fatalf("default --timeout %s is not well below TimeoutStartSec=%ds", defaultReloadTimeout, secs)
 	}
 }
+
+// --status signals nothing: an identity that cannot be verified (status file without identity fields, other PID
+// namespace, unreadable /proc entry) must not hide a restart_required result; a proven mismatch still exits 4.
+func TestReloadStatusToleratesUnverifiableIdentity(t *testing.T) {
+	f := newReloadFixture(t)
+	pid := f.hold()
+	good := f.finished(pid, 3, f.hash, app.ReloadRejected, config.ReloadRestartRequired)
+	reset := func() {
+		f.ns, f.ticks, f.boot = testNS, testTicks, testBoot
+		f.nsErr, f.ticksErr, f.bootErr = nil, nil, nil
+		f.status(good)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(st *app.ReloadStatus)
+	}{
+		{"other PID namespace", func(*app.ReloadStatus) { f.ns = "pid:[4026532999]" }},
+		{"own namespace unreadable", func(*app.ReloadStatus) { f.nsErr = errors.New("no /proc") }},
+		{"start ticks unreadable", func(*app.ReloadStatus) { f.ticksErr = errors.New("hidden") }},
+		{"boot id unreadable", func(*app.ReloadStatus) { f.bootErr = errors.New("no /proc") }},
+		{"status without identity", func(st *app.ReloadStatus) { st.PIDNS, st.StartTicks, st.BootID = "", 0, "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer reset()
+			st := good
+			tc.mutate(&st)
+			f.status(st)
+			code, out, errs := f.run("--status")
+			if code != 3 || !strings.Contains(out, "restart_required") || !strings.Contains(errs, "warning:") || len(f.signal) != 0 {
+				t.Fatalf("exit %d signals %v: %s / %s", code, f.signal, out, errs)
+			}
+		})
+	}
+	for name, mutate := range map[string]func(){
+		"start ticks mismatch": func() { f.ticks = testTicks + 1 },
+		"boot id mismatch":     func() { f.boot = "other-boot" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer reset()
+			mutate()
+			if code, _, errs := f.run("--status"); code != 4 || !strings.Contains(errs, "stale status or reused PID") {
+				t.Fatalf("exit %d: %s", code, errs)
+			}
+		})
+	}
+}

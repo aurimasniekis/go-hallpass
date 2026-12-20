@@ -2288,6 +2288,12 @@
   per profile, failing closed). It trusts the host's answer, so it is left for a separate ADR and operator decision.
 - **Consequences:** agents get an actionable message; pushes that were refused are still refused.
 
+### ADR-0071 — `hallpass reload --status` reports despite an unverifiable process identity (security-relevant change)
+
+- **Problem.** `--status` ran the ADR-0069 §1.2 identity check and exited 4 whenever the identity could not be checked (status file without identity fields, CLI in another PID namespace, unreadable `/proc` entry), hiding a `restart_required` result (exit 3) from configuration management.
+- **Decision.** `--status` signals nothing, so an *unverifiable* identity only prints a warning on stderr and the status file's result is reported. A *proven* mismatch (same boot and namespace, different start ticks or boot id: stale status of a dead process or reused PID) still exits 4. A signalling reload (no `--status`) is unchanged: every identity failure refuses to signal.
+- **Residual risk.** With an unverifiable identity, `--status` can report a stale result of the same file bytes if the lock is held by a non-serving process that reuses the recorded PID. No process is signalled and the result is bound to the file hash.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |
