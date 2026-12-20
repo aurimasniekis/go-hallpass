@@ -2,16 +2,20 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/aurimasniekis/go-hallpass/internal/keyring"
+	"github.com/aurimasniekis/go-hallpass/internal/s3client"
 )
 
 func testKEK(t testing.TB) *keyring.LocalKEK {
@@ -225,8 +229,15 @@ func TestSealedHeaderTampering(t *testing.T) {
 		"v0":               mutateHeader(t, v1, func(m map[string]any) { m["v"] = 0 }),
 		"unknown member":   mutateHeader(t, v2, func(m map[string]any) { m["extra"] = 1 }),
 	} {
-		if _, err := open(kek, obj, SealedKindDatabase, "bkp_1"); !errors.Is(err, ErrSealed) {
+		_, err := open(kek, obj, SealedKindDatabase, "bkp_1")
+		if !errors.Is(err, ErrSealed) {
 			t.Errorf("%s: %v", name, err)
+		}
+		// The comp members are refused by the comp check itself, not by some later failure.
+		if name == "v1 with comp" || strings.HasPrefix(name, "v2 ") && name != "v2 as v1" {
+			if err == nil || !strings.Contains(err.Error(), "(comp)") {
+				t.Errorf("%s: expected the (comp) header error, got %v", name, err)
+			}
 		}
 	}
 
@@ -262,8 +273,9 @@ func TestSealedUnsupportedVersion(t *testing.T) {
 	}
 }
 
-// padToFrame appends a skippable zstd frame so the stream is exactly one 64 KiB sealed frame long. A zstd decoder can
-// finish its stream at the end of a sealed frame without reading the frames after it.
+// padToFrame appends a skippable zstd frame so the stream is exactly one 64 KiB sealed frame long. The zstd decoder
+// may then finish at the end of a sealed frame and not read the frames after it; this is a best effort and whether
+// the library does so is not asserted here: TestZstdReaderDrainsAfterDecoderEnd pins the drain independently of it.
 func padToFrame(t testing.TB, stream []byte) []byte {
 	t.Helper()
 	if len(stream) > sealedFrameMax-8 {
@@ -321,6 +333,72 @@ func TestSealedV2TruncationAndTrailingData(t *testing.T) {
 	junk := sealRaw(t, kek, []byte("this is not a zstd stream"), sealedVersion2, &comp, SealedKindDatabase, "bkp_1")
 	if _, err := open(kek, junk, SealedKindDatabase, "bkp_1"); !errors.Is(err, ErrSealed) {
 		t.Errorf("non-zstd payload accepted: %v", err)
+	}
+}
+
+// zstdReader.drain must run when the decoder has already ended without touching the sealed stream: here the decoder
+// reads its own complete stream and the sealed stream is left untouched (it holds data, then lacks a final frame).
+func TestZstdReaderDrainsAfterDecoderEnd(t *testing.T) {
+	kek := testKEK(t)
+	build := func(sealed []byte) *zstdReader {
+		r, _, err := OpenSealed(bytes.NewReader(sealed), kek, SealedKindDatabase, "bkp_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reading the plain (v1) object through a decoder-independent path: the zstdReader is built by hand.
+		sr, ok := r.(*sealedReader)
+		if !ok {
+			t.Fatalf("reader is %T", r)
+		}
+		zr, err := zstd.NewReader(bytes.NewReader(zstdBytes(t, []byte("done"))), zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &zstdReader{sr: sr, zr: zr}
+	}
+	// The sealed stream still holds data: the end of the decoder must be refused.
+	z := build(seal(t, kek, []byte("unread plaintext"), SealedKindDatabase, "bkp_1"))
+	if _, err := io.Copy(io.Discard, z); !errors.Is(err, ErrSealed) || !strings.Contains(err.Error(), "data after the end") {
+		t.Errorf("data left in the sealed stream: %v", err)
+	}
+	// A sealed stream cut inside its frames must surface its truncation error, not io.EOF.
+	sealed := seal(t, kek, bytes.Repeat([]byte{1}, 3*sealedFrameMax), SealedKindDatabase, "bkp_1")
+	z = build(sealed[:len(sealed)-30])
+	if _, err := io.Copy(io.Discard, z); !errors.Is(err, ErrSealed) {
+		t.Errorf("truncated sealed stream: %v", err)
+	}
+	// A complete, empty sealed stream drains cleanly to EOF.
+	z = build(seal(t, kek, nil, SealedKindDatabase, "bkp_1"))
+	if _, err := io.Copy(io.Discard, z); err != nil {
+		t.Errorf("empty sealed stream: %v", err)
+	}
+}
+
+// downloadFile must stop writing at the manifest size plus one byte, not after a whole decompression bomb.
+type bombStore struct{ obj []byte }
+
+func (b bombStore) Put(context.Context, string, io.Reader, int64, string) error { return nil }
+func (b bombStore) Get(context.Context, string) (io.ReadCloser, int64, error) {
+	return io.NopCloser(bytes.NewReader(b.obj)), int64(len(b.obj)), nil
+}
+func (b bombStore) List(context.Context, string) ([]s3client.Object, error) { return nil, nil }
+func (b bombStore) Delete(context.Context, string) error                    { return nil }
+
+func TestDownloadFileCapsOutputAtSizePlusOne(t *testing.T) {
+	kek := testKEK(t)
+	bomb := sealV2(t, kek, make([]byte, 64<<20), SealedKindDatabase, "bkp_1")
+	dst := filepath.Join(t.TempDir(), "db", "snapshot.db")
+	f := File{Path: "snapshot.db", Object: "o", Kind: KindDatabase, Size: 1000, SHA256: strings.Repeat("0", 64)}
+	err := downloadFile(context.Background(), bombStore{bomb}, kek, "", "bkp_1", f, dst)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bomb: %v", err)
+	}
+	st, serr := os.Stat(dst)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	if st.Size() != f.Size+1 {
+		t.Errorf("wrote %d bytes, want exactly size+1 = %d", st.Size(), f.Size+1)
 	}
 }
 

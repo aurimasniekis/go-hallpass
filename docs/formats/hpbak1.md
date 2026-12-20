@@ -85,6 +85,7 @@ plaintext_i, H)` and `16 <= ct_len <= 65536 + 16`.
   truncation and appended data hold for v2 only because of this rule.
 - A zstd error, an incomplete zstd stream or bytes that follow the zstd stream inside the sealed plaintext MUST be
   reported as an invalid object.
+
 ## 5. Versioning
 
 - A reader MUST reject a header version it does not implement, and SHOULD say so by name (the reference reader
