@@ -5,6 +5,24 @@ All notable changes to HallPass are documented in this file. The format follows
 [docs/VERSIONING.md](docs/VERSIONING.md) (Semantic Versioning for the binary, with separate versioning for the REST API,
 agent JSON schemas, the recording format and the database schema).
 
+## [Unreleased]
+
+### Upgrade notes
+
+- **Migration 0037 is forward-only.** It adds an index on destination audit records, which takes a few seconds per million
+  records at the first start. To go back, restore a backup taken before the upgrade with the previous binary.
+
+### Added
+
+- The recording retention job logs one summary line per run: sessions processed, purged and skipped, segments deleted,
+  bytes freed and duration.
+
+### Fixed
+
+- A large retention purge no longer blocks new sessions and the writable readiness check. Clearing timelines scanned all
+  destination audit records once per exec event; it now uses an index (migration 0037), skips events already cleared,
+  and clears large sessions in short transactions with pauses between them (ADR-0074).
+
 ## [0.12.0] - 2026-12-20
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of
