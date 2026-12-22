@@ -62,7 +62,7 @@
   "pnpm": {
     "overrides": {
       "cross-spawn": "^7.1.0",
-      "minimatch@^11": "^11.0.10"
+      "minimatch@^11": "11.0.10"
     },
     "peerDependencyRules": {
       "allowedVersions": {
