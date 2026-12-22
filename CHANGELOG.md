@@ -7,6 +7,13 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- Destination audit reports that arrive after retention purged their session are no longer stored. Before, such a late
+  report added a timeline event and sealed exec details that retention never cleared. HallPass now refuses the record
+  as `session_purged`, ingests the rest of the batch and audits the count (`destaudit.records.rejected`, ADR-0075).
+  Details already stored by such a report are not removed by this fix.
+
 ## [0.12.1] - 2026-12-22
 
 > **Recording format, backup format and keyring not externally reviewed.** The known limitations of

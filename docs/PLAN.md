@@ -1170,7 +1170,8 @@ It deletes segment files (fsync dir), sets segment state `deleted` (keeping the 
 but keeps a summary, and writes an audit event. Backups taken earlier still contain the data until they expire, which the operator guide documents.
 A changed retention applies at the next start to closed sessions already scheduled and not yet due, with a 24 h grace period for
 deletions it brings forward and an audited `recording.retention_changed` event (ADR-0073). Large timelines are cleared
-in short transactions, and `purged_at` is set with the last one (ADR-0074). Each run logs one summary line.
+in short transactions, and `purged_at` is set with the last one (ADR-0074). Destination audit records that arrive for a
+purged session are refused, not stored (ADR-0075). Each run logs one summary line.
 
 ### 13.10 Backup consistency (HP-OPS-003)
 

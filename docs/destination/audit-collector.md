@@ -64,7 +64,11 @@ environment variables it sends, so such a marker could be forged.
 Refused records are not stored. HallPass returns the reason for each one to the collector, which logs it:
 `no_identity`, `invalid_key_id`, `unknown_session`, `unknown_key`, `server_mismatch`, `role_mismatch`, `user_mismatch`,
 `connection_mismatch`, `outside_window`, `no_session`, `ambiguous`, `login_conflict`, `future_timestamp`, `too_old`,
-`duplicate_in_batch`, `too_large`, `invalid_*`.
+`duplicate_in_batch`, `too_large`, `session_purged`, `invalid_*`.
+
+`session_purged` means that the report arrived after retention had already purged the access session, for example after
+a long collector outage. The record is dropped for good: HallPass keeps none of it, the rest of the batch is ingested,
+and the collector does not send it again.
 
 ## Requirements on the destination
 
@@ -181,7 +185,8 @@ might add.
   three are indistinguishable. `409` replay. `413` body too large. `415` wrong content type. `503` storage unavailable.
 - **Audit:** every accepted batch writes one `destaudit.batch.ingested` audit event (actor `provider`,
   `destaudit:<collector id>`) with counts. Failed signature checks are logged, not audited, so unauthenticated traffic
-  cannot grow the audit log.
+  cannot grow the audit log. A batch with records refused as `session_purged` also writes one
+  `destaudit.records.rejected` event with the number of records and sessions, and nothing from the records.
 
 Test vector (Ed25519 seed `00 01 02 … 1f`):
 

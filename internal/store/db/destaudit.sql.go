@@ -216,6 +216,17 @@ func (q *Queries) DestauditSessionByID(ctx context.Context, id string) (Destaudi
 	return i, err
 }
 
+const destauditSessionPurgedAt = `-- name: DestauditSessionPurgedAt :one
+SELECT purged_at FROM access_sessions WHERE id = ?
+`
+
+func (q *Queries) DestauditSessionPurgedAt(ctx context.Context, id string) (sql.NullInt64, error) {
+	row := q.db.QueryRowContext(ctx, destauditSessionPurgedAt, id)
+	var purged_at sql.NullInt64
+	err := row.Scan(&purged_at)
+	return purged_at, err
+}
+
 const destauditSessionsForCredentialAt = `-- name: DestauditSessionsForCredentialAt :many
 SELECT DISTINCT access_session_id FROM ssh_channels
 WHERE credential_ref = ?1 AND role_id = ?2

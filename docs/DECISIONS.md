@@ -2484,6 +2484,32 @@
   clear takes (seconds at 100,000 events); (b) a background purge with its own database connection: SQLite has one
   writer regardless.
 
+### ADR-0075 — Destination audit: reports for purged sessions are refused (security-relevant change)
+
+- **Status:** proposed (2026-12-22), for operator review. The operator chose refusal over storing a cleared tombstone.
+  **Security-relevant change:** destination audit evidence that arrives after its session was purged is dropped.
+- **Context:** ingestion did not look at `access_sessions.purged_at`. The age and post-session limits check when a
+  command ran, not when the report arrives, so a late report (with the default 24 h limits and a 24 h retention: a
+  process that outlived its session, reported after the purge) stored a new timeline event and sealed exec details.
+  A purged session is never selected again (ADR-0073), so retention never cleared them.
+- **Decision:**
+  1. A record correlated to a session with `purged_at` set is refused with the reason `session_purged`: no record,
+     timeline event or login binding is stored.
+  2. `purged_at` is read in the write transaction that inserts the batch. Writes are serialized, so a record is either
+     stored before the purge's final transaction, which clears it (ADR-0074 item 3), or refused after it.
+  3. The refusal is per record, in the `rejections` of a `200` response, like the other reasons. The batch sequence
+     advances and the other records are ingested, so the collector does not retry. The protocol version and the message
+     format do not change.
+  4. A batch with such records writes one `destaudit.records.rejected` audit event with the reason and the numbers of
+     records and sessions.
+- **Alternatives:** storing the record already cleared (a tombstone): keeps the fact that a late command ran, at the
+  cost of adding to a timeline that retention has finished with.
+- **Consequences:** after a purge HallPass learns only from the audit event that late reports existed, not what they
+  said. A session that is due but not yet purged still accepts records; the purge clears them. Records that a late
+  report stored before this change are not cleared by it. Tests: `internal/destaudit/purged_test.go` (mixed batch
+  after a real retention run, and a purge between correlation and the write). Implemented and tested; not externally
+  verified.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |

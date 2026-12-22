@@ -51,6 +51,9 @@ SELECT * FROM destaudit_records WHERE id = ?;
 -- name: DestauditRecordsForSession :many
 SELECT * FROM destaudit_records WHERE access_session_id = ? ORDER BY reported_at, id LIMIT ?;
 
+-- name: DestauditSessionPurgedAt :one
+SELECT purged_at FROM access_sessions WHERE id = ?;
+
 -- Correlation lookups. A destination-reported identity is only a claim; these return HallPass's own state to check it.
 
 -- name: DestauditSessionByGrant :one
