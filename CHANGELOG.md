@@ -7,10 +7,21 @@ agent JSON schemas, the recording format and the database schema).
 
 ## [Unreleased]
 
+### Fixed
+
+- Destination audit reports that arrive after retention purged their session are no longer stored. Before, such a late
+  report added a timeline event and sealed exec details that retention never cleared. HallPass now refuses the record
+  as `session_purged`, ingests the rest of the batch and audits the count (`destaudit.records.rejected`, ADR-0075).
+  Details already stored by such a report are not removed by this fix.
+
+## [0.12.1] - 2026-12-22
+
+> **Recording format, backup format and keyring not externally reviewed.** The known limitations of
+> [0.1.0](https://github.com/aurimasniekis/go-hallpass/releases/tag/v0.1.0) still apply.
+
 ### Upgrade notes
 
-- **Migration 0037 is forward-only.** It adds an index on destination audit records and one on timeline events not yet
-  cleared, which takes a few seconds per million rows at the first start. To go back, restore a backup taken before the upgrade with the previous binary.
+Migration 0037 builds two indexes before the server serves: about 6 s and 260 MB at 4 million timeline events. It also takes the automatic pre-migration snapshot and runs the integrity check, so allow startup time and disk space for them. The migration is forward-only: to go back, restore a backup taken before the upgrade with the previous binary.
 
 ### Added
 
@@ -22,10 +33,6 @@ agent JSON schemas, the recording format and the database schema).
 - A large retention purge no longer blocks new sessions and the writable readiness check. Clearing timelines scanned all
   destination audit records once per exec event; it now uses an index (migration 0037), skips events already cleared,
   and clears large sessions in short transactions with pauses between them (ADR-0074).
-- Destination audit reports that arrive after retention purged their session are no longer stored. Before, such a late
-  report added a timeline event and sealed exec details that retention never cleared. HallPass now refuses the record
-  as `session_purged`, ingests the rest of the batch and audits the count (`destaudit.records.rejected`, ADR-0075).
-  Details already stored by such a report are not removed by this fix.
 
 ## [0.12.0] - 2026-12-20
 
@@ -674,7 +681,8 @@ through it.
 - API tokens skip recent authentication and MFA on the operations they may use, because issuing one requires both.
   They cannot decide requests, revoke grants, read recordings, manage operators or tokens, or use lockdown.
 
-[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/aurimasniekis/go-hallpass/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/aurimasniekis/go-hallpass/compare/v0.11.0...v0.11.1
