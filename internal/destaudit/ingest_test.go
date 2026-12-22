@@ -409,7 +409,8 @@ func TestRetentionPurgesDetails(t *testing.T) {
 	a := f.activity(f.a1, "ca:ca_test")
 	f.ingest(f.record(certLogin(a, "ro"), f.clk.Now()))
 	must(t, f.s.W().Tx(f.ctx, func(tx *store.Tx) error {
-		return tx.Q.DeleteSessionTimelinePayloads(f.ctx, sql.NullString{String: a.grant.SessionID, Valid: true})
+		_, err := tx.Q.DeleteSessionTimelinePayloads(f.ctx, sql.NullString{String: a.grant.SessionID, Valid: true})
+		return err
 	}))
 	recs, err := f.svc.SessionRecords(f.ctx, a.grant.SessionID, 10)
 	must(t, err)

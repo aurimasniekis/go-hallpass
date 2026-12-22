@@ -8,6 +8,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"strings"
 )
 
 const allSegmentPaths = `-- name: AllSegmentPaths :many
@@ -206,13 +207,38 @@ func (q *Queries) ClosedSessionsWithoutRetention(ctx context.Context, limit int6
 	return items, nil
 }
 
-const deleteSessionTimelinePayloads = `-- name: DeleteSessionTimelinePayloads :exec
-UPDATE timeline_events SET data_json = '{}' WHERE access_session_id = ?
+const deleteSessionTimelinePayloads = `-- name: DeleteSessionTimelinePayloads :execrows
+UPDATE timeline_events SET data_json = '{}' WHERE access_session_id = ? AND data_json != '{}'
 `
 
-func (q *Queries) DeleteSessionTimelinePayloads(ctx context.Context, accessSessionID sql.NullString) error {
-	_, err := q.db.ExecContext(ctx, deleteSessionTimelinePayloads, accessSessionID)
-	return err
+func (q *Queries) DeleteSessionTimelinePayloads(ctx context.Context, accessSessionID sql.NullString) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteSessionTimelinePayloads, accessSessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteTimelinePayloads = `-- name: DeleteTimelinePayloads :execrows
+UPDATE timeline_events SET data_json = '{}' WHERE id IN (/*SLICE:ids*/?) AND data_json != '{}'
+`
+
+func (q *Queries) DeleteTimelinePayloads(ctx context.Context, ids []string) (int64, error) {
+	query := deleteTimelinePayloads
+	var queryParams []interface{}
+	if len(ids) > 0 {
+		for _, v := range ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	result, err := q.db.ExecContext(ctx, query, queryParams...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const expiredSessions = `-- name: ExpiredSessions :many
@@ -977,6 +1003,33 @@ type StuckOpenSessionsParams struct {
 
 func (q *Queries) StuckOpenSessions(ctx context.Context, arg StuckOpenSessionsParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, stuckOpenSessions, arg.EndedBefore, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const timelinePayloadIDs = `-- name: TimelinePayloadIDs :many
+SELECT id FROM timeline_events WHERE access_session_id = ? AND data_json != '{}'
+`
+
+func (q *Queries) TimelinePayloadIDs(ctx context.Context, accessSessionID sql.NullString) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, timelinePayloadIDs, accessSessionID)
 	if err != nil {
 		return nil, err
 	}

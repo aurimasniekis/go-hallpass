@@ -2456,6 +2456,34 @@
   chain after deletion) and `internal/store/migrate_retention_test.go` (backfill). Implemented and tested; not
   externally verified.
 
+### ADR-0074 — Retention purge clears a session's timeline in several transactions (security-relevant change)
+
+- **Status:** proposed (2026-12-21), for operator review. **Security-relevant change:** clearing a session's timeline
+  payloads (and, through the `tr_destaudit_retention` trigger, the sealed exec details) is no longer one atomic
+  transaction per session.
+- **Context:** the first purge of a large backlog on 0.12.0 held SQLite's single writer for minutes at a time, so new
+  sessions were blocked and the writable readiness check failed. The trigger looked up `destaudit_records` by
+  `timeline_event_id` without an index, scanning the whole table once per exec event (measured: 69 s in one transaction
+  for 2000 events against 100,000 records; 0.13 s with the index). The index alone leaves the transaction growing with
+  the size of the session.
+- **Decision:**
+  1. Migration 0037 adds a partial index on `destaudit_records(timeline_event_id) WHERE purged_at IS NULL`, and one on
+     `timeline_events(access_session_id) WHERE data_json != '{}'` (the events still to clear).
+  2. A session with more than 500 uncleared events is cleared 500 at a time, one transaction each, only while it is
+     still due. The job pauses 5 ms after each chunk and each session so that other writers get their turn.
+  3. The final transaction clears everything that is left and sets `purged_at` together (ADR-0073 item 5), so
+     `purged_at` still means that nothing is left. A run that stops in between leaves the session unpurged with part of
+     its payloads already cleared; the next run, at most 10 minutes later, finishes it.
+     Through the second index it reads only uncleared events, so it does not grow with the session: it has at most the
+     last 500 listed events, plus any added while the purge ran (late destination audit reports), which it must clear to
+     keep this guarantee and which no chunk limits. Measured at 400,000 events: 5 ms, against 270 ms without the index
+     (over the 100 ms of HP-DB-004).
+  4. Rows already cleared are skipped. Segment deletion, the `recording.deleted` audit events, tombstones and `verify`
+     are unchanged.
+- **Alternatives:** (a) only the index: simpler and atomic, but one huge session still blocks writers for as long as its
+  clear takes (seconds at 100,000 events); (b) a background purge with its own database connection: SQLite has one
+  writer regardless.
+
 ## 2. Open review items (operator decisions required)
 
 | ID | Item | Proposal | Blocks |

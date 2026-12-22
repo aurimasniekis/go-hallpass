@@ -82,8 +82,14 @@ SELECT id, closed_at, retention_class FROM access_sessions WHERE state = 'closed
 -- name: MarkSegmentDeleted :execrows
 UPDATE recording_segments SET state = 'deleted' WHERE id = ? AND state != 'deleted';
 
--- name: DeleteSessionTimelinePayloads :exec
-UPDATE timeline_events SET data_json = '{}' WHERE access_session_id = ?;
+-- name: DeleteSessionTimelinePayloads :execrows
+UPDATE timeline_events SET data_json = '{}' WHERE access_session_id = ? AND data_json != '{}';
+
+-- name: TimelinePayloadIDs :many
+SELECT id FROM timeline_events WHERE access_session_id = ? AND data_json != '{}';
+
+-- name: DeleteTimelinePayloads :execrows
+UPDATE timeline_events SET data_json = '{}' WHERE id IN (sqlc.slice(ids)) AND data_json != '{}';
 
 -- name: AllSegments :many
 SELECT * FROM recording_segments ORDER BY opened_at, id;

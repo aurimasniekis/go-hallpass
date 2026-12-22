@@ -107,6 +107,21 @@ A background job runs every 10 minutes. It gives each closed session `delete_aft
 location, marks the segments `deleted`, clears timeline payloads and marks the session purged (`purged_at`). Rows and
 integrity-chain entries are kept, so verification still proves what existed. Purged sessions are not selected again.
 
+The job writes in short transactions and pauses between them, so sessions keep opening while it works. A session with
+many timeline events is cleared 500 at a time and marked purged only when the last are gone (ADR-0074); if the gateway
+stops in between, the next run finishes the session.
+
+Each run logs one line at `info`, `recording retention run finished`, with `sessions` (due sessions processed),
+`sessions_purged`, `sessions_skipped_unpurgeable` (a segment has an invalid ID; see the error logged for it),
+`segments_deleted`, `bytes_freed` (the recorded sizes of those segments, where known), `duration` and `completed`
+(`false` when the run stopped on an error; the next run continues).
+
+**Large first purges.** A big backlog (thousands of overdue sessions, for instance right after lowering the retention)
+is deleted in one run, which can take minutes. The job's own pauses add about a minute per 12,000 sessions, on top of
+the time the disk needs for one or more commits per session. No action is needed; do not restart the gateway to stop
+it. Upgrading to the schema that indexes destination audit records and uncleared timeline events takes a few seconds per
+million rows at the first start.
+
 Each deletion writes, in the same transaction as the `deleted` mark:
 
 - a hash-chained audit event `recording.deleted` (actor `system`, target the segment, with the session, the prior state,
