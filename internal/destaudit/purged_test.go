@@ -9,6 +9,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/access"
 	"github.com/aurimasniekis/go-hallpass/internal/destaudit/wire"
 	"github.com/aurimasniekis/go-hallpass/internal/recording"
+	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
 // closeSession ends a's channel and grant, so that its access session closes.
@@ -150,5 +151,66 @@ func TestIngestRacingRetentionPurge(t *testing.T) {
 	}
 	if n := f.count(sealedDetails, sid); n != 0 {
 		t.Fatalf("%d sealed records", n)
+	}
+}
+
+// The purge check must be made inside the write transaction. The trigger purges the session with the transaction's
+// first statement, so a purged_at read made before the transaction misses it (ADR-0075).
+func TestIngestReadsPurgedAtInWriteTransaction(t *testing.T) {
+	f := newFx(t)
+	a := f.activity(f.a1, "ca:ca_test")
+	sid := a.grant.SessionID
+	must(t, f.s.W().Tx(f.ctx, func(tx *store.Tx) error {
+		// SQLite takes no parameters in a trigger; sid is an ID that this test generated.
+		_, err := tx.SQL.ExecContext(f.ctx, `CREATE TRIGGER test_purge AFTER UPDATE OF last_seq ON destaudit_collectors
+			BEGIN UPDATE access_sessions SET purged_at = 1 WHERE id = '`+sid+`'; END`)
+		return err
+	}))
+
+	rec := f.record(certLogin(a, "ro"), f.clk.Now())
+	res := f.ingest(rec)
+	if res.Accepted != 0 || res.Rejected != 1 || rejection(res, rec.ID) != RejectSessionPurged {
+		t.Fatalf("result %+v", res)
+	}
+	if n := f.count(storedRecords, sid); n != 0 {
+		t.Fatalf("%d records stored for the purged session", n)
+	}
+}
+
+// A later record of a key login bound before the purge creates no binding, and is refused all the same.
+func TestIngestRejectsBoundLoginOfPurgedSession(t *testing.T) {
+	f := newFx(t)
+	credID, fp := f.loginCredential(f.role.ID)
+	a := f.activity(f.a1, credID)
+	sid := a.grant.SessionID
+	login := wire.Login{Ref: "1761220000.000:7/12", User: "ro", KeyFingerprint: fp, Time: f.clk.Now()}
+	if res := f.ingest(f.record(login, f.clk.Now())); res.Accepted != 1 {
+		t.Fatalf("%+v", res)
+	}
+	f.closeSession(a)
+	f.retention() // schedules the deletion
+	f.clk.Advance(25 * time.Hour)
+	f.retention() // purges
+	if f.count("SELECT count(*) FROM access_sessions WHERE id = ? AND purged_at IS NOT NULL", sid) != 1 {
+		t.Fatal("session not purged")
+	}
+	if f.count("SELECT count(*) FROM destaudit_logins WHERE access_session_id = ?", sid) != 1 {
+		t.Fatal("login not bound, so the record would not take the bound-login path")
+	}
+	events := len(f.timeline(sid))
+
+	late := f.record(login, f.clk.Now().Add(-2*time.Hour))
+	res := f.ingest(late)
+	if res.Accepted != 0 || res.Rejected != 1 || rejection(res, late.ID) != RejectSessionPurged {
+		t.Fatalf("result %+v", res)
+	}
+	if n := f.count(storedRecords, sid); n != 1 {
+		t.Fatalf("%d records stored, want only the one from before the purge", n)
+	}
+	if n := f.count(sealedDetails, sid); n != 0 {
+		t.Fatalf("%d sealed records", n)
+	}
+	if n := len(f.timeline(sid)); n != events {
+		t.Fatalf("purged session's timeline grew by %d", n-events)
 	}
 }
