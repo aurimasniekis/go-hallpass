@@ -38,6 +38,8 @@ const (
 	RejectNoSession          = "no_session"
 	RejectAmbiguous          = "ambiguous"
 	RejectLoginConflict      = "login_conflict"
+	// RejectSessionPurged: retention already purged the access session, so nothing more is stored for it (ADR-0075).
+	RejectSessionPurged = "session_purged"
 )
 
 // errUnauthorized is deliberately uniform: unknown collector, revoked collector and bad signature look the same.
@@ -434,12 +436,15 @@ func (svc *Service) commit(ctx context.Context, c db.DestauditCollector, b *wire
 	accepted []*pending, base *IngestResult) (*IngestResult, error) {
 	var res IngestResult
 	var sessions []string
+	var lateRecords int
 	err := svc.s.W().TxNamed(ctx, "destaudit.ingest", func(tx *store.Tx) error {
 		// Reset per attempt: the callback re-runs on SQLITE_BUSY.
 		res = *base
 		res.Rejections = append([]Rejection(nil), base.Rejections...)
 		sessions = sessions[:0]
 		seenSession := map[string]bool{}
+		lateRecords = 0
+		purged := map[string]bool{} // session → purged by retention
 
 		n, err := tx.Q.AdvanceDestauditCollector(ctx, db.AdvanceDestauditCollectorParams{Seq: b.Seq, PayloadSha256: sum,
 			Now: sql.NullInt64{Int64: tx.NowMicros(), Valid: true}, ID: c.ID})
@@ -457,6 +462,22 @@ func (svc *Service) commit(ctx context.Context, c db.DestauditCollector, b *wire
 			return &ReplayError{LastSeq: cur.LastSeq}
 		}
 		for _, p := range accepted {
+			// Checked in the write transaction: retention sets purged_at in its own, so either this record is
+			// stored first and retention clears it, or it is refused here (ADR-0075).
+			gone, checked := purged[p.m.sessionID]
+			if !checked {
+				at, err := tx.Q.DestauditSessionPurgedAt(ctx, p.m.sessionID)
+				if err != nil {
+					return err
+				}
+				gone = at.Valid
+				purged[p.m.sessionID] = gone
+			}
+			if gone {
+				res.Rejections = append(res.Rejections, Rejection{RecordID: p.rec.ID, Reason: RejectSessionPurged})
+				lateRecords++
+				continue
+			}
 			if p.m.bind {
 				ok, err := bindLogin(ctx, tx, c.ID, p)
 				if err != nil {
@@ -493,6 +514,20 @@ func (svc *Service) commit(ctx context.Context, c db.DestauditCollector, b *wire
 				"duplicates": res.Duplicates, "rejected": res.Rejected, "sessions": len(sessions)}})
 		if err != nil {
 			return err
+		}
+		if lateRecords > 0 {
+			n := 0
+			for _, gone := range purged {
+				if gone {
+					n++
+				}
+			}
+			if _, err := svc.audit.Append(ctx, tx, audit.Event{Actor: audit.Actor{Type: audit.ActorProvider, ID: "destaudit:" + c.ID},
+				Action: "destaudit.records.rejected", Target: audit.Target{Type: "destaudit_collector", ID: c.ID},
+				Details: map[string]any{"server_id": c.ServerID, "seq": b.Seq, "reason": RejectSessionPurged,
+					"records": lateRecords, "sessions": n}}); err != nil {
+				return err
+			}
 		}
 		if svc.opts.Bus != nil {
 			touched := append([]string(nil), sessions...)

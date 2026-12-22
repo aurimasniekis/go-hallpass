@@ -59,6 +59,7 @@ are signed. HallPass shows them as `verified: false` with a correlation method a
   fingerprints or accounts you list (`-fingerprint`, `-account`) are shipped.
 - Records from processes that kept running after the session ended are still attached for up to 24 hours, flagged
   `after_session_end`. That is how you spot detached processes.
+- A record that arrives after retention purged its session is refused (`session_purged`) and not stored.
 
 ## Limits
 

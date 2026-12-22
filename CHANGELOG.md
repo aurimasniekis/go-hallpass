@@ -22,6 +22,10 @@ agent JSON schemas, the recording format and the database schema).
 - A large retention purge no longer blocks new sessions and the writable readiness check. Clearing timelines scanned all
   destination audit records once per exec event; it now uses an index (migration 0037), skips events already cleared,
   and clears large sessions in short transactions with pauses between them (ADR-0074).
+- Destination audit reports that arrive after retention purged their session are no longer stored. Before, such a late
+  report added a timeline event and sealed exec details that retention never cleared. HallPass now refuses the record
+  as `session_purged`, ingests the rest of the batch and audits the count (`destaudit.records.rejected`, ADR-0075).
+  Details already stored by such a report are not removed by this fix.
 
 ## [0.12.0] - 2026-12-20
 
