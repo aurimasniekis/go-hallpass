@@ -2,11 +2,13 @@ package recording
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +16,7 @@ import (
 	"github.com/aurimasniekis/go-hallpass/internal/store"
 )
 
-// execInsert runs an INSERT ... SELECT over the numbers lo..hi-1 (the recursive table n) in short transactions.
+// insertNumbered runs an INSERT ... SELECT over the numbers lo..hi-1 (the recursive table n) in short transactions.
 func (f *fx) insertNumbered(total int, query string, args ...any) {
 	f.t.Helper()
 	const step = 500
@@ -80,6 +82,122 @@ func TestRetentionTriggerUsesIndex(t *testing.T) {
 	}
 	if plan := f.explain(strings.ReplaceAll(body, "NEW.id", "?")); !strings.Contains(plan, "ix_dar_timeline_event") {
 		t.Fatalf("trigger statement plan %q", plan)
+	}
+}
+
+// Both statements that look for a session's uncleared events must read only those (ix_tl_uncleared), so that the final
+// purge transaction does not grow with the events already cleared.
+func TestRetentionPayloadQueriesUseUnclearedIndex(t *testing.T) {
+	f := newFx(t)
+	for _, query := range []string{
+		"SELECT id FROM timeline_events WHERE access_session_id = ? AND data_json != '{}'",
+		"UPDATE timeline_events SET data_json = '{}' WHERE access_session_id = ? AND data_json != '{}'",
+	} {
+		if plan := f.explain(query); !strings.Contains(plan, "ix_tl_uncleared") {
+			t.Fatalf("%q: plan %q", query, plan)
+		}
+	}
+}
+
+// purgeFixture returns a due session with timeline payloads, to be cleared in chunks of 3, and the IDs of those
+// payloads in the order the purge reads them.
+func purgeFixture(t *testing.T) (f *fx, apply func(), sid string, ids []string) {
+	f = newFx(t)
+	svc := f.service(Options{})
+	old := retentionChunk
+	t.Cleanup(func() { retentionChunk = old })
+	retentionChunk = 3
+	sid = f.closedSession(svc, "default")
+	f.execEvents(sid, 10)
+	ret := fixed(day).For
+	apply = func() {
+		t.Helper()
+		_, err := svc.ApplyRetention(f.ctx, ret)
+		must(t, err)
+	}
+	apply()
+	f.clk.Advance(2 * day)
+	ids, err := f.s.R().TimelinePayloadIDs(f.ctx, sql.NullString{String: sid, Valid: true})
+	must(t, err)
+	if len(ids) <= 2*retentionChunk {
+		t.Fatalf("%d payloads, want several chunks", len(ids))
+	}
+	return f, apply, sid, ids
+}
+
+const uncleared = "SELECT count(*) FROM timeline_events WHERE access_session_id = ? AND data_json != '{}'"
+
+// An event added after the purge listed the session's events is cleared too, before the session is marked purged.
+func TestRetentionPurgeClearsLateEvents(t *testing.T) {
+	f, apply, sid, ids := purgeFixture(t)
+	// The first chunk adds an event.
+	f.exec(fmt.Sprintf(`CREATE TRIGGER test_late AFTER UPDATE ON timeline_events WHEN NEW.id = '%s'
+		BEGIN INSERT INTO timeline_events (id, access_session_id, type, schema_version, at, data_json, idempotency_key)
+		VALUES ('evt_late', '%s', 'destination.exec', 1, NEW.at, '{"pid":2}', 'k_late'); END`, ids[0], sid))
+	apply()
+	if f.count("SELECT count(*) FROM timeline_events WHERE id = 'evt_late'") != 1 {
+		t.Fatal("the late event was not added")
+	}
+	if got := f.count(uncleared, sid); !f.session(sid).Purged || got != 0 {
+		t.Fatalf("purged %v with %d payloads left", f.session(sid).Purged, got)
+	}
+}
+
+// Each chunk checks again that the session is still due.
+func TestRetentionPurgeStopsWhenNoLongerDue(t *testing.T) {
+	f, apply, sid, ids := purgeFixture(t)
+	// The first chunk postpones the session's deletion.
+	f.exec(fmt.Sprintf(`CREATE TRIGGER test_postpone AFTER UPDATE ON timeline_events WHEN NEW.id = '%s'
+		BEGIN UPDATE access_sessions SET delete_after = %d WHERE id = '%s'; END`, ids[0], f.clk.Now().Add(day).UnixMicro(), sid))
+	apply()
+	if got, want := f.count(uncleared, sid), len(ids)-retentionChunk; got != want || f.session(sid).Purged {
+		t.Fatalf("payloads left %d, want %d; purged %v", got, want, f.session(sid).Purged)
+	}
+}
+
+// Between chunks the purge holds no transaction and waits, so another writer commits.
+func TestRetentionPurgeYieldsToOtherWriters(t *testing.T) {
+	f, apply, sid, ids := purgeFixture(t)
+	old := retentionWait
+	t.Cleanup(func() { retentionWait = old })
+	var seen []int // payloads left, as each of the other writer's transactions found them
+	retentionWait = func(ctx context.Context, d time.Duration) error {
+		if d <= 0 {
+			t.Errorf("waited %s", d)
+		}
+		done := make(chan error)
+		go func() { // a second writer; it would fail or block here if the purge still held the write transaction
+			done <- f.s.W().Tx(ctx, func(tx *store.Tx) error {
+				var n int
+				if err := tx.SQL.QueryRowContext(ctx, uncleared, sid).Scan(&n); err != nil {
+					return err
+				}
+				seen = append(seen, n)
+				_, err := tx.SQL.ExecContext(ctx, "UPDATE access_sessions SET delete_after = delete_after WHERE id = ?", sid)
+				return err
+			})
+		}()
+		must(t, <-done)
+		return old(ctx, d)
+	}
+	apply()
+	var want []int // after each chunk, then after the session
+	for left := len(ids) - retentionChunk; left > 0; left -= retentionChunk {
+		want = append(want, left)
+	}
+	want = append(want, 0)
+	if !slices.Equal(seen, want) {
+		t.Fatalf("another writer found %v payloads left, want %v", seen, want)
+	}
+}
+
+// pause waits at least as long as asked.
+func TestPauseWaits(t *testing.T) {
+	const d = 5 * time.Millisecond
+	at := time.Now()
+	must(t, pause(t.Context(), d))
+	if took := time.Since(at); took < d {
+		t.Fatalf("returned after %s", took)
 	}
 }
 

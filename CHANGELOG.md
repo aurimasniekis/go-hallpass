@@ -9,8 +9,8 @@ agent JSON schemas, the recording format and the database schema).
 
 ### Upgrade notes
 
-- **Migration 0037 is forward-only.** It adds an index on destination audit records, which takes a few seconds per million
-  records at the first start. To go back, restore a backup taken before the upgrade with the previous binary.
+- **Migration 0037 is forward-only.** It adds an index on destination audit records and one on timeline events not yet
+  cleared, which takes a few seconds per million rows at the first start. To go back, restore a backup taken before the upgrade with the previous binary.
 
 ### Added
 

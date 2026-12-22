@@ -332,6 +332,7 @@ func expiredParams(now time.Time, afterDue int64, afterID string) db.ExpiredSess
 var (
 	retentionChunk = 500
 	retentionPause = 5 * time.Millisecond
+	retentionWait  = pause
 )
 
 // purgeStats counts what one retention run did.
@@ -376,7 +377,7 @@ func (svc *Service) purgeSessions(ctx context.Context, expired []string, stats *
 		if err := svc.purgeTimeline(ctx, sid, stats); err != nil {
 			return err
 		}
-		if err := pause(ctx, retentionPause); err != nil {
+		if err := retentionWait(ctx, retentionPause); err != nil {
 			return err
 		}
 	}
@@ -404,7 +405,7 @@ func (svc *Service) purgeTimeline(ctx context.Context, sid string, stats *purgeS
 		}); err != nil {
 			return err
 		}
-		if err := pause(ctx, retentionPause); err != nil {
+		if err := retentionWait(ctx, retentionPause); err != nil {
 			return err
 		}
 	}

@@ -119,8 +119,8 @@ Each run logs one line at `info`, `recording retention run finished`, with `sess
 **Large first purges.** A big backlog (thousands of overdue sessions, for instance right after lowering the retention)
 is deleted in one run, which can take minutes. The job's own pauses add about a minute per 12,000 sessions, on top of
 the time the disk needs for one or more commits per session. No action is needed; do not restart the gateway to stop
-it. Upgrading to the schema that indexes destination audit records takes a few seconds per million records at the first
-start.
+it. Upgrading to the schema that indexes destination audit records and uncleared timeline events takes a few seconds per
+million rows at the first start.
 
 Each deletion writes, in the same transaction as the `deleted` mark:
 
