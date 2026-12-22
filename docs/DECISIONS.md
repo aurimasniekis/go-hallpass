@@ -2458,7 +2458,7 @@
 
 ### ADR-0074 — Retention purge clears a session's timeline in several transactions (security-relevant change)
 
-- **Status:** proposed (2026-12-21), for operator review. **Security-relevant change:** clearing a session's timeline
+- **Status:** accepted (2026-12-22). **Security-relevant change:** clearing a session's timeline
   payloads (and, through the `tr_destaudit_retention` trigger, the sealed exec details) is no longer one atomic
   transaction per session.
 - **Context:** the first purge of a large backlog on 0.12.0 held SQLite's single writer for minutes at a time, so new
